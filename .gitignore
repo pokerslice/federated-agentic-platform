@@ -1,0 +1,14 @@
+# Harness runtime state — machine-local, never travels
+.claude/mock-board.json
+.claude/mock-forge.json
+.claude/wi-context.json
+.claude/.cc-writes/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# OS
+.DS_Store

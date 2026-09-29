@@ -1,0 +1,12 @@
+{
+  "protected": [
+    "poc/**",
+    "catalogue/**",
+    ".github/**",
+    ".claude/gate.json"
+  ],
+  "verify_allowlist": [
+    "pytest",
+    "pytest -q"
+  ]
+}
