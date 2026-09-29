@@ -7,7 +7,10 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 
 ## Stack
 - Python 3.12+ (containerized), official `mcp` SDK for gateway + agent stub
-- Docker Desktop for ephemeral sandboxes (non-root, resource limits, default-deny egress)
+- Two sandbox substrates behind one interface: Docker (dev/test, default for pytest)
+  and Azure Container Apps Jobs (production-shaped; one job execution per task)
+- Bicep for Azure infra (`infra/`); subscription `development-platfrom-st`,
+  auth via `az login` (active session, kjell@tillstrand.com)
 - pytest for tests; bash for thin runner scripts
 
 ## Work Item Source
@@ -35,6 +38,15 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 - `catalogue/` is the MCP allowlist — it IS the trust boundary the PoC demonstrates.
   Never add an MCP server entry outside tracked work.
 - Sandbox containers must never receive long-lived credentials; the gateway holds them.
+  On ACA that means managed identity only — no connection strings in job env vars.
+- `infra/**` must be added to `.claude/gate.json` protected paths in the same PR that
+  first creates `infra/` (gate.json is itself gated, so this happens under the infra
+  story's work-item context).
+- `az` CLI writes command logs under `~/.azure` — inside the session sandbox that
+  write is denied and even read-only `az` calls fail; run az sandbox-exempt.
+- Mock board gap: `update_item --field System.Description=` does NOT update the item's
+  `.description` (stale-body hazard on re-refine); fixed by direct state patch
+  2026-09-29 — pending mechanism: mock.sh fix + conformance test in dotfiles-claude.
 
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
