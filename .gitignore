@@ -12,3 +12,6 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Drain worktrees (per-item isolation)
+.claude/worktrees/
