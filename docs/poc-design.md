@@ -53,6 +53,64 @@ infra/
 | Tool metadata is controlled content (§7) | gateway serves tool schemas from the catalogue, not from arbitrary endpoints |
 | Denials create security events (§3) | evidence JSONL `decision:"deny"` lines + reconciliation test |
 
+## Sandbox runner (`poc/sandbox/`)
+
+Implemented for R-SANDBOX-EPHEMERAL and R-SANDBOX-LIMITS (WI#7). Docker substrate
+only; the ACA adapter plugs into the same interface in a later story.
+
+**Interface** (`poc/sandbox/substrate.py`), substrate-neutral:
+
+| Operation | Contract |
+|---|---|
+| `admit(spec) -> SandboxHandle` | issues a fresh `TaskIdentity` (uuid4 hex, never reused) and creates a sandbox for that task alone; returns once it is ready |
+| `run(handle) -> RunResult` | runs the task command, enforces the limits, records the outcome |
+| `teardown(handle)` | destroys the sandbox; idempotent; returns only once it is gone |
+| `inspect(task_id=None) -> [SandboxInfo]` | the operator's sandbox inventory |
+
+`SandboxRunner.run_task(spec)` drives admit → run → teardown, with teardown in
+`finally`, so the sandbox is gone whether the task completed, failed, was killed,
+or the substrate raised.
+
+**Recorded outcome** (`RunResult.outcome`): `completed` (exit 0, within limits) ·
+`failed` (non-zero exit, within limits) · `killed:<limit>` with `<limit>` one of
+`memory | pids | cpu | time`. When several limits trip, the most specific resource
+wins (memory > pids > cpu > time); all of them are listed in `limits_exceeded`.
+
+**Limits** (`Limits`): `cpus` (rate cap: throttles, does not kill) ·
+`memory_mb` (swap disabled; breach = OOM kill) · `pids` (whole sandbox, including
+the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
+(processor-time budget; breach terminates the task).
+
+**Docker adapter** (`poc/sandbox/docker/`):
+
+- One `docker run --detach --rm` container per task, named `fa-sbx-<task_id>` and
+  labelled `fa.sandbox=1` and `fa.task-id=<task_id>`. The task id is also in the
+  environment as `SANDBOX_TASK_ID`, and the hostname is `sbx-<task_id[:12]>`.
+- Isolation is set by the container runtime before any task code runs:
+  `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, no bind or
+  volume mounts, `--network none` (the gateway network replaces this in the egress
+  story), `--cpus/--memory/--memory-swap/--pids-limit`. The only writable path is
+  a private tmpfs `/work` (`noexec,nosuid,nodev`, 16 MiB), so nothing written
+  outlives the container.
+- Two non-root uids. PID 1 is a supervisor shell (`supervisor.sh`) running as uid
+  10000. The task is `docker exec`'d as uid 10001, so with no `CAP_KILL` it cannot
+  signal or tamper with the supervisor.
+- Limit detection reads the kernel's own counters, never anything the task reports.
+  Every poll interval the runner sends `SIGUSR1` to the supervisor. The supervisor
+  prints the sandbox's cgroup v2 counters (`memory.events`, `pids.events`,
+  `cpu.stat`) to the container log, using shell builtins only, so this still works
+  when the task has exhausted its pids. Any breach, or the wall clock running out,
+  kills the whole container.
+- Self-destruct: the supervisor exits `timeout_s + 30s` after admission, even if the
+  runner itself dies, and `--rm` then removes the container.
+- The image must provide a POSIX `sh` (with `trap` and `read`) and `sleep`. The
+  default image is `alpine:3.20`. The probe needs cgroup v2 with a private cgroup
+  namespace, which is Docker's default on cgroup v2 hosts and on Docker Desktop.
+
+Tests are in `tests/test_sandbox.py`. Tests marked `docker` need a running daemon;
+they run by default and fail rather than skip without one. Setup:
+`python3 -m venv .venv && .venv/bin/pip install pytest`, then `.venv/bin/pytest -q`.
+
 ## Technology choices
 
 - **Python 3.12 + official `mcp` SDK** for gateway and agent stub (streamable HTTP
