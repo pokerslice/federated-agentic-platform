@@ -3,7 +3,16 @@ name = "lf-federated-agentic-ai-poc"
 version = "0.1.0"
 description = "PoC for the Federated Agentic AI Platform SAD: sandboxed agent execution + approved-MCP-only integration"
 requires-python = ">=3.12"
-dependencies = []
+# Every distribution poc/ imports directly, not only the top-level ones.
+dependencies = [
+    "mcp>=2.3,<3",
+    "mcp-types>=2.3,<3",
+    "anyio>=4.9",
+    "starlette>=0.48",
+    "jsonschema>=4.20",
+    "referencing>=0.30",
+    "uvicorn>=0.30",
+]
 
 [dependency-groups]
 test = ["pytest>=8"]

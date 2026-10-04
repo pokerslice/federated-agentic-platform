@@ -138,14 +138,121 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   counted. If the runner crashes, the task network is left behind (the container
   still self-destructs).
 
-Tests are in `tests/test_sandbox.py` and `tests/test_egress.py`. Tests marked `docker` need a running daemon;
-they run by default and fail rather than skip without one. Setup:
-`python3 -m venv .venv && .venv/bin/pip install pytest`, then `.venv/bin/pytest -q`.
+## MCP gateway (`poc/gateway/`)
+
+Implemented for REQ-4 R-MCP-ALLOWLIST (WI#9), using the official `mcp` SDK (2.x).
+
+**Catalogue** (`catalogue/mcp-catalogue.json`, loaded by `poc/gateway/catalogue.py`)
+is the allowlist. It has a `catalogue_version`, and each server entry has an `id`,
+a `version`, a `launch` entry (`stdio` transport: `python -m <module> <args>`) and its
+registered `tools` (name, optional title, description, `input_schema`). The loader is
+strict and fails closed: an unknown key, an unsupported transport, an invalid JSON Schema
+or a duplicate (entry or JSON key), a `NaN`/`Infinity` constant or a number that
+overflows to infinity (`1e400`), or a qualified tool name over 128 characters is a
+`CatalogueError`, and the gateway refuses to serve. An input schema may only use local
+references (`$ref`/`$dynamicRef` starting with `#`). Its root `$schema`, if present,
+must be `https://json-schema.org/draft/2020-12/schema` (a trailing `#` is allowed),
+and no `$schema` may appear below the root, so the whole schema is read as Draft
+2020-12. In that dialect the identifier keywords are `$id`, `$anchor` and
+`$dynamicAnchor`, and the schema may not contain any of them. An older dialect's
+`id` is then an ordinary unknown keyword. These load checks reject the identifier
+keywords jsonschema knows for Draft 2020-12. They do not prove that nothing else
+could change what a `#` reference resolves to. The guarantee that does not depend
+on them is the validator: it resolves references against an empty registry, so
+validating arguments never fetches a schema from a URL or file, and a reference
+that resolves outside the schema fails and the call is denied
+(`MCP_POLICY_ERROR`). The catalogue bytes alone define the argument rules. Every decision records the catalogue's sha256 digest. It registers exactly one server, `demo-echo`
+(`poc/gateway/demo_server.py`, mock only).
+
+**Naming.** The task sees each tool as `<server id>__<tool>`, for example
+`demo-echo__echo`. Server ids are lowercase labels without `_`, so the first `__`
+separates the two parts. The task names only a tool. It can never give a server
+address, command or URL; the catalogue maps the name to a server.
+
+**Decision** (`decide`, pure). A call is allowed only if the server is catalogued, the
+tool is registered for that server, and the arguments validate against the registered
+`input_schema`. Otherwise it is denied with JSON-RPC error `-32010` and a reason code in
+`error.data.reason`:
+
+| Reason code | Meaning |
+|---|---|
+| `MCP_TARGET_MALFORMED` | name is not `<server>__<tool>`, is over 128 characters, or is not valid Unicode text (checked before the name is parsed) |
+| `MCP_SERVER_NOT_CATALOGUED` | no such server in the catalogue |
+| `MCP_TOOL_NOT_REGISTERED` | server catalogued, tool not registered for it |
+| `MCP_ARGUMENTS_INVALID` | arguments violate the registered input schema (the message names the rule and its schema path, never a value or property key the task sent) |
+| `MCP_POLICY_ERROR` | the decision itself failed (an unexpected error while checking); the call is denied |
+
+**Evidence.** Every decision is one `tool_call` record written through `EvidenceWriter`:
+decision `allow`/`deny`, target `mcp:<requested name>`, a reason code on every denial, and
+detail `{server, tool, catalogue_version, catalogue_sha256, server_version?}` (plus
+`message` on a denial). Every task-chosen string in a record or error message is bounded
+(target name 200 characters, server/tool 128, message 300) and unpaired surrogates are
+written as `\udXXX` escapes, so a task can neither grow the log without bound nor make a
+record unwritable. When the recorded target is not `mcp:` plus the requested name
+verbatim (it was cut or escaped), the detail adds `name_altered: true` and `name_sha256`
+(SHA-256 of the name's UTF-8 bytes, lone surrogates encoded as-is), so two distinct
+names never leave indistinguishable records. The allow
+record is written *before* the call is proxied. If it cannot be written, the call is not
+made (`-32012`, `MCP_EVIDENCE_UNAVAILABLE`). A denial stands even if its record cannot be
+written. These records sit between the runner's admission and outcome records, and the
+chain reconciles.
+
+**Controlled metadata (SAD §7).** `tools/list` is answered from the catalogue alone. The
+gateway never sends `tools/list` to a server. It proxies with a bare `tools/call` request,
+because `ClientSession.call_tool` would list the server's tools to validate the result.
+The SDK's connection handshake (`server/discover` / `initialize`) still runs, but the
+server info and instructions it returns are never forwarded to the task. Only content, structured content and the error
+flag of a result go back to the task: upstream `_meta`, annotations and server
+instructions are dropped, and resource-link/embedded-resource blocks are refused
+(`-32011`, `MCP_UPSTREAM_RESULT_REJECTED`). Upstream failures and timeouts return `-32011`
+`MCP_UPSTREAM_ERROR`. They are not recorded as a second event; the write-ahead allow
+record is the evidence.
+
+**Upstreams.** Each allowed call starts a fresh stdio server process, which ends with the
+call. No session state is shared between calls or tasks. The process gets the SDK's
+minimal default environment plus `PYTHONPATH` (and any operator-set `upstream_env`). It
+receives no credentials and nothing the task sent other than the tool arguments.
+
+**Transport to the task: MCP streamable HTTP over one TCP port** (`/mcp`):
+`python -m poc.gateway --evidence-log LOG --task-id ID [--host H] [--port 8080]`. This
+matches the WI#8 route: TCP only, gateway pinned in the sandbox's `/etc/hosts`, and the
+sandbox connects to `http://$SANDBOX_GATEWAY_HOST:$SANDBOX_GATEWAY_PORT/mcp`. No name
+lookup and no datagrams are needed, so a gateway call adds nothing to the egress
+counters. The CLI binds exactly one listening socket. Each gateway session is bound to
+one task (`TaskContext`) when it is created, never by anything the task sends.
+
+**Deployment requirements for the containerised gateway (WI#11/WI#13).** These come from
+the WI#8 egress review and are not yet enforced here, because this story ships no image:
+
+- The gateway container is attached to every task network at once, and a sandbox can
+  reach any port the container listens on. The image must listen only on the gateway
+  service port: no debug, metrics or admin listeners, and no sidecar ports.
+- The container must not route between task networks: IPv4 and IPv6 forwarding off
+  (`net.ipv4.ip_forward=0`, `net.ipv6.conf.all.forwarding=0`, and never set either
+  `sysctl` to 1). Add a startup assertion or test for both when the image is built.
+- A gateway serving several tasks needs a per-task binding derived from the platform
+  (for example, the task network the connection arrives on), not from a task-supplied
+  header. Until then, run one gateway process per task (`--task-id`).
+
+Known limits: catalogued servers are pinned by module and arguments, not by an
+image/content digest. The server's self-reported version is not checked against the
+catalogue `version`. Catalogued upstream servers currently run as the gateway's own
+user, with its filesystem view: there is no process isolation between the gateway and
+the servers it launches yet (that lands with the containerised gateway, WI#11/WI#13).
+Until then, keep every catalogue `launch.module` inside the `poc.*` namespace. Only `tools/*` is exposed; resources, prompts and completion
+requests get method-not-found.
+
+Tests are in `tests/test_sandbox.py`, `tests/test_egress.py` and `tests/test_gateway.py`.
+Tests marked `docker` need a running daemon; they run by default and fail rather than
+skip without one. `tests/test_gateway.py` needs no Docker, but one test binds a local TCP
+port. Setup: `python3 -m venv .venv && .venv/bin/pip install pytest "mcp>=2.3,<3"
+jsonschema uvicorn`, then `.venv/bin/pytest -q`.
 
 ## Technology choices
 
 - **Python 3.12 + official `mcp` SDK** for gateway and agent stub (streamable HTTP
-  between sandbox and gateway; stdio or HTTP from gateway to catalogued servers).
+  between sandbox and gateway; stdio from gateway to catalogued servers, which is
+  the only launch transport the catalogue accepts today).
 - **Two sandbox substrates behind one interface** (SAD §12's local/central split,
   and input to SAD open decision #1 on runtime topology):
   - **Docker** (dev/test): one `internal: true` network shared by sandbox and
