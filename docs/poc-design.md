@@ -36,7 +36,10 @@ poc/
 catalogue/
 └── mcp-catalogue.json   # the allowlist: registered servers, versions, tools
 infra/
-└── *.bicep      # ACA environment, VNet+NSG, ACR, Log Analytics, identities
+├── main.bicep        # subscription scope: creates rg-lf-agent-poc + modules
+├── constants.bicep   # single source: region, RG name, tags
+├── modules/*.bicep   # VNet+NSG, ACA environment, ACR, Log Analytics, identities
+└── deploy.sh         # operator-run only (dry run by default)
 ```
 
 ### Mapping to SAD controls
@@ -46,7 +49,7 @@ infra/
 | Ephemeral sandbox per task (§6) | `docker run --rm` per task, fresh short-lived task id |
 | Non-root, no host access (§6) | non-root UID, `--read-only`, `--cap-drop=ALL`, no mounts |
 | CPU/mem/time/step limits (§6) | `--cpus --memory --pids-limit` + runner wall-clock kill |
-| Default-deny egress (§6) | Docker: internal network containing only sandbox + gateway. ACA: VNet-injected internal environment + subnet NSG allowing only the gateway |
+| Default-deny egress (§6) | Docker: internal network containing only sandbox + gateway. ACA: VNet-injected internal environment + subnet NSG limiting egress to the gateway path plus the ACA platform service tags (not gateway-only yet; see *Azure runtime*, residual risks; to be closed by WI#16) |
 | Ephemeral central execution (§6/§12) | ACA: one Job execution per task, no persistent runtime |
 | No credentials in agent (§6/§7) | gateway holds any server credential; sandbox gets none |
 | MCP catalogue as allowlist (§7) | `catalogue/mcp-catalogue.json`, versioned in git, gated path |
@@ -242,11 +245,156 @@ the servers it launches yet (that lands with the containerised gateway, WI#11/WI
 Until then, keep every catalogue `launch.module` inside the `poc.*` namespace. Only `tools/*` is exposed; resources, prompts and completion
 requests get method-not-found.
 
-Tests are in `tests/test_sandbox.py`, `tests/test_egress.py` and `tests/test_gateway.py`.
-Tests marked `docker` need a running daemon; they run by default and fail rather than
-skip without one. `tests/test_gateway.py` needs no Docker, but one test binds a local TCP
-port. Setup: `python3 -m venv .venv && .venv/bin/pip install pytest "mcp>=2.3,<3"
-jsonschema uvicorn`, then `.venv/bin/pytest -q`.
+Tests are in `tests/test_sandbox.py`, `tests/test_egress.py`, `tests/test_gateway.py` and
+`tests/test_infra.py`. Tests marked `docker` need a running daemon, and tests marked
+`azure` need an active `az login` session (read-only calls only). Both kinds run by default
+and fail rather than skip when what they need is missing. `tests/test_gateway.py` needs no
+Docker, but one test binds a local TCP port. Setup: `python3 -m venv .venv &&
+.venv/bin/pip install pytest "mcp>=2.3,<3" jsonschema uvicorn`, then `.venv/bin/pytest -q`.
+
+## Azure runtime (`infra/`)
+
+Authored in WI#12. This section covers the network, environment and identity half of the
+ACA substrate. The sandbox jobs, the gateway app and the ACA adapter are WI#13's.
+
+**Templates.** `infra/main.bicep` is subscription-scoped. It creates the one resource group
+and deploys five modules into it:
+
+| Module | Creates |
+|---|---|
+| `modules/network.bicep` | VNet `vnet-lf-agent-poc` (10.40.0.0/16), subnet `snet-aca-infra` (10.40.0.0/24, delegated to `Microsoft.App/environments`), NSG `nsg-lf-aca-infra` on that subnet |
+| `modules/containerAppsEnv.bicep` | ACA environment `cae-lf-agent-poc`: VNet-injected, `internal: true`, Consumption workload profile, no zone redundancy, mTLS between apps; diagnostic setting to Log Analytics |
+| `modules/acr.bicep` | ACR (Basic, admin user disabled), named `acrlfagentpoc<uniqueString>`; AcrPull for both identities |
+| `modules/logAnalytics.bicep` | Workspace `log-lf-agent-poc`: PerGB2018, 30-day retention, 1 GB/day cap, local (shared-key) auth disabled |
+| `modules/identities.bicep` | User-assigned identities `id-lf-sandbox-pull` and `id-lf-gateway` |
+
+The region (`swedencentral`), the resource group name (`rg-lf-agent-poc`) and the tags
+are set only in `infra/constants.bicep`, and every template imports them from there.
+`tests/test_infra.py::test_region_is_single_sourced` fails if any other template
+hardcodes them or defaults a location. ACA also creates a platform-managed
+infrastructure resource group, `rg-lf-agent-poc-aca-infra`. It belongs to the
+environment and is deleted with it.
+
+**Egress (subnet NSG).** `DenyAllOutbound` (priority 4096) overrides Azure's default
+`AllowVnetOutBound` and `AllowInternetOutBound`. Egress is limited to the gateway path
+plus the ACA platform service tags in the table. The gateway path is intra-subnet,
+because the internal-only gateway app and its internal load balancer live in the
+environment's subnet. The platform tags are tenant-wide, so this NSG is **not**
+gateway-only (see the residual risks below):
+
+| Priority | Outbound rule | Destination | Why |
+|---|---|---|---|
+| 100 | `AllowGatewayPathIntraSubnet` | ACA subnet, any port | the gateway path (sandbox job to gateway app); ACA also needs it internally |
+| 200 | `AllowAzureDnsOutbound` | `168.63.129.16:53` | ACA platform: Azure DNS |
+| 210/211 | `AllowPlatformMcr*` | `MicrosoftContainerRegistry`, `AzureFrontDoor.FirstParty` :443 | ACA platform: system images |
+| 220 | `AllowPlatformEntraIdOutbound` | `AzureActiveDirectory` :443 | managed-identity tokens |
+| 230 | `AllowPlatformAzureMonitorOutbound` | `AzureMonitor` :443 | `azure-monitor` log destination |
+| 240 | `AllowPlatformAcrPullOutbound` | `AzureContainerRegistry.SwedenCentral` :443 | image pulls from the in-region ACR |
+| 4096 | `DenyAllOutbound` | `*` | default deny |
+
+Inbound allows only intra-subnet traffic and `AzureLoadBalancer` probes. `DenyAllInbound`
+(priority 4096) blocks everything else. The environment has no public endpoint.
+`tests/test_infra.py` pins this exact rule set, including each rule's priority,
+protocol, source and destination ports and prefixes, in both directions. Adding,
+removing, widening, narrowing or renaming any rule fails the tests, and so does a rule
+declared as a separate child `securityRules` resource.
+
+**No stored credentials.** The templates have no secure parameters, no `list*()` calls,
+and no keys or connection strings in any output. The ACR admin user is off, so
+images are pulled with managed identity and AcrPull. Logs reach the workspace through a
+diagnostic setting (destination `azure-monitor`), which avoids the `log-analytics`
+destination and its workspace shared key, so the workspace can keep local auth disabled.
+
+**Deployment is operator-executed.** Agents and tests never deploy. Only the operator
+runs `infra/deploy.sh`. With no arguments it is a dry run: `bicep build` plus a
+subscription-scope `az deployment sub what-if`, which is read-only and creates nothing.
+`infra/deploy.sh --apply` runs `az deployment sub create --confirm-with-what-if`, which
+asks for an interactive y/N before anything is created. Every call passes
+`--subscription development-platfrom-st` (override with `LF_POC_SUBSCRIPTION`). The script
+never runs `az account set`. Teardown (also deletes the ACA-managed infrastructure RG):
+
+```
+az group delete -n rg-lf-agent-poc --subscription development-platfrom-st
+```
+
+**Validation.** `tests/test_infra.py` compiles every template, treating warnings as
+failures, and checks the compiled JSON. The security contract is checked over the whole
+compiled tree (`main.bicep` plus every nested module template), not module by module:
+
+- the resource types, and the number of declarations of each, equal an explicit
+  allowlist, so a public IP, NAT gateway, route table, peering, child subnet, second NSG
+  and so on fails;
+- NSG rules exist only inline in the one NSG, pinned exactly (above); the one subnet's
+  properties are pinned, so it cannot attach a route table or NAT gateway by id;
+- every role assignment is AcrPull, scoped to the registry, for exactly the two
+  identities;
+- the environment is internal, VNet-injected, with mTLS between apps on;
+- the one diagnostic setting is on the environment and sends to the PoC workspace
+  only: exactly `ContainerAppConsoleLogs` and `ContainerAppSystemLogs`, both enabled,
+  and no storage account, event hub, partner or other sink;
+- every module deployment carries its template inline (no `templateLink`), so nothing
+  is deployed that the tree check did not see;
+- no credential-shaped parameters or outputs; Basic ACR with the admin user off; the
+  workspace with local auth off.
+
+`test_tree_contract_rejects_mutation` proves each of these checks bites: it compiles
+mutated scratch copies of `infra/` (a child Internet-egress rule, an Owner assignment in
+another module, a third AcrPull identity, a public IP, mTLS off, an extra storage sink on
+the diagnostic setting, and so on) and expects the intended check to fail with the
+intended message. Bicep cannot emit a linked module from local files, so the
+`templateLink` case is a synthetic edit of the compiled tree.
+
+`deploy.sh` is run against a stub `az` on `PATH` that records its arguments. With no
+arguments the only deployment call is the what-if; `--apply` adds `deployment sub create
+--confirm-with-what-if` for the same deployment. The script's output must carry the
+stub's canned answers, so a stub that silently stops answering fails the test. No real
+`az` is involved.
+
+The what-if contract is accepted both before the first deploy (every change is
+`Create`) and on an already-deployed resource group (`NoChange`/`Modify`, plus `Ignore`
+for resources that are not in the template). Every change must fall inside
+`rg-lf-agent-poc`. A `Delete` or `Unsupported` change fails, and so does a created or
+managed resource type outside the allowlist. The NSG contract, the diagnostic setting
+and the AcrPull assignments are re-checked against the resolved values. These
+positive and negative cases run without a login against a synthetic what-if payload.
+The `azure`-marked test applies the same contract to the live read-only subscription
+what-if.
+
+The already-deployed state is **simulated**: nothing has been deployed, so the live
+what-if only ever returns the first-deploy answer, and the deployed variant is derived
+from it (relabelled changes, resolved principal ids, read-back defaults). It stays
+simulated until an operator runs a real what-if after `deploy.sh --apply`.
+
+**Residual risks and requirements for WI#13.**
+
+- **On ACA, this NSG alone does NOT satisfy R-EGRESS-GATEWAY's gateway-only
+  property.** An NSG applies to the whole subnet, so the platform allowances above
+  (`AzureActiveDirectory`, `AzureMonitor`, `AzureFrontDoor.FirstParty`,
+  `MicrosoftContainerRegistry`, `AzureContainerRegistry.SwedenCentral`, Azure DNS at
+  `168.63.129.16`) are reachable from task code in a sandbox too. They are tenant-wide
+  service tags, so each is an exfiltration channel: ingestion into an attacker-owned
+  App Insights resource, a push to an attacker's registry, DNS tunnelling. **This PR
+  alone does not deliver gateway-only egress on ACA.**
+- **ACR data path.** With a Basic registry, image layers are served from blob storage,
+  which the `AzureContainerRegistry` tag most likely does not cover, so image pulls may
+  fail under this NSG. A `Storage.SwedenCentral` rule would widen the exfiltration
+  surface further, so none is added.
+- **Operator decisions (2026-10-04).**
+  - Egress: Azure Firewall with a UDR, FQDN rules and an Azure DNS security policy
+    (board WI#16). The alternative, an explicit risk acceptance, was not taken.
+  - ACR: Premium with a private endpoint and public network access disabled (board
+    WI#17). This replaces the Basic registry and its public endpoint.
+  - WI#13 must not run ACA jobs before both WI#16 and WI#17 have landed.
+- The intra-subnet rule also covers other replicas in the environment. Sandbox jobs must
+  not listen on any port. The gateway is the only app with ingress.
+- `id-lf-sandbox-pull` holds AcrPull on the whole registry, and until WI#17 lands the
+  registry is a public Basic one (no private endpoint; its public endpoint stays
+  reachable, with Entra ID auth only). A token for that identity would let task code pull every image in the
+  registry. WI#13 must attach it to sandbox jobs for image pull only (ACA
+  `identitySettings` lifecycle `None`), so task code never gets a token for it, and must
+  pin that lifecycle with a test.
+- Showing NSG-level egress denial (the ACA acceptance criterion) needs VNet flow logs.
+  They are not provisioned here.
 
 ## Technology choices
 
@@ -259,11 +407,15 @@ jsonschema uvicorn`, then `.venv/bin/pytest -q`.
     gateway is the egress control. Fast, free, offline — what `pytest` runs against.
   - **ACA Jobs** (production-shaped): one Container Apps Job execution per agent
     task in a VNet-injected internal ACA environment; the gateway is an
-    internal-only ACA app in the same environment; subnet NSG denies all other
-    egress. Managed identity, no stored credentials. Subscription:
+    internal-only ACA app in the same environment; the subnet NSG limits egress to
+    the gateway path plus the ACA platform service tags, which on its own is not
+    gateway-only (see *Azure runtime*, residual risks; Azure Firewall is to close it
+    in WI#16). Managed identity, no stored credentials. Subscription:
     `development-platfrom-st`, dedicated resource group.
-- **Bicep** for all Azure resources (RG-scoped: VNet + NSG, ACA environment,
-  ACR, Log Analytics, managed identities). Infra is a gated path once it exists.
+- **Bicep** for all Azure resources (a subscription-scoped `main.bicep` that creates
+  the one RG, and RG-scoped modules for VNet + NSG, ACA environment, ACR, Log
+  Analytics and managed identities; see *Azure runtime* above). `infra/**` is a
+  gated path in `.claude/gate.json`.
 - **pytest** acceptance tests drive the runner end-to-end and assert on the
   evidence log (Screenplay-style: actor = the task, questions = evidence lines);
   an Azure e2e suite reruns the same scenarios against the ACA substrate.

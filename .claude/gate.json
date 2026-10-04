@@ -3,7 +3,8 @@
     "poc/**",
     "catalogue/**",
     ".github/**",
-    ".claude/gate.json"
+    ".claude/gate.json",
+    "infra/**"
   ],
   "verify_allowlist": [
     "pytest",

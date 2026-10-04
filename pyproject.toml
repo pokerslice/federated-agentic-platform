@@ -24,4 +24,5 @@ addopts = "--strict-markers -ra"
 xfail_strict = true
 markers = [
     "docker: needs a running Docker daemon; runs by default and fails (does not skip) without one",
+    "azure: needs an active `az login` session (read-only calls only); runs by default and fails (does not skip) without one",
 ]
