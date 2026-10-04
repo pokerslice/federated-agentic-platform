@@ -6,17 +6,23 @@ Lifecycle per task:
    the supervisor (``supervisor.sh``) running as SUPERVISOR_UID. Isolation is
    set by the container runtime before any agent code exists: non-root,
    read-only rootfs, ``--cap-drop=ALL``, ``no-new-privileges``, no mounts besides
-   a private tmpfs workdir, ``--network none`` by default, plus CPU/memory/pids caps.
+   a private tmpfs workdir, plus CPU/memory/pids caps. Network: ``none``, or,
+   when a gateway is registered, a fresh per-task internal network whose only
+   other member is the gateway (see ``network.py``); membership is verified
+   before admission succeeds. A baseline egress probe is taken.
 2. ``run``: ``docker exec`` the task command as AGENT_UID. While it runs, the
-   runner polls the sandbox's cgroup counters (via the supervisor) and the wall
-   clock. On any breach, the whole container is killed and the outcome is
-   ``killed:<limit>``.
-3. ``teardown``: ``docker rm -f`` and wait until the container is gone. The
-   workdir is a tmpfs, so nothing written survives the container.
+   runner polls the sandbox's cgroup and network counters (via the supervisor)
+   and the wall clock. On any breach, the whole container is killed and the
+   outcome is ``killed:<limit>``. Blocked egress observed by the probes is
+   returned in ``RunResult.egress_attempts``.
+3. ``teardown``: ``docker rm -f``, detach the gateway and remove the task
+   network, and wait until both are gone. The workdir is a tmpfs, so nothing
+   written survives the container.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import subprocess
 import threading
@@ -36,8 +42,21 @@ from ..substrate import (
     SandboxSubstrate,
     TaskIdentity,
     TaskSpec,
+    EgressAttempt,
     classify_outcome,
     order_limits,
+)
+from .network import (
+    NETWORK_GATEWAY,
+    NETWORK_NONE,
+    GatewayBinding,
+    GatewayRoute,
+    build_network_create_args,
+    egress_attempts,
+    merge_probe,
+    network_name,
+    probe_complete,
+    resolve_network_mode,
 )
 
 DEFAULT_IMAGE = "alpine:3.20"
@@ -69,11 +88,34 @@ def build_run_args(
     identity: TaskIdentity,
     limits: Limits,
     image: str,
-    network: str = "none",
+    network: str = NETWORK_NONE,
+    gateway: GatewayBinding | None = None,
 ) -> list[str]:
-    """``docker`` argv that creates the sandbox for one task (pure; unit-tested)."""
+    """``docker`` argv that creates the sandbox for one task (pure; unit-tested).
+
+    ``network`` is ``none`` or this task's own gateway network (which then needs
+    the resolved ``gateway``); anything else is refused, never passed through.
+    """
     task_id = identity.task_id
     deadline_s = math.ceil(limits.timeout_s) + DEADLINE_GRACE_S
+    gateway_args: list[str] = []
+    if network == NETWORK_NONE:
+        if gateway is not None:
+            raise ValueError("a gateway binding needs the task's gateway network, not 'none'")
+    elif network == network_name(task_id):
+        if gateway is None:
+            raise ValueError(f"network {network!r} needs a gateway binding")
+        gateway_args = [
+            # Pinned, so reaching the gateway needs no name lookup.
+            "--add-host", f"{gateway.alias}:{gateway.ip}",
+            "--env", f"SANDBOX_GATEWAY_HOST={gateway.alias}",
+            "--env", f"SANDBOX_GATEWAY_PORT={gateway.port}",
+        ]
+    else:
+        raise ValueError(
+            f"refusing sandbox network {network!r}: only 'none' or the task's own "
+            f"gateway network ({network_name(task_id)!r}) are allowed"
+        )
     return [
         "run",
         "--detach",
@@ -93,12 +135,16 @@ def build_run_args(
         "--memory-swap", f"{limits.memory_mb}m",  # equal to --memory: no swap
         "--pids-limit", str(limits.pids),
         "--network", network,
+        *gateway_args,
         "--tmpfs",
         f"{WORKDIR}:rw,nosuid,nodev,noexec,size={WORKDIR_SIZE_MB}m,"
         f"uid={AGENT_UID},gid={AGENT_UID},mode=0700",
         # The supervisor's probe channel is the container log.
         "--log-driver", "json-file",
         "--log-opt", "max-size=1m",
+        # Keep the previous chunk on rotation, so a probe straddling the
+        # boundary is still read whole.
+        "--log-opt", "max-file=2",
         image,
         "sh", "-c", SUPERVISOR_SCRIPT, "sandbox-supervisor", str(deadline_s),
     ]
@@ -197,28 +243,41 @@ class BoundedReader:
 
 
 class DockerSubstrate(SandboxSubstrate):
-    """Sandbox substrate backed by the local Docker daemon (CLI, no SDK)."""
+    """Sandbox substrate backed by the local Docker daemon (CLI, no SDK).
+
+    ``network`` is ``"none"`` or ``"gateway"`` (default: ``"gateway"`` when a
+    ``gateway`` route is registered, else ``"none"``). Any other value --
+    ``host``, ``bridge``, ``container:<id>``, a named network -- raises
+    ``ValueError``: it would give the sandbox a route around the gateway.
+    """
 
     name = "docker"
 
     def __init__(
         self,
         image: str = DEFAULT_IMAGE,
-        network: str = "none",
+        network: str | None = None,
         docker_bin: str = "docker",
         poll_interval_s: float = 0.5,
         ready_timeout_s: float = 30.0,
         probe_timeout_s: float = 5.0,
         teardown_timeout_s: float = 30.0,
+        gateway: GatewayRoute | None = None,
     ) -> None:
         self.image = image
-        self.network = network
+        self.network = resolve_network_mode(network, gateway)
+        self.gateway = gateway
         self.docker_bin = docker_bin
         self.poll_interval_s = poll_interval_s
         self.ready_timeout_s = ready_timeout_s
         self.probe_timeout_s = probe_timeout_s
         self.teardown_timeout_s = teardown_timeout_s
         self._probe_seq: dict[str, int] = {}
+        # Per sandbox ref: egress baseline probe, the accumulated view of later
+        # probes, and the gateway's address on the task network.
+        self._egress_baseline: dict[str, Counters] = {}
+        self._egress_latest: dict[str, Counters] = {}
+        self._gateway_ip: dict[str, str] = {}
 
     # -- interface -------------------------------------------------------------
 
@@ -232,8 +291,20 @@ class DockerSubstrate(SandboxSubstrate):
             ref=container_name(identity.task_id),
         )
         try:
-            self._docker(*build_run_args(identity, spec.limits, image, self.network))
+            network, binding, gateway_id = NETWORK_NONE, None, None
+            if self.network == NETWORK_GATEWAY:
+                network = network_name(identity.task_id)
+                binding, gateway_id = self._provision_network(identity.task_id)
+                self._gateway_ip[handle.ref] = binding.ip
+            started = self._docker(*build_run_args(identity, spec.limits, image, network, binding))
             self._wait_ready(handle)
+            if gateway_id is not None:
+                self._verify_network(network, started.stdout.strip(), gateway_id)
+            baseline = self._probe(handle)
+            if baseline is None or not probe_complete(baseline):
+                # Without a baseline, blocked egress could go unrecorded: fail closed.
+                raise SandboxError(f"sandbox {handle.ref}: no complete egress baseline probe")
+            self._egress_baseline[handle.ref] = baseline
         except BaseException:
             self.teardown(handle)
             raise
@@ -298,17 +369,30 @@ class DockerSubstrate(SandboxSubstrate):
             stderr=err.text,
             stdout_discarded_bytes=out.discarded,
             stderr_discarded_bytes=err.discarded,
+            egress_attempts=self._egress_attempts(handle),
         )
 
     def teardown(self, handle: SandboxHandle) -> None:
         self._probe_seq.pop(handle.ref, None)
-        # Ignore the result: the container may already be gone (--rm) or
-        # mid-removal; the loop below is the source of truth.
+        self._egress_baseline.pop(handle.ref, None)
+        self._egress_latest.pop(handle.ref, None)
+        self._gateway_ip.pop(handle.ref, None)
+        # Ignore the results: the container may already be gone (--rm) or
+        # mid-removal, the network may never have been created; the loop below
+        # is the source of truth.
         self._docker("rm", "--force", handle.ref, check=False)
+        with_network = self.network == NETWORK_GATEWAY
         give_up = time.monotonic() + self.teardown_timeout_s
-        while self._exists(handle):
+        while True:
+            container_left = self._exists(handle)
+            network_left = with_network and self._network_exists(handle.task_id)
+            if not container_left and not network_left:
+                return
             if time.monotonic() >= give_up:
-                raise SandboxError(f"sandbox {handle.ref} still present after teardown")
+                what = "sandbox" if container_left else "sandbox network"
+                raise SandboxError(f"{what} for {handle.ref} still present after teardown")
+            if network_left and not container_left:
+                self._remove_network(handle.task_id)
             time.sleep(0.1)
 
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
@@ -384,7 +468,77 @@ class DockerSubstrate(SandboxSubstrate):
 
     def _check(self, handle: SandboxHandle) -> set[str]:
         counters = self._probe(handle)
-        return breaches(counters, handle.spec.limits) if counters else set()
+        if not counters:
+            return set()
+        # An incomplete probe (probe_complete is False) is still folded in:
+        # merge_probe never lowers or drops an earlier value, and discarding it
+        # would lose the neighbour entries it does carry.
+        self._egress_latest[handle.ref] = merge_probe(self._egress_latest.get(handle.ref), counters)
+        return breaches(counters, handle.spec.limits)
+
+    def _egress_attempts(self, handle: SandboxHandle) -> tuple[EgressAttempt, ...]:
+        baseline = self._egress_baseline.get(handle.ref, {})
+        latest = self._egress_latest.get(handle.ref, baseline)
+        return egress_attempts(baseline, latest, self._gateway_ip.get(handle.ref))
+
+    # -- gateway network -------------------------------------------------------
+
+    def _inspect_json(self, kind: str, ref: str) -> dict:
+        proc = self._docker(kind, "inspect", ref)
+        try:
+            (obj,) = json.loads(proc.stdout)
+        except (ValueError, TypeError) as exc:
+            raise SandboxError(f"docker {kind} inspect {ref}: unexpected output") from exc
+        return obj
+
+    def _provision_network(self, task_id: str) -> tuple[GatewayBinding, str]:
+        """Create the task network and attach the registered gateway to it."""
+        if self.gateway is None:
+            raise SandboxError("no gateway registered")
+        net = network_name(task_id)
+        self._docker(*build_network_create_args(task_id, TASK_ID_LABEL))
+        self._docker("network", "connect", net, self.gateway.container)
+        gw = self._inspect_json("container", self.gateway.container)
+        if not gw.get("State", {}).get("Running"):
+            raise SandboxError(f"gateway {self.gateway.container} is not running")
+        endpoint = (gw.get("NetworkSettings", {}).get("Networks") or {}).get(net) or {}
+        try:
+            binding = GatewayBinding(self.gateway.alias, endpoint.get("IPAddress", ""), self.gateway.port)
+        except ValueError as exc:
+            raise SandboxError(f"gateway {self.gateway.container} has no IPv4 address on {net}") from exc
+        return binding, gw["Id"]
+
+    def _verify_network(self, net: str, sandbox_id: str, gateway_id: str) -> None:
+        """Fail closed unless the task network is exactly what R-EGRESS-GATEWAY needs."""
+        info = self._inspect_json("network", net)
+        members = set((info.get("Containers") or {}).keys())
+        problems = []
+        if info.get("Internal") is not True:
+            problems.append("not internal")
+        if info.get("EnableIPv6"):
+            problems.append("IPv6 enabled")
+        if any(c.get("Gateway") for c in (info.get("IPAM", {}).get("Config") or [])):
+            problems.append("host holds an address on the network")
+        if members != {sandbox_id, gateway_id}:
+            problems.append(f"members are not exactly sandbox + gateway ({len(members)} members)")
+        sandbox = self._inspect_json("container", sandbox_id)
+        attached = set((sandbox.get("NetworkSettings", {}).get("Networks") or {}).keys())
+        if attached != {net}:
+            problems.append(f"sandbox attached to {sorted(attached)}")
+        if problems:
+            raise SandboxError(f"sandbox network {net} rejected: {'; '.join(problems)}")
+
+    def _network_exists(self, task_id: str) -> bool:
+        out = self._docker(
+            "network", "ls", "--quiet", "--filter", f"label={TASK_ID_LABEL}={task_id}"
+        ).stdout
+        return bool(out.strip())
+
+    def _remove_network(self, task_id: str) -> None:
+        net = network_name(task_id)
+        if self.gateway is not None:
+            self._docker("network", "disconnect", "--force", net, self.gateway.container, check=False)
+        self._docker("network", "rm", net, check=False)
 
     def _kill(self, handle: SandboxHandle) -> None:
         self._docker("kill", handle.ref, check=False)

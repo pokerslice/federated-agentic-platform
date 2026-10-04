@@ -2,11 +2,15 @@
 
 Substrate-neutral interface in ``substrate``; adapters live in subpackages
 (``docker`` today; ``aca`` in a later story). ``SandboxRunner`` drives the
-admit -> run -> teardown lifecycle.
+admit -> run -> teardown lifecycle and, given an evidence writer, records each
+task's chain including blocked egress (R-EGRESS-GATEWAY).
 """
 
-from .runner import SandboxRunner
+from .runner import DEFAULT_ACTOR, DEFAULT_AGENT, SandboxRunner
 from .substrate import (
+    EGRESS_NO_ROUTE,
+    EGRESS_NOT_GATEWAY,
+    EGRESS_NOT_GATEWAY_PROTOCOL,
     KILLED_PREFIX,
     LIMIT_CPU,
     LIMIT_MEMORY,
@@ -15,6 +19,9 @@ from .substrate import (
     LIMIT_TIME,
     OUTCOME_COMPLETED,
     OUTCOME_FAILED,
+    TARGET_OFF_NETWORK,
+    TARGET_UDP,
+    EgressAttempt,
     Limits,
     RunResult,
     SandboxError,
@@ -27,6 +34,11 @@ from .substrate import (
 )
 
 __all__ = [
+    "DEFAULT_ACTOR",
+    "DEFAULT_AGENT",
+    "EGRESS_NOT_GATEWAY",
+    "EGRESS_NOT_GATEWAY_PROTOCOL",
+    "EGRESS_NO_ROUTE",
     "KILLED_PREFIX",
     "LIMIT_CPU",
     "LIMIT_MEMORY",
@@ -35,6 +47,9 @@ __all__ = [
     "LIMIT_TIME",
     "OUTCOME_COMPLETED",
     "OUTCOME_FAILED",
+    "TARGET_OFF_NETWORK",
+    "TARGET_UDP",
+    "EgressAttempt",
     "Limits",
     "RunResult",
     "SandboxError",

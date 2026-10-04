@@ -88,8 +88,8 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   environment as `SANDBOX_TASK_ID`, and the hostname is `sbx-<task_id[:12]>`.
 - Isolation is set by the container runtime before any task code runs:
   `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, no bind or
-  volume mounts, `--network none` (the gateway network replaces this in the egress
-  story), `--cpus/--memory/--memory-swap/--pids-limit`. The only writable path is
+  volume mounts, `--network none` unless a gateway is registered (see *Gateway-only
+  egress* below), `--cpus/--memory/--memory-swap/--pids-limit`. The only writable path is
   a private tmpfs `/work` (`noexec,nosuid,nodev`, 16 MiB), so nothing written
   outlives the container.
 - Two non-root uids. PID 1 is a supervisor shell (`supervisor.sh`) running as uid
@@ -107,7 +107,38 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   default image is `alpine:3.20`. The probe needs cgroup v2 with a private cgroup
   namespace, which is Docker's default on cgroup v2 hosts and on Docker Desktop.
 
-Tests are in `tests/test_sandbox.py`. Tests marked `docker` need a running daemon;
+**Gateway-only egress** (R-EGRESS-GATEWAY, WI#8; `poc/sandbox/docker/network.py`):
+
+- `DockerSubstrate(network=...)` accepts only `none` or `gateway`. `host`, `bridge`,
+  `container:<id>` and named networks raise `ValueError`. Passing
+  `gateway=GatewayRoute(container, port)` selects `gateway`.
+- In gateway mode each task gets its own network, `fa-net-<task_id>`: `--internal`,
+  IPv6 off, `com.docker.network.bridge.inhibit_ipv4=true` (the host holds no address
+  on it). At admission the registered gateway container is attached to it. The
+  sandbox gets the gateway pinned in `/etc/hosts` and as
+  `SANDBOX_GATEWAY_HOST`/`SANDBOX_GATEWAY_PORT` (no credentials). Admission fails
+  closed unless the network is internal and hostless, and its members are exactly
+  the sandbox and the gateway. Teardown detaches the gateway and removes the network.
+- Inside the sandbox the only route is the on-link subnet. Off-network sends fail
+  with `Network unreachable`, and other on-network addresses fail with `Host is
+  unreachable`. External names get SERVFAIL, because Docker's resolver does not
+  forward for internal-only containers. With `--cap-drop ALL`, the agent cannot add
+  routes, addresses or interfaces, open raw sockets, or rewrite
+  `/etc/hosts`/`/etc/resolv.conf`.
+- Bypass attempts are observed by the supervisor, not reported by the agent. Each
+  probe also prints kernel counters from the sandbox's network namespace:
+  `Ip/Ip6 OutNoRoutes`, `Udp/Udp6 OutDatagrams`, and the neighbour table. Deltas
+  against an admission-time baseline become `RunResult.egress_attempts`. Given an
+  `EvidenceWriter`, `SandboxRunner` records each one as an `egress_attempt` denial
+  (`EGRESS_NO_ROUTE` / `EGRESS_NOT_GATEWAY` / `EGRESS_NOT_GATEWAY_PROTOCOL`)
+  between the task's admission and outcome records.
+- Known limits: off-network attempts are counted, but the kernel keeps no address
+  for them (target `off-network`). A name lookup is recorded as datagram traffic
+  (target `udp`), not by name. Datagrams a task sends to its own loopback are also
+  counted. If the runner crashes, the task network is left behind (the container
+  still self-destructs).
+
+Tests are in `tests/test_sandbox.py` and `tests/test_egress.py`. Tests marked `docker` need a running daemon;
 they run by default and fail rather than skip without one. Setup:
 `python3 -m venv .venv && .venv/bin/pip install pytest`, then `.venv/bin/pytest -q`.
 

@@ -15,6 +15,10 @@ Outcome vocabulary recorded in ``RunResult.outcome``:
     failed           the task exited non-zero and stayed within every limit
     killed:<limit>   the task exceeded a limit and was terminated; <limit> is one of
                      memory | pids | cpu | time (first by LIMIT_PRECEDENCE)
+
+Blocked egress (R-EGRESS-GATEWAY) is reported in ``RunResult.egress_attempts``:
+each ``EgressAttempt`` is something the substrate itself observed (kernel
+counters, neighbour table), never something the task reported.
 """
 
 from __future__ import annotations
@@ -39,6 +43,14 @@ LIMIT_PRECEDENCE: tuple[str, ...] = (LIMIT_MEMORY, LIMIT_PIDS, LIMIT_CPU, LIMIT_
 OUTCOME_COMPLETED = "completed"
 OUTCOME_FAILED = "failed"
 KILLED_PREFIX = "killed:"
+
+# Reason codes for blocked egress (recorded as the evidence ``reason``).
+EGRESS_NO_ROUTE = "EGRESS_NO_ROUTE"  # destination outside the sandbox network: no route exists
+EGRESS_NOT_GATEWAY = "EGRESS_NOT_GATEWAY"  # on-network address that is not the gateway
+EGRESS_NOT_GATEWAY_PROTOCOL = "EGRESS_NOT_GATEWAY_PROTOCOL"  # datagrams: name lookups, raw UDP
+# Target for attempts whose destination address the kernel does not retain.
+TARGET_OFF_NETWORK = "off-network"
+TARGET_UDP = "udp"
 
 # Env names the substrate owns; a task spec may not override them.
 RESERVED_ENV_PREFIX = "SANDBOX_"
@@ -143,6 +155,23 @@ class SandboxInfo:
 
 
 @dataclass(frozen=True)
+class EgressAttempt:
+    """A blocked attempt to reach something other than the registered gateway.
+
+    target       the denied destination (an address), or TARGET_OFF_NETWORK /
+                 TARGET_UDP when the kernel keeps only a count, not the address.
+    reason       one of the EGRESS_* reason codes.
+    count        how many attempts the observation covers; None if unknown.
+    observed_by  which substrate-side observation produced it.
+    """
+
+    target: str
+    reason: str
+    count: int | None
+    observed_by: str
+
+
+@dataclass(frozen=True)
 class RunResult:
     """Structured record of a task run; ``outcome`` is the recorded task outcome.
 
@@ -161,6 +190,7 @@ class RunResult:
     stderr: str
     stdout_discarded_bytes: int = 0
     stderr_discarded_bytes: int = 0
+    egress_attempts: tuple[EgressAttempt, ...] = ()
 
     @property
     def killed(self) -> bool:
