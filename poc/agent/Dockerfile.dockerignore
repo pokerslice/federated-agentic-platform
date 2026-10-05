@@ -1,0 +1,22 @@
+# Build context for poc/agent/Dockerfile: exactly the files the images are
+# built from (poc/agent/demo.py: BUILD_FILES, AGENT_FILES, GATEWAY_FILES).
+# Nothing else -- no .git, no .claude state, no venvs, caches or stray files.
+*
+!poc/agent/requirements.txt
+!poc/agent/__init__.py
+!poc/agent/__main__.py
+!poc/agent/plan.py
+!poc/agent/stub.py
+!catalogue/mcp-catalogue.json
+!poc/evidence/__init__.py
+!poc/evidence/log.py
+!poc/evidence/reconcile.py
+!poc/evidence/schema.py
+!poc/gateway/__init__.py
+!poc/gateway/__main__.py
+!poc/gateway/catalogue.py
+!poc/gateway/demo_server.py
+!poc/gateway/gateway.py
+!poc/sandbox/__init__.py
+!poc/sandbox/runner.py
+!poc/sandbox/substrate.py

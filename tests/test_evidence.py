@@ -336,3 +336,210 @@ def test_cli_runs_as_module(writer, log_path):
     )
     assert bad.returncode == 1
     assert "task=task-2" in bad.stdout
+
+
+# --- Several writers: runner log + gateway log (WI#11) ----------------------------------
+
+from poc.evidence import (  # noqa: E402
+    WRITER_GATEWAY,
+    WRITER_RUNNER,
+    WRONG_WRITER,
+    read_merged_chain,
+    reconcile_sources,
+)
+
+
+def ts(second: int) -> str:
+    return f"2026-10-01T12:00:{second:02d}.000000Z"
+
+
+@pytest.fixture
+def two_logs(tmp_path: Path) -> dict[str, Path]:
+    return {WRITER_RUNNER: tmp_path / "runner.jsonl", WRITER_GATEWAY: tmp_path / "gateway.jsonl"}
+
+
+def run_split_task(logs: dict[str, Path], task_id: str, *, outcome: bool = True) -> None:
+    """A task whose chain is split by writer, as the demo writes it."""
+    runner, gateway = EvidenceWriter(logs[WRITER_RUNNER]), EvidenceWriter(logs[WRITER_GATEWAY])
+    ids = dict(task_id=task_id, actor=ACTOR, agent=AGENT)
+    runner.admission(**ids, target="sandbox:docker", ts=ts(1))
+    gateway.tool_call(**ids, decision="allow", target="mcp:demo-echo__echo", ts=ts(2))
+    gateway.tool_call(**ids, decision="deny", target="mcp:rogue-echo__echo", reason="MCP_SERVER_NOT_CATALOGUED", ts=ts(3))
+    runner.egress_attempt(**ids, decision="deny", target="off-network", reason="EGRESS_NO_ROUTE", ts=ts(5))
+    if outcome:
+        runner.outcome(**ids, detail={"status": "completed"}, ts=ts(6))
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_split_chain_merges_by_writer_and_reconciles(two_logs):
+    run_split_task(two_logs, "task-1")
+    assert reconcile_sources(two_logs, expected_task_ids=["task-1"]) == []
+    chain = read_merged_chain(two_logs, "task-1")
+    assert [(r.source, r.record.event) for r in chain] == [
+        (WRITER_RUNNER, "admission"),
+        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_RUNNER, "egress_attempt"),
+        (WRITER_RUNNER, "outcome"),
+    ]
+
+
+# @verifies R-EVIDENCE-CHAIN
+@pytest.mark.parametrize("event", ["admission", "egress_attempt", "outcome"])
+def test_runner_records_forged_in_the_gateway_log_are_findings(two_logs, event):
+    run_split_task(two_logs, "task-1", outcome=False)
+    forged = raw("task-1", event, ts=ts(7), decision="deny" if event == "egress_attempt" else None)
+    if event == "egress_attempt":
+        forged.update(target="1.1.1.1", reason="EGRESS_NO_ROUTE")
+    write_raw(two_logs[WRITER_GATEWAY], [forged])
+
+    findings = reconcile_sources(two_logs, expected_task_ids=["task-1"])
+    wrong = [f for f in findings if f.code == WRONG_WRITER]
+    assert [(f.source, f.line, f.task_id) for f in wrong] == [(WRITER_GATEWAY, 3, "task-1")]
+    # The forged record is not part of the chain: it cannot close the task.
+    assert MISSING_OUTCOME in codes(findings)
+    assert [r.record.event for r in read_merged_chain(two_logs, "task-1")].count(event) == (
+        0 if event == "outcome" else 1
+    )
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_a_forged_outcome_cannot_close_a_task_the_runner_left_open(two_logs):
+    run_split_task(two_logs, "task-1", outcome=False)
+    write_raw(two_logs[WRITER_GATEWAY], [raw("task-1", "outcome", ts=ts(7), detail={"status": "completed"})])
+    assert sorted(codes(reconcile_sources(two_logs))) == [MISSING_OUTCOME, WRONG_WRITER]
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_tool_call_in_the_runner_log_is_a_finding(two_logs):
+    run_split_task(two_logs, "task-1", outcome=False)
+    write_raw(
+        two_logs[WRITER_RUNNER],
+        [raw("task-1", "tool_call", ts=ts(4), decision="allow", target="mcp:demo-echo__echo")],
+    )
+    EvidenceWriter(two_logs[WRITER_RUNNER]).outcome(task_id="task-1", actor=ACTOR, agent=AGENT, ts=ts(6))
+    findings = reconcile_sources(two_logs)
+    assert [(f.code, f.source, f.line) for f in findings] == [(WRONG_WRITER, WRITER_RUNNER, 3)]
+    assert "wrong_writer [runner line 3 task=task-1]" in str(findings[0])
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_a_deleted_runner_record_is_a_finding(two_logs):
+    run_split_task(two_logs, "task-1")
+    lines = two_logs[WRITER_RUNNER].read_text().splitlines()
+    two_logs[WRITER_RUNNER].write_text("\n".join(lines[:-1]) + "\n")  # drop the outcome
+    assert codes(reconcile_sources(two_logs)) == [MISSING_OUTCOME]
+    two_logs[WRITER_RUNNER].write_text("\n".join(lines[1:]) + "\n")  # drop the admission
+    assert set(codes(reconcile_sources(two_logs))) == {UNKNOWN_TASK_ID, MISSING_ADMISSION}
+
+
+# @verifies R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(("second", "where"), [(0, "precedes"), (9, "follows")])
+def test_gateway_records_outside_the_task_window_are_out_of_order(two_logs, second, where):
+    run_split_task(two_logs, "task-1")
+    EvidenceWriter(two_logs[WRITER_GATEWAY]).tool_call(
+        task_id="task-1", actor=ACTOR, agent=AGENT, decision="allow", target="mcp:demo-echo__echo", ts=ts(second)
+    )
+    findings = reconcile_sources(two_logs)
+    if where == "precedes":  # also a timestamp regression inside the gateway's own log
+        assert [(f.code, f.source, f.line) for f in findings] == [
+            (OUT_OF_ORDER, WRITER_GATEWAY, 3),
+            (OUT_OF_ORDER, WRITER_GATEWAY, 3),
+        ]
+        assert "earlier than the previous record" in findings[0].message
+    else:
+        assert [(f.code, f.source) for f in findings] == [(OUT_OF_ORDER, WRITER_GATEWAY)]
+    assert where in findings[-1].message
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_gateway_records_for_an_unadmitted_task_and_bad_lines_are_findings(two_logs):
+    run_split_task(two_logs, "task-1")
+    EvidenceWriter(two_logs[WRITER_GATEWAY]).tool_call(
+        task_id="task-ghost", actor=ACTOR, agent=AGENT, decision="allow", target="mcp:demo-echo__echo", ts=ts(4)
+    )
+    write_raw(two_logs[WRITER_GATEWAY], ["{not json"])
+    findings = reconcile_sources(two_logs)
+    assert sorted((f.code, f.source) for f in findings) == sorted(
+        [
+            (MALFORMED_RECORD, WRITER_GATEWAY),
+            (UNKNOWN_TASK_ID, WRITER_GATEWAY),
+            (MISSING_ADMISSION, None),
+            (MISSING_OUTCOME, None),
+        ]
+    )
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_cli_reconciles_runner_and_gateway_logs(two_logs, tmp_path, capsys):
+    run_split_task(two_logs, "task-1")
+    args = [str(two_logs[WRITER_RUNNER]), "--gateway-log", str(two_logs[WRITER_GATEWAY]), "--expect", "task-1"]
+    assert cli_main(args) == 0
+    assert capsys.readouterr().out.strip() == "reconciled"
+
+    write_raw(two_logs[WRITER_GATEWAY], [raw("task-1", "admission", ts=ts(8))])
+    assert cli_main(args) == 1
+    assert "wrong_writer [gateway line 3 task=task-1]" in capsys.readouterr().out
+
+    assert cli_main([str(two_logs[WRITER_RUNNER]), "--gateway-log", str(tmp_path / "absent.jsonl")]) == 2
+    # Single-log mode keeps its old behaviour: a tool_call in the one log is fine there.
+    assert cli_main([str(two_logs[WRITER_GATEWAY])]) == 1  # (no admission in it, so unknown/missing)
+
+
+# --- Unreadable lines are findings, never crashes (any source) -------------------------
+
+UNREADABLE_LINES = {
+    "invalid-utf8": b'{"ts": "2026-10-01T12:00:00Z", "task_id": "\xff\xfe"}',
+    "truncated-utf8": b'{"actor": "\xc3"}',
+    "deep-nesting": b"[" * 100_000 + b"]" * 100_000,
+    "huge-integer": b'{"n": ' + b"9" * 10_000 + b"}",
+    "unpaired-surrogate": json.dumps(raw("task-1", "tool_call", ts=ts(4), decision="allow",
+                                         target="mcp:x", actor="\ud800")).encode(),
+    "not-json": b"{not json",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(UNREADABLE_LINES))
+@pytest.mark.parametrize("writer", [WRITER_RUNNER, WRITER_GATEWAY])
+def test_unreadable_lines_in_either_log_are_malformed_record_findings(two_logs, capsys, kind, writer):
+    run_split_task(two_logs, "task-1")
+    with open(two_logs[writer], "ab") as fh:
+        fh.write(UNREADABLE_LINES[kind] + b"\n")
+    findings = reconcile_sources(two_logs, expected_task_ids=["task-1"])
+    assert [(f.code, f.source) for f in findings] == [(MALFORMED_RECORD, writer)]
+    args = [str(two_logs[WRITER_RUNNER]), "--gateway-log", str(two_logs[WRITER_GATEWAY]), "--expect", "task-1"]
+    assert cli_main(args) == 1  # a finding, not a traceback
+    assert "malformed_record" in capsys.readouterr().out
+    # The merged chain still reads (the bad line is simply not part of it).
+    assert [r.record.event for r in read_merged_chain(two_logs, "task-1")][0] == "admission"
+
+
+@pytest.mark.parametrize("kind", sorted(UNREADABLE_LINES))
+def test_unreadable_lines_in_a_single_log_are_findings_and_read_errors(writer, log_path, kind):
+    run_task(writer, "task-1")
+    with open(log_path, "ab") as fh:
+        fh.write(UNREADABLE_LINES[kind] + b"\n")
+    assert codes(reconcile_file(log_path)) == [MALFORMED_RECORD]
+    with pytest.raises(EvidenceError, match=":6:"):
+        read_records(log_path)
+
+
+@pytest.mark.parametrize("error", [RecursionError("maximum recursion depth exceeded"), ValueError("digits")])
+def test_parser_errors_json_may_raise_become_malformed_records(two_logs, monkeypatch, error):
+    """Python 3.12's json raises RecursionError on deep nesting (3.14 no longer
+    does at these depths), and ValueError on over-long integers: both must be
+    findings, whichever interpreter reads the log."""
+    import poc.evidence.log as log_module
+
+    run_split_task(two_logs, "task-1")
+    write_raw(two_logs[WRITER_GATEWAY], ['{"suspect": true}'])
+    real_loads = log_module.json.loads
+
+    def loads(text, *a, **k):
+        if "suspect" in text:
+            raise error
+        return real_loads(text, *a, **k)
+
+    monkeypatch.setattr(log_module.json, "loads", loads)
+    findings = reconcile_sources(two_logs, expected_task_ids=["task-1"])
+    assert [(f.code, f.source, f.line) for f in findings] == [(MALFORMED_RECORD, WRITER_GATEWAY, 3)]

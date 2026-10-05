@@ -113,21 +113,48 @@ class EvidenceWriter:
         return self.record(task_id=task_id, actor=actor, agent=agent, event=EVENT_OUTCOME, **kw)
 
 
-def iter_lines(path: str | os.PathLike[str]) -> Iterator[tuple[int, str]]:
-    """Yield ``(line_number, text)`` for every non-blank line (1-based numbering)."""
-    with open(path, encoding="utf-8") as fh:
+def iter_lines(path: str | os.PathLike[str]) -> Iterator[tuple[int, str | bytes]]:
+    """Yield ``(line_number, text)`` for every non-blank line (1-based numbering).
+
+    The file is read as bytes and each line decoded on its own: a line that is
+    not valid UTF-8 is yielded as its raw ``bytes``, which ``parse_line``
+    rejects, so one bad line is one malformed record, never an aborted read.
+    """
+    with open(path, "rb") as fh:
         for lineno, raw in enumerate(fh, start=1):
-            text = raw.strip()
-            if text:
-                yield lineno, text
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                yield lineno, line.decode("utf-8")
+            except UnicodeDecodeError:
+                yield lineno, line
 
 
-def parse_line(text: str) -> EvidenceRecord:
-    """Parse and validate one JSONL line; raises ``EvidenceError`` if invalid."""
+def parse_line(text: str | bytes) -> EvidenceRecord:
+    """Parse and validate one JSONL line; raises ``EvidenceError`` if invalid.
+
+    Every way a line can be unreadable ends as ``EvidenceError``: not UTF-8,
+    not JSON (including numbers beyond Python's integer-digit limit), nested
+    beyond the recursion limit, or carrying an unpaired surrogate escape that
+    could not be written back out as UTF-8.
+    """
+    if isinstance(text, bytes):
+        raise EvidenceError("line is not valid UTF-8")
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise EvidenceError(f"not valid JSON: {exc.msg}") from exc
+    except ValueError as exc:  # e.g. an integer over sys.get_int_max_str_digits()
+        raise EvidenceError(f"not valid JSON: {str(exc)[:200]}") from exc
+    except RecursionError as exc:
+        raise EvidenceError("not valid JSON: nested too deeply") from exc
+    try:
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EvidenceError("record contains an unpaired surrogate escape") from exc
+    except RecursionError as exc:  # pragma: no cover - json.loads would have failed first
+        raise EvidenceError("not valid JSON: nested too deeply") from exc
     return EvidenceRecord.from_dict(data)
 
 

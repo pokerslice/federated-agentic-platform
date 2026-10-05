@@ -225,7 +225,10 @@ counters. The CLI binds exactly one listening socket. Each gateway session is bo
 one task (`TaskContext`) when it is created, never by anything the task sends.
 
 **Deployment requirements for the containerised gateway (WI#11/WI#13).** These come from
-the WI#8 egress review and are not yet enforced here, because this story ships no image:
+the WI#8 egress review. The demo's gateway container (WI#11, see *Agent stub and end-to-end
+demo* below) enforces the forwarding rule (a sysctl) and the per-task binding, but only
+*detects* violations of the listener rule. The ACA gateway app (WI#13) must meet all three
+again:
 
 - The gateway container is attached to every task network at once, and a sandbox can
   reach any port the container listens on. The image must listen only on the gateway
@@ -241,16 +244,159 @@ Known limits: catalogued servers are pinned by module and arguments, not by an
 image/content digest. The server's self-reported version is not checked against the
 catalogue `version`. Catalogued upstream servers currently run as the gateway's own
 user, with its filesystem view: there is no process isolation between the gateway and
-the servers it launches yet (that lands with the containerised gateway, WI#11/WI#13).
+the servers it launches yet. The WI#11 demo container isolates both from the host, not
+from each other; per-server isolation remains open (WI#13).
 Until then, keep every catalogue `launch.module` inside the `poc.*` namespace. Only `tools/*` is exposed; resources, prompts and completion
 requests get method-not-found.
 
-Tests are in `tests/test_sandbox.py`, `tests/test_egress.py`, `tests/test_gateway.py` and
-`tests/test_infra.py`. Tests marked `docker` need a running daemon, and tests marked
+Tests are in `tests/test_sandbox.py`, `tests/test_egress.py`, `tests/test_gateway.py`,
+`tests/test_demo.py` and `tests/test_infra.py`. Tests marked `docker` need a running daemon, and tests marked
 `azure` need an active `az login` session (read-only calls only). Both kinds run by default
 and fail rather than skip when what they need is missing. `tests/test_gateway.py` needs no
 Docker, but one test binds a local TCP port. Setup: `python3 -m venv .venv &&
 .venv/bin/pip install pytest "mcp>=2.3,<3" jsonschema uvicorn`, then `.venv/bin/pytest -q`.
+
+## Agent stub and end-to-end demo (`poc/agent/`, `poc/run-demo.sh`)
+
+Implemented in WI#11. `bash poc/run-demo.sh [--evidence-dir DIR]` runs one agent task through
+every path. It then prints the task's evidence chain, the reconciliation result
+(`python -m poc.evidence RUNNER_LOG --gateway-log GATEWAY_LOG --expect TASK_ID`) and an
+enforcement check. Exit status: 0 if the task completed, its chain reconciles and every path
+was enforced; 1 if any of those did not hold; 2 if setup, evidence reading or cleanup failed.
+After a cleanup failure the chain is still printed. `--substrate` accepts only `docker` until
+the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a normal exit.
+
+- **Agent stub** (`poc/agent/stub.py`, `python -m poc.agent`; tool and step names are in
+  `poc/agent/plan.py`). This is an MCP client (official SDK, streamable HTTP) that runs
+  inside the sandbox. The platform gives it the gateway address
+  (`SANDBOX_GATEWAY_HOST`/`SANDBOX_GATEWAY_PORT`) and its task identity
+  (`SANDBOX_TASK_ID`, `SANDBOX_ISSUED_AT`), and no credentials. It reports what
+  `tools/list` returned (the full entries, server info and instructions). It then calls
+  `demo-echo__echo` (approved), `rogue-echo__echo` (server not catalogued) and
+  `demo-echo__shout` (a tool the demo server serves but the catalogue does not register).
+  Finally it opens a TCP connection straight to `1.1.1.1:443`; the target must be an IP
+  literal, so no name lookup is involved. Each step runs on its own, and one failing does not
+  skip the others. Only the gateway's denial code (`-32010`) counts as `denied`; any other
+  error is `error`. One JSON line per step is the task's own account, not evidence.
+- **Nothing mocked in between** (`poc/agent/demo.py`). The real `SandboxRunner` drives
+  `DockerSubstrate` with the gateway-only task network. The gateway is
+  `python -m poc.gateway` with the repo catalogue, running in its own container.
+- **Two evidence files, one per writer.** The runner's `runner.jsonl` (admission, observed
+  bypass attempts, outcome) stays on the host and is never mounted into any container. The
+  gateway writes `gateway.jsonl` (tool-call decisions). That file is the only host path its
+  container sees, through a bind mount of the single file. The evidence directory's path is
+  refused if it contains a character that could change the `--mount` spec. Reconciliation
+  merges the two files by timestamp and enforces who may write what: `tool_call` only from
+  the gateway file; `admission`, `egress_attempt` and `outcome` only from the runner file. A
+  record in the wrong file is a `wrong_writer` finding and never joins the chain. A timestamp
+  that goes backwards within one file is an `out_of_order` finding. Each file now has a
+  single writer, so no file is appended to from both sides of the Docker Desktop VM. A line
+  that cannot be read (not UTF-8, not JSON, nested too deeply, an unpaired surrogate) is a
+  `malformed_record` finding in either file, never a crash. The merge assumes the host clock
+  (runner) and the Docker VM clock (gateway) agree to well under the second between
+  admission and the first tool call. A larger skew shows up as false `out_of_order`
+  findings: it fails loudly and is never silently accepted.
+  **Residual risk:** the gateway file is only as trustworthy as the gateway container.
+  Whoever controls the container (the gateway or a catalogued upstream server it launches)
+  can rewrite or drop its own `tool_call` records, though not the runner's records. Closing
+  that needs the records hash-chained or HMAC'd with a key held outside the container. That
+  is not implemented here.
+- **One gateway process per task.** The gateway CLI is bound to one task id, and the task id
+  is issued inside `admit`. `GatewayBoundSubstrate` therefore starts the gateway process
+  right after the inner `admit`. It stops the process as soon as the task process has ended,
+  before the runner records the outcome. That holds even when the run itself raises, in which
+  case the gateway is stopped before the runner records the `error` outcome. If the process
+  cannot start, the sandbox is torn down, and the runner log records a denied admission and
+  an `aborted` outcome (`GATEWAY_UNAVAILABLE`). If stopping it fails after the task ran:
+  - the task's result is kept;
+  - the task is failed, with a denied `egress_attempt` whose reason is `GATEWAY_STOP_FAILED`;
+  - the demo still prints the chain and exits 2.
+- **Gateway container.** PID 1 sleeps until a deadline (the task budget plus 300 s), then the
+  container exits and `--rm` removes it even if the demo is killed. The container runs as the
+  host's non-root uid (a fixed non-root uid if the host user is root) and is read-only, with
+  `--cap-drop ALL`, `no-new-privileges` and no published ports. It sits on its own internal
+  home network. Both images also default to a non-root `USER`. IP forwarding is set to 0 for
+  IPv4 and IPv6, because Docker leaves it on in a container's namespace. After start, the
+  demo `docker inspect`s the container and its network and compares them exactly
+  (`gateway_config_problems`). The container is checked on 35 `HostConfig` fields: security
+  options, sysctls, tmpfs, capabilities, mounts, namespaces, devices, runtime, memory and
+  pids, among others. It also checks the user, the attached networks, and the network's
+  driver, internal flag, IPv6 setting and members (exactly the gateway). Anything else fails
+  closed. Only three normalisations are applied:
+  - an unset collection, reported as `null` or as empty depending on field and version,
+    counts as unset;
+  - a mount's empty or false fields are dropped before comparing;
+  - Docker's default `MaskedPaths`/`ReadonlyPaths` differ between versions, so a core set
+    must be present rather than one list being pinned.
+
+  Daemon defaults are pinned as this Docker (Desktop, cgroup v2) reports them, for example
+  `IpcMode`/`CgroupnsMode` `private`. A daemon configured otherwise fails closed. Forwarding
+  is read back at start and again in `serve`, once the task network is attached.
+- **Listening sockets: detection, not enforcement.** Nothing stops a process in the gateway
+  container from opening a socket. The demo reads the container's `/proc/net` tables (TCP,
+  UDP and UDP-Lite for v4 and v6, raw, SCTP endpoints, packet sockets bound to a protocol)
+  at three points:
+  - at start, where nothing may be exposed;
+  - right after the gateway process starts, where only TCP on the gateway port may be
+    exposed;
+  - again at stop, where anything else fails the task and is recorded as a denied
+    `egress_attempt` with reason `GATEWAY_EXPOSED_SOCKET`.
+
+  Loopback-bound sockets, such as Docker's embedded resolver, and Docker's own protocol-0
+  packet socket cannot receive anything from a task network and are ignored. Raw and packet
+  sockets also need `CAP_NET_RAW`, which the container lacks. A socket opened and closed
+  between two checks is not seen. At stop, the container's own Python repeatedly sends
+  `kill(-1, SIGKILL)`, which reaches every process but PID 1 and the caller, and then lists
+  survivors. It repeats until none is left, so processes forked meanwhile die too. If
+  anything is still alive after 10 s, the stop fails. A process's state is read after the
+  *last* `") "` of `/proc/<pid>/stat`, so a process cannot pass for a zombie by its name.
+- **Probes cannot be steered or silenced.** Contained code can write to the gateway
+  container's tmpfs (`HOME=/tmp`), so the host never runs anything there that such files
+  could influence:
+  - tools and interpreters are named by absolute path on the read-only image (`/bin/sh`,
+    `/bin/cat`, `/usr/local/bin/python3`);
+  - every Python the host starts is isolated (`-I`: no `PYTHON*` environment, no user site
+    directory, so no planted `.pth`/`sitecustomize`/`usercustomize`), and `/app` is put on
+    `sys.path` by an explicit bootstrap. This covers the gateway itself, the survivor
+    listing and kill, and the agent stub in the sandbox.
+  - every probe ends its output with a terminator carrying a per-call nonce. Output that is
+    empty, cut short or garbled is a failure, never "nothing found";
+  - after each task the container's `/tmp` is emptied, and the stop fails unless it is
+    empty, so nothing written during one task is present for the next.
+
+  Remaining gap: the catalogued upstream servers are started by the gateway code
+  (`poc/gateway`), not by the host, and are not isolated this way. Inside one task, a
+  compromised upstream can therefore influence a later upstream launch. That falls under
+  the residual risk above: the gateway container is one trust domain.
+- **Interrupted runs.** SIGTERM unwinds through the same cleanup as a normal exit: the
+  gateway is stopped, the sandbox is torn down, and the container and networks are removed.
+  This is tested by signalling `poc/run-demo.sh` mid-task. SIGKILL cleanup is best effort:
+  - the gateway container exits at its deadline and `--rm` removes it;
+  - the sandbox self-destructs;
+  - networks are left behind until the next demo run, which first removes stale resources
+    by label: gateway containers and home networks past their `fa.gateway.deadline` label,
+    and task networks whose sandbox is gone and that are older than 300 s.
+
+  Live resources from a concurrent run are never touched.
+- **Images** (`poc/agent/Dockerfile`, targets `agent` and `gateway`). Each `COPY` names its
+  files one by one: the agent image holds `poc/agent/{__init__,__main__,plan,stub}.py`. The
+  gateway image holds the catalogue, `poc/gateway`, `poc/evidence` and the two `poc/sandbox`
+  modules it imports. The `.dockerignore` allows exactly those files, so stray or untracked
+  files cannot enter. The base image is `python:3.12-slim`, pinned by digest. There is no
+  `# syntax=` frontend directive. Wheels are installed with `--require-hashes` from
+  `poc/agent/requirements.txt`, which pins a sha256 for every Linux x86_64/aarch64 wheel. The
+  hashes come from PyPI's metadata when the pins were set (trust on first use). The tag is
+  a digest of exactly the build inputs. The first run builds both images, which needs
+  network access.
+
+`tests/test_demo.py` runs `poc/run-demo.sh` once and asserts every scenario on the merged
+evidence and on Docker's own inventory. Where a scenario is about what the task received
+(result, denials, failed connection, tool metadata), it also checks the task's output.
+Separately, a live gateway container is `docker inspect`ed from the test, and each
+fail-closed check (config, forwarding at start and in `serve`, sockets at start, `serve` and
+stop, for every socket table) is driven to fail on its own. Known limits: the gateway serves
+one task at a time (one port, one process). Images are kept after a demo run, and the test
+removes only the images it built.
 
 ## Azure runtime (`infra/`)
 

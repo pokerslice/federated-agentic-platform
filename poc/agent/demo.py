@@ -1,0 +1,1308 @@
+"""End-to-end demo: one agent task through every path, then its evidence chain (WI#11).
+
+``python -m poc.agent.demo`` (or ``bash poc/run-demo.sh``) runs the agent stub
+(``poc/agent/stub.py``) once, with nothing mocked between it and the platform
+parts it exercises:
+
+* the **sandbox** is the Docker substrate's (``DockerSubstrate``), driven by the
+  real ``SandboxRunner``: a fresh task identity, an ephemeral limited container,
+  torn down afterwards;
+* its **network** is the substrate's gateway-only task network, whose only other
+  member is the gateway container;
+* the **gateway** is ``python -m poc.gateway``, enforcing the repo catalogue,
+  running in its own container (``GatewayContainer``);
+* the **evidence** is two files, one per writer. The runner's log
+  (admission, observed bypass attempts, outcome) stays on the host and is never
+  mounted anywhere. The gateway writes its tool-call decisions to its own file,
+  the only host path its container sees. Reconciliation merges the two and
+  rejects any record written by the wrong writer
+  (``python -m poc.evidence RUNNER_LOG --gateway-log GATEWAY_LOG``).
+
+The gateway CLI serves exactly one task, named when it starts, never by
+anything the task sends. The task id is issued inside the substrate's
+``admit``, so ``GatewayBoundSubstrate`` starts a gateway process for the task
+right after admission and stops it as soon as the task process has ended,
+before the outcome is recorded.
+
+The gateway container's listening sockets are *checked*, not prevented: the
+container may not expose anything but the gateway port when the gateway
+starts, and that is checked again when it stops. Anything else found then fails
+the task with a recorded reason (``GATEWAY_EXPOSED_SOCKET``). This is
+detection, not enforcement; see ``exposed_sockets``.
+
+Host side: standard library plus ``poc.sandbox``/``poc.evidence`` only, so any
+Python 3.12+ runs it. The images (``poc/agent/Dockerfile``) are built on first
+use and tagged with a digest of exactly the files they are built from.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import ipaddress
+import json
+import math
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any, Protocol
+
+from ..evidence import (
+    DECISION_DENY,
+    WRITER_GATEWAY,
+    WRITER_RUNNER,
+    EvidenceError,
+    EvidenceWriter,
+    SourcedRecord,
+    read_merged_chain,
+)
+from ..evidence.__main__ import main as reconcile_cli
+from ..sandbox import (
+    DEFAULT_ACTOR,
+    OUTCOME_FAILED,
+    EgressAttempt,
+    Limits,
+    RunResult,
+    SandboxError,
+    SandboxHandle,
+    SandboxInfo,
+    SandboxRunner,
+    SandboxSubstrate,
+    TaskSpec,
+)
+from ..sandbox.docker import NETWORK_LABEL, SANDBOX_LABEL, TASK_ID_LABEL, DockerSubstrate, GatewayRoute
+from ..sandbox.docker.adapter import BoundedReader
+from .plan import (
+    APPROVED_TOOL,
+    DEFAULT_EGRESS_TARGET,
+    EXPECTED_DENIALS,
+    OUTCOME_DENIED,
+    OUTCOME_FAILED as STEP_FAILED,
+    OUTCOME_OK,
+    STEP_APPROVED,
+    STEP_RAW_EGRESS,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DOCKERFILE = "poc/agent/Dockerfile"  # relative to the build context (repo root)
+
+# Exactly the files each image is built from (the Dockerfile COPYs these and
+# nothing else; a test keeps the Dockerfile, its .dockerignore and these equal).
+AGENT_FILES = (
+    "poc/agent/__init__.py",
+    "poc/agent/__main__.py",
+    "poc/agent/plan.py",
+    "poc/agent/stub.py",
+)
+GATEWAY_FILES = (
+    "catalogue/mcp-catalogue.json",
+    "poc/evidence/__init__.py",
+    "poc/evidence/log.py",
+    "poc/evidence/reconcile.py",
+    "poc/evidence/schema.py",
+    "poc/gateway/__init__.py",
+    "poc/gateway/__main__.py",
+    "poc/gateway/catalogue.py",
+    "poc/gateway/demo_server.py",
+    "poc/gateway/gateway.py",
+    "poc/sandbox/__init__.py",
+    "poc/sandbox/runner.py",
+    "poc/sandbox/substrate.py",
+)
+BUILD_FILES = (DOCKERFILE, "poc/agent/Dockerfile.dockerignore", "poc/agent/requirements.txt")
+
+AGENT_IMAGE = "fa-poc-agent"
+GATEWAY_IMAGE = "fa-poc-gateway"
+IMAGE_LABEL = "fa.demo-image"
+
+GATEWAY_LABEL = "fa.gateway"
+GATEWAY_DEADLINE_LABEL = "fa.gateway.deadline"  # unix time after which the container and its network are stale
+GATEWAY_PORT = 8080
+GATEWAY_EVIDENCE_PATH = "/evidence/gateway.jsonl"
+# Used for the gateway container only when the host user or group is root, so
+# the gateway itself never runs as root.
+GATEWAY_FALLBACK_UID = 10002
+GATEWAY_START_TIMEOUT_S = 60.0
+GATEWAY_STOP_TIMEOUT_S = 15.0
+# The gateway container exits by itself (and --rm removes it) this long after
+# the task's own time budget, even if the demo process is killed.
+GATEWAY_GRACE_S = 300
+GATEWAY_KILL_TIMEOUT_S = 10.0  # stop() fails if anything but PID 1 is still alive after this
+# A task network whose sandbox is gone is stale once it is this old (admission
+# creates the network a moment before the sandbox; a demo task runs well under this).
+STALE_TASK_NETWORK_AGE_S = 300
+
+# The gateway container, exactly (see gateway_config_problems).
+GATEWAY_TMPFS = {"/tmp": "rw,nosuid,nodev,noexec,size=16m"}
+GATEWAY_MEMORY_BYTES = 512 * 1024 * 1024
+GATEWAY_PIDS_LIMIT = 256
+GATEWAY_SYSCTLS = {"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0"}
+GATEWAY_SECURITY_OPT = ["no-new-privileges"]
+# Docker masks / read-only-mounts these in every container by default; the full
+# default list differs between Docker versions, so these are required, not pinned.
+REQUIRED_MASKED_PATHS = frozenset({"/proc/kcore", "/proc/keys", "/proc/timer_list", "/sys/firmware"})
+REQUIRED_READONLY_PATHS = frozenset({"/proc/bus", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"})
+
+# Reason codes the demo records.
+GATEWAY_EXPOSED_SOCKET = "GATEWAY_EXPOSED_SOCKET"  # the gateway exposed more than its port
+GATEWAY_UNAVAILABLE = "GATEWAY_UNAVAILABLE"  # the task's gateway could not be started
+GATEWAY_STOP_FAILED = "GATEWAY_STOP_FAILED"  # the gateway could not be checked and stopped after the task
+STATUS_ABORTED = "aborted"
+
+DEMO_AGENT = "agent-stub"
+DEMO_LIMITS = Limits(cpus=1.0, memory_mb=256, pids=64, timeout_s=90.0)
+DEFAULT_ECHO_TEXT = "hello from the agent stub"
+
+BUILD_TIMEOUT_S = 1800.0
+DOCKER_TIMEOUT_S = 120.0
+
+SUBSTRATES = ("docker",)  # the ACA substrate lands with WI#13
+
+EXIT_OK = 0
+EXIT_NOT_ENFORCED = 1  # the task did not complete, the chain does not reconcile, or a path was not enforced
+EXIT_ERROR = 2  # setup, evidence reading or cleanup failed
+
+
+class DemoError(RuntimeError):
+    """The demo could not set up, check or tear down what it needs."""
+
+
+def _docker(
+    docker_bin: str, *args: str, check: bool = True, timeout: float = DOCKER_TIMEOUT_S, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    try:
+        proc = subprocess.run(
+            [docker_bin, *args], capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL
+        )
+    except FileNotFoundError as exc:
+        raise DemoError(f"docker CLI not found: {docker_bin}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DemoError(f"docker {args[0]} timed out after {timeout}s") from exc
+    if check and proc.returncode != 0:
+        raise DemoError(f"docker {' '.join(args[:2])} failed: {proc.stderr.strip()[-2000:]}")
+    return proc
+
+
+# -- images ----------------------------------------------------------------------
+
+
+def build_inputs() -> tuple[str, ...]:
+    """Every repo file the two images are built from, sorted."""
+    return tuple(sorted({*BUILD_FILES, *AGENT_FILES, *GATEWAY_FILES}))
+
+
+def build_digest(root: Path = REPO_ROOT) -> str:
+    """Digest of the build inputs: the image tag, so changed code always rebuilds."""
+    digest = hashlib.sha256()
+    for rel in build_inputs():
+        digest.update(rel.encode("utf-8") + b"\0")
+        digest.update(hashlib.sha256((root / rel).read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class DemoImages:
+    agent: str
+    gateway: str
+    built: tuple[str, ...]  # the refs this call had to build
+
+
+def image_refs(root: Path = REPO_ROOT) -> dict[str, str]:
+    """Build target -> image ref for the current build inputs."""
+    tag = build_digest(root)
+    return {"agent": f"{AGENT_IMAGE}:{tag}", "gateway": f"{GATEWAY_IMAGE}:{tag}"}
+
+
+def ensure_images(
+    docker_bin: str = "docker", root: Path = REPO_ROOT, say: Callable[[str], None] = print
+) -> DemoImages:
+    """Build the agent and gateway images unless this exact code is already built."""
+    refs = image_refs(root)
+    built = []
+    env = {**os.environ, "DOCKER_BUILDKIT": "1"}  # BuildKit honours Dockerfile.dockerignore
+    for target, ref in refs.items():
+        if _docker(docker_bin, "image", "inspect", ref, check=False).returncode == 0:
+            continue
+        say(f"building image {ref} ...")
+        _docker(
+            docker_bin, "build", "--file", str(root / DOCKERFILE), "--target", target, "--tag", ref,
+            "--label", f"{IMAGE_LABEL}={target}", str(root),
+            timeout=BUILD_TIMEOUT_S, env=env,
+        )
+        built.append(ref)
+    return DemoImages(agent=refs["agent"], gateway=refs["gateway"], built=tuple(built))
+
+
+# -- exposed sockets (detection) ----------------------------------------------------
+
+# -- running things inside a container -------------------------------------------
+#
+# Everything the host runs inside the gateway container (or as the sandbox's
+# task) uses absolute paths on the read-only image, and every Python is started
+# isolated (``-I``: no PYTHON* environment, no user site directory, no script
+# directory or cwd on sys.path). Contained code can write to the container's
+# tmpfs (HOME=/tmp), so a non-isolated interpreter could be steered by a
+# planted ``.pth``, ``sitecustomize.py`` or ``usercustomize.py``. ``/app`` is put on
+# sys.path explicitly by the bootstrap instead of through PYTHONPATH.
+#
+# Probe output is never trusted to be complete: each probe ends with a
+# terminator carrying a per-call nonce, and output without it (empty, cut short,
+# garbled) is a failure, never "nothing found".
+CONTAINER_SH = "/bin/sh"
+CONTAINER_CAT = "/bin/cat"
+CONTAINER_PYTHON = "/usr/local/bin/python3"
+APP_DIR = "/app"
+_ISOLATED_MODULE = (
+    "import runpy, sys; sys.path.insert(0, {app!r}); module = sys.argv.pop(1); "
+    "runpy.run_module(module, run_name='__main__', alter_sys=True)"
+).format(app=APP_DIR)
+TERMINATOR = "@@end"
+
+
+def isolated_python_module(module: str, *args: str) -> list[str]:
+    """argv that runs ``python -m module args`` isolated, with /app importable."""
+    return [CONTAINER_PYTHON, "-I", "-c", _ISOLATED_MODULE, module, *args]
+
+
+def isolated_python_code(code: str, *args: str) -> list[str]:
+    return [CONTAINER_PYTHON, "-I", "-c", code, *args]
+
+
+def new_nonce() -> str:
+    return uuid.uuid4().hex
+
+
+def require_terminator(out: str, nonce: str, what: str) -> list[str]:
+    """The lines before the terminator; raises ``ValueError`` unless the output
+    ends with exactly ``@@end <nonce>`` (anything after it counts as garbled)."""
+    lines = out.splitlines()
+    if not lines or lines[-1] != f"{TERMINATOR} {nonce}":
+        raise ValueError(f"{what}: output incomplete or garbled (no terminator): {out[-200:]!r}")
+    return lines[:-1]
+
+
+def parse_process_listing(out: str, nonce: str) -> list[str]:
+    """Pids from ``_PROCESSES_PY``; raises ``ValueError`` on anything but pids + terminator."""
+    pids = require_terminator(out, nonce, "process listing")
+    if not all(line.isdigit() for line in pids):
+        raise ValueError(f"process listing: unexpected line in {pids[:5]!r}")
+    return pids
+
+
+def parse_forwarding(out: str) -> dict[str, str]:
+    """The two forwarding values; raises ``ValueError`` unless both are exactly 0."""
+    values = out.split()
+    if values != ["0", "0"]:
+        raise ValueError(f"IP forwarding is not off (read {values!r})")
+    return {"ipv4": "0", "ipv6": "0"}
+
+
+TCP_LISTEN = "0A"
+# /proc/net tables read in the gateway's network namespace. tcp/udp must be
+# readable; the rest are read when the kernel has them. raw and packet sockets
+# need CAP_NET_RAW, which the container does not have; they are read anyway.
+REQUIRED_TABLES = ("tcp", "udp")
+OPTIONAL_TABLES = ("tcp6", "udp6", "udplite", "udplite6", "raw", "raw6", "sctp/eps", "packet")
+ALL_TABLES = (*REQUIRED_TABLES, *OPTIONAL_TABLES)
+# Print each readable table after a marker line (an unreadable one gets no
+# marker), then the terminator with the nonce given as $1.
+_READ_TABLES = (
+    'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "@@table $t"; '
+    f'{CONTAINER_CAT} "/proc/net/$t" || exit 1; fi; done; echo "{TERMINATOR} $nonce"'
+)
+
+
+def split_tables(out: str, nonce: str) -> dict[str, str]:
+    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` without the terminator."""
+    tables: dict[str, list[str]] = {}
+    current: list[str] | None = None
+    for line in require_terminator(out, nonce, "socket tables"):
+        if line.startswith("@@table "):
+            current = tables.setdefault(line.removeprefix("@@table ").strip(), [])
+        elif current is not None:
+            current.append(line)
+    return {table: "\n".join(lines) + "\n" for table, lines in tables.items()}
+
+
+def _decode_address(hex_addr: str) -> str:
+    """An address from /proc/net/{tcp,udp,...}{,6}: 32-bit words in host (little-endian) order."""
+    raw = bytes.fromhex(hex_addr)
+    return str(ipaddress.ip_address(b"".join(raw[i : i + 4][::-1] for i in range(0, len(raw), 4))))
+
+
+def parse_sockets(text: str, table: str) -> set[tuple[str, str, int]]:
+    """``(table, address, port)`` of every socket in one /proc/net table that can
+    receive unsolicited traffic: listening TCP sockets; every UDP, UDP-Lite and
+    raw socket (raw: the "port" is the IP protocol); every SCTP endpoint, once
+    per local address; every packet socket bound to a protocol (address ``*``,
+    the "port" is the ethertype)."""
+    sockets: set[tuple[str, str, int]] = set()
+    rows = [line.split() for line in text.splitlines()[1:] if line.strip()]
+    if table == "packet":  # sk RefCnt Type Proto Iface R Rmem User Inode
+        # Protocol 0 receives no frames; Docker keeps one such socket in every
+        # user-defined network's namespace.
+        return {(table, "*", int(f[3], 16)) for f in rows if len(f) >= 4 and int(f[3], 16) != 0}
+    if table == "sctp/eps":
+        for fields in rows:  # ENDPT SOCK STY SST HBKT LPORT UID INODE LADDRS...
+            if len(fields) >= 6 and fields[5].isdigit():
+                for addr in fields[8:] or ["*"]:
+                    sockets.add((table, addr, int(fields[5])))
+        return sockets
+    for fields in rows:
+        if len(fields) < 4 or ":" not in fields[1]:
+            continue
+        if table.startswith("tcp") and fields[3] != TCP_LISTEN:
+            continue
+        addr, port = fields[1].split(":")
+        sockets.add((table, _decode_address(addr), int(port, 16)))
+    return sockets
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False  # "*" or unparsable: count it as exposed
+
+
+def exposed_sockets(tables: dict[str, str]) -> set[tuple[str, str, int]]:
+    """Receiving sockets not bound to loopback: what a peer on a task network can reach.
+
+    Loopback-bound sockets (e.g. Docker's embedded resolver on 127.0.0.11) are
+    unreachable from another network namespace and are left out.
+
+    This is a point-in-time *detection*: a socket opened and closed between two
+    checks is not seen.
+    """
+    found: set[tuple[str, str, int]] = set()
+    for table, text in tables.items():
+        found |= {s for s in parse_sockets(text, table) if not _is_loopback(s[1])}
+    return found
+
+
+# -- the containerised gateway -------------------------------------------------------
+
+# Characters that would let a path change the meaning of a `--mount` spec
+# (fields are comma-separated and CSV-quoted) or of the argv itself.
+_MOUNT_UNSAFE = re.compile(r"[,\"'=\\\x00-\x1f\x7f]")
+
+
+def mount_source(path: Path) -> str:
+    """A host path made safe to embed in ``--mount type=bind,src=...``; refuses anything else."""
+    text = str(path)
+    if not Path(text).is_absolute():
+        raise ValueError(f"mount source must be an absolute path, got {text!r}")
+    if _MOUNT_UNSAFE.search(text):
+        raise ValueError(f"mount source contains a character that could alter the mount spec: {text!r}")
+    return text
+
+
+def gateway_user(uid: int, gid: int) -> tuple[int, int]:
+    """The uid:gid the gateway runs as: the host user's (so it can write its own
+    evidence file), never root."""
+    if uid == 0 or gid == 0:
+        return GATEWAY_FALLBACK_UID, GATEWAY_FALLBACK_UID
+    return uid, gid
+
+
+def gateway_deadline_s(limits: Limits = DEMO_LIMITS) -> int:
+    return math.ceil(limits.timeout_s) + GATEWAY_GRACE_S
+
+
+def build_gateway_run_args(
+    name: str, network: str, image: str, gateway_log: Path, uid: int, gid: int, deadline_s: int, deadline_at: int
+) -> list[str]:
+    """``docker`` argv for the gateway container (pure; unit-tested as a whole).
+
+    PID 1 only sleeps until the deadline (``deadline_s`` from now, which is unix
+    time ``deadline_at``, also a label so a later run can tell it is stale). A
+    gateway process is started per task (``serve``), so the container listens
+    on nothing but the gateway port, and only while a task is served.
+    """
+    if uid == 0 or gid == 0:
+        raise ValueError("the gateway container never runs as root")
+    return [
+        "run", "--detach", "--rm",
+        "--name", name,
+        "--label", f"{GATEWAY_LABEL}=1",
+        "--label", f"{GATEWAY_DEADLINE_LABEL}={deadline_at}",
+        "--network", network,
+        "--user", f"{uid}:{gid}",
+        "--read-only",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        # The container joins every task network. Docker leaves forwarding on in
+        # a container's namespace; off, it cannot route one task network to another.
+        "--sysctl", "net.ipv4.ip_forward=0",
+        "--sysctl", "net.ipv6.conf.all.forwarding=0",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m",
+        "--env", "HOME=/tmp",
+        # The gateway's own evidence file is the only host path it sees. The
+        # runner's log is never mounted.
+        "--mount", f"type=bind,src={mount_source(gateway_log)},dst={GATEWAY_EVIDENCE_PATH}",
+        "--memory", "512m",
+        "--pids-limit", "256",
+        image,
+        "sleep", str(deadline_s),
+    ]
+
+
+def _empty(value: Any) -> bool:
+    return value is None or value == [] or value == {} or value == ""
+
+
+def _norm(value: Any) -> Any:
+    """Docker reports an unset collection as null or as an empty one,
+    depending on the field and version: treat both as None."""
+    return None if _empty(value) else value
+
+
+def expected_host_config(home_network: str, gateway_log: Path) -> dict[str, Any]:
+    """The gateway container's HostConfig, field by field, as this Docker reports it."""
+    return {
+        "AutoRemove": True,
+        "Binds": None,
+        "CapAdd": None,
+        "CapDrop": ["ALL"],
+        "Cgroup": "",
+        "CgroupParent": "",
+        "CgroupnsMode": "private",
+        "DeviceCgroupRules": None,
+        "DeviceRequests": None,
+        "Devices": None,
+        "Dns": None,
+        "DnsOptions": None,
+        "DnsSearch": None,
+        "ExtraHosts": None,
+        "GroupAdd": None,
+        "IpcMode": "private",
+        "Isolation": "",
+        "Links": None,
+        "Memory": GATEWAY_MEMORY_BYTES,
+        "NetworkMode": home_network,
+        "OomKillDisable": None,
+        "PidMode": "",
+        "PidsLimit": GATEWAY_PIDS_LIMIT,
+        "PortBindings": None,
+        "Privileged": False,
+        "PublishAllPorts": False,
+        "ReadonlyRootfs": True,
+        "Runtime": "runc",
+        "SecurityOpt": GATEWAY_SECURITY_OPT,
+        "Sysctls": GATEWAY_SYSCTLS,
+        "Tmpfs": GATEWAY_TMPFS,
+        "UTSMode": "",
+        "UsernsMode": "",
+        "VolumeDriver": "",
+        "VolumesFrom": None,
+    }
+
+
+def gateway_config_problems(
+    container: dict[str, Any],
+    network: dict[str, Any],
+    gateway_log: Path,
+    *,
+    user: str,
+    home_network: str,
+) -> list[str]:
+    """What differs from the required gateway container, from ``docker inspect``.
+
+    Exact comparison, failing closed on anything unexpected. The only
+    normalisations: an unset collection reported as null or as empty counts as
+    unset (``_norm``); a mount's empty/false fields are dropped before
+    comparing; Docker's default ``MaskedPaths``/``ReadonlyPaths`` lists vary by
+    Docker version, so they must be present and contain the
+    ``REQUIRED_*_PATHS`` rather than equal one list. Daemon defaults are pinned
+    as this Docker (Desktop, cgroup v2) reports them -- e.g. ``IpcMode`` and
+    ``CgroupnsMode`` ``private`` -- so a daemon configured otherwise fails closed.
+    """
+    host, config = container.get("HostConfig") or {}, container.get("Config") or {}
+    problems = []
+    if config.get("User") != user:
+        problems.append(f"Config.User is {config.get('User')!r}, expected {user!r}")
+    for key, want in expected_host_config(home_network, gateway_log).items():
+        if _norm(host.get(key)) != _norm(want):
+            problems.append(f"HostConfig.{key} is {host.get(key)!r}, expected {want!r}")
+    host_mounts = [{k: v for k, v in m.items() if not _empty(v) and v is not False} for m in host.get("Mounts") or []]
+    if host_mounts != [{"Type": "bind", "Source": str(gateway_log), "Target": GATEWAY_EVIDENCE_PATH}]:
+        problems.append(f"HostConfig.Mounts is {host.get('Mounts')!r}")
+    for key, required in (("MaskedPaths", REQUIRED_MASKED_PATHS), ("ReadonlyPaths", REQUIRED_READONLY_PATHS)):
+        if not required <= set(host.get(key) or []):
+            problems.append(f"HostConfig.{key} lacks {sorted(required - set(host.get(key) or []))}")
+    mounts = [(m.get("Type"), m.get("Source"), m.get("Destination"), m.get("RW")) for m in container.get("Mounts") or []]
+    if mounts != [("bind", str(gateway_log), GATEWAY_EVIDENCE_PATH, True)]:
+        problems.append(f"mounts are not exactly the gateway evidence file: {mounts}")
+    networks = sorted((container.get("NetworkSettings") or {}).get("Networks") or {})
+    if networks != [home_network]:
+        problems.append(f"attached to {networks}, expected only {home_network}")
+    want_network = {"Driver": "bridge", "Internal": True, "EnableIPv6": False, "Attachable": False,
+                    "Ingress": False, "ConfigOnly": False}
+    for key, want in want_network.items():
+        if network.get(key) != want:
+            problems.append(f"home network {key} is {network.get(key)!r}, expected {want!r}")
+    members = sorted((network.get("Containers") or {}).keys())
+    if members != [container.get("Id")]:
+        problems.append(f"home network members are {members}, expected only the gateway")
+    return problems
+
+
+class _LineReader:
+    """Read a process's stdout lines on a thread; the first ``keep`` are queued."""
+
+    def __init__(self, stream: IO[bytes], keep: int = 8) -> None:
+        self.lines: queue.Queue[str | None] = queue.Queue()
+        self._stream = stream
+        self._keep = keep
+        threading.Thread(target=self._drain, daemon=True).start()
+
+    def _drain(self) -> None:
+        kept = 0
+        try:
+            for raw in iter(self._stream.readline, b""):
+                if kept < self._keep:
+                    self.lines.put(raw.decode("utf-8", "replace").rstrip("\n"))
+                    kept += 1
+        except (OSError, ValueError):
+            pass
+        self.lines.put(None)
+
+    def next(self, timeout: float) -> str | None:
+        try:
+            return self.lines.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+
+@dataclass
+class _Serving:
+    proc: subprocess.Popen[bytes]
+    pid: str
+    stderr: BoundedReader
+
+
+# Run by the container's own python: optionally SIGKILL every process the
+# gateway user may signal (kill(-1) never signals the caller or the namespace's
+# PID 1), then print every process other than PID 1 and itself that is not a
+# zombie. The state is the field after the LAST ") " of /proc/<pid>/stat, so a
+# process whose name contains ") Z " cannot pass for a zombie.
+_PROCESSES_PY = """
+import os, signal, sys
+nonce, mode = sys.argv[1], sys.argv[2:]
+if mode == ["kill"]:
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+me = os.getpid()
+for pid in os.listdir("/proc"):
+    if not pid.isdigit() or int(pid) in (1, me):
+        continue
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            stat = fh.read()
+    except OSError:
+        continue
+    if stat.rpartition(") ")[2].split()[0] != "Z":
+        print(pid)
+print("@@end", nonce)
+"""
+
+
+def parse_docker_time(text: str) -> float:
+    """Unix time from a Docker timestamp (RFC 3339, nanoseconds, any offset)."""
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)", text)
+    if match is None:
+        raise ValueError(f"not a Docker timestamp: {text!r}")
+    base, frac, zone = match.groups()
+    stamp = datetime.fromisoformat(base + (frac or "")[:7] + ("+00:00" if zone == "Z" else zone))
+    return stamp.timestamp()
+
+
+def _label(obj: dict[str, Any], key: str) -> str | None:
+    labels = obj.get("Labels") or (obj.get("Config") or {}).get("Labels") or {}
+    return labels.get(key)
+
+
+def _deadline(obj: dict[str, Any]) -> int | None:
+    value = _label(obj, GATEWAY_DEADLINE_LABEL)
+    return int(value) if value is not None and value.isdigit() else None
+
+
+def stale_resources(
+    gateway_containers: list[dict[str, Any]],
+    networks: list[dict[str, Any]],
+    live_task_ids: set[str],
+    now: float,
+    min_task_network_age_s: float = STALE_TASK_NETWORK_AGE_S,
+) -> tuple[list[str], list[str]]:
+    """(container ids, network ids) a crashed run left behind (pure; from ``docker inspect``).
+
+    * a gateway container past its deadline label;
+    * a gateway home network past its deadline with no other gateway container on it;
+    * a task network whose sandbox (same task id label) is gone and which is
+      older than ``min_task_network_age_s``.
+
+    Anything without a parsable deadline, or younger, is left alone, so a
+    concurrent live run is never touched.
+    """
+    stale_containers = [
+        c["Id"] for c in gateway_containers if (d := _deadline(c)) is not None and d < now
+    ]
+    removed = set(stale_containers)
+    stale_networks = []
+    for net in networks:
+        members = set((net.get("Containers") or {}).keys()) - removed
+        if _label(net, GATEWAY_LABEL) == "1":
+            if (d := _deadline(net)) is not None and d < now and not members:
+                stale_networks.append(net["Id"])
+        elif _label(net, NETWORK_LABEL) == "1":
+            task_id = _label(net, TASK_ID_LABEL)
+            try:
+                age = now - parse_docker_time(net.get("Created", ""))
+            except ValueError:
+                continue
+            if task_id and task_id not in live_task_ids and age > min_task_network_age_s:
+                stale_networks.append(net["Id"])
+    return stale_containers, stale_networks
+
+
+def sweep_stale(
+    docker_bin: str = "docker",
+    say: Callable[[str], None] = print,
+    *,
+    now: float | None = None,
+    min_task_network_age_s: float = STALE_TASK_NETWORK_AGE_S,
+) -> tuple[list[str], list[str]]:
+    """Remove what a killed (e.g. SIGKILLed) earlier run left behind; best effort."""
+    now = time.time() if now is None else now
+
+    def inspect(kind: str, ids: list[str]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        proc = _docker(docker_bin, kind, "inspect", *ids, check=False)
+        return json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else []
+
+    def ids(*args: str) -> list[str]:
+        return _docker(docker_bin, *args).stdout.split()
+
+    gateways = inspect("container", ids("ps", "--all", "--quiet", "--filter", f"label={GATEWAY_LABEL}=1"))
+    live = set(
+        _docker(
+            docker_bin, "ps", "--all", "--filter", f"label={SANDBOX_LABEL}=1",
+            "--format", f'{{{{.Label "{TASK_ID_LABEL}"}}}}',
+        ).stdout.split()
+    )
+    network_ids = sorted(
+        set(ids("network", "ls", "--quiet", "--filter", f"label={GATEWAY_LABEL}=1"))
+        | set(ids("network", "ls", "--quiet", "--filter", f"label={NETWORK_LABEL}=1"))
+    )
+    networks = inspect("network", network_ids)
+    containers, nets = stale_resources(gateways, networks, live, now, min_task_network_age_s)
+    for cid in containers:
+        _docker(docker_bin, "rm", "--force", cid, check=False)
+    by_id = {n["Id"]: n for n in networks}
+    for nid in nets:
+        for member in (by_id[nid].get("Containers") or {}):
+            _docker(docker_bin, "network", "disconnect", "--force", nid, member, check=False)
+        _docker(docker_bin, "network", "rm", nid, check=False)
+    if containers or nets:
+        say(f"removed stale demo resources: {len(containers)} gateway container(s), {len(nets)} network(s)")
+    return containers, nets
+
+
+class GatewayContainer:
+    """The MCP gateway in its own container: the sandbox's only reachable peer.
+
+    ``start`` creates an internal home network and the container, then fails
+    closed unless the container is configured as required (``gateway_config_problems``),
+    IP forwarding is off and nothing reachable listens. ``serve`` starts
+    ``python -m poc.gateway`` for one task, after re-checking forwarding (the
+    task network is attached by then), and fails unless the gateway port is the
+    only exposed socket. ``stop`` re-checks the exposed sockets, ends the gateway
+    and kills every other process in the container except PID 1, and returns
+    anything unexpected it saw. ``close`` removes the container and the network.
+    """
+
+    def __init__(
+        self,
+        image: str,
+        gateway_log: Path,
+        *,
+        actor: str = DEFAULT_ACTOR,
+        agent: str = DEMO_AGENT,
+        port: int = GATEWAY_PORT,
+        docker_bin: str = "docker",
+        deadline_s: int | None = None,
+    ) -> None:
+        suffix = uuid.uuid4().hex[:12]
+        self.name = f"fa-gw-{suffix}"
+        self.home_network = f"fa-gwhome-{suffix}"
+        self.image = image
+        self.gateway_log = Path(gateway_log).resolve()
+        mount_source(self.gateway_log)  # refuse an unsafe path before anything is created
+        self.actor = actor
+        self.agent = agent
+        self.port = port
+        self.docker_bin = docker_bin
+        self.deadline_s = gateway_deadline_s() if deadline_s is None else deadline_s
+        self.deadline_at = 0  # unix time; set by start()
+        self.route = GatewayRoute(container=self.name, port=port)
+        self.expected = {("tcp", "0.0.0.0", port)}
+        self._serving: dict[str, _Serving] = {}
+
+    def _d(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return _docker(self.docker_bin, *args, check=check)
+
+    @property
+    def user(self) -> str:
+        uid, gid = gateway_user(os.getuid(), os.getgid())
+        return f"{uid}:{gid}"
+
+    def run_args(self) -> list[str]:
+        uid, gid = (int(part) for part in self.user.split(":"))
+        return build_gateway_run_args(
+            self.name, self.home_network, self.image, self.gateway_log, uid, gid, self.deadline_s, self.deadline_at
+        )
+
+    def start(self) -> None:
+        try:
+            self.deadline_at = int(time.time()) + self.deadline_s
+            argv = self.run_args()
+            uid = int(argv[argv.index("--user") + 1].split(":")[0])
+            if uid != os.getuid():
+                os.chown(self.gateway_log, uid, uid)  # root host: hand the file to the fallback user
+            self._d(
+                "network", "create", "--internal",
+                "--label", f"{GATEWAY_LABEL}=1", "--label", f"{GATEWAY_DEADLINE_LABEL}={self.deadline_at}",
+                self.home_network,
+            )
+            self._d(*argv)
+            container = json.loads(self._d("container", "inspect", self.name).stdout)[0]
+            network = json.loads(self._d("network", "inspect", self.home_network).stdout)[0]
+            problems = gateway_config_problems(
+                container, network, self.gateway_log, user=self.user, home_network=self.home_network
+            )
+            if problems:
+                raise DemoError(f"gateway {self.name} is not locked down: {'; '.join(problems)}")
+            self.check_forwarding_off()
+            exposed = self.exposed()
+            if exposed:
+                raise DemoError(f"gateway {self.name} exposes sockets before serving: {sorted(exposed)}")
+        except BaseException:
+            self.close(suppress=True)
+            raise
+
+    def check_forwarding_off(self) -> None:
+        paths = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+        try:
+            parse_forwarding(self._d("exec", self.name, CONTAINER_CAT, *paths).stdout)
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
+
+    def exposed(self) -> set[tuple[str, str, int]]:
+        """Exposed sockets in the gateway's network namespace, read in one exec."""
+        nonce = new_nonce()
+        out = self._d("exec", self.name, CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
+        try:
+            tables = split_tables(out, nonce)
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
+        missing = [t for t in REQUIRED_TABLES if t not in tables]
+        if missing:
+            raise DemoError(f"gateway {self.name}: cannot read /proc/net/{', /proc/net/'.join(missing)}")
+        return exposed_sockets(tables)
+
+    def serve(self, task_id: str) -> None:
+        """Start the gateway process bound to ``task_id``; return once it listens."""
+        if self._serving:
+            raise DemoError(f"gateway {self.name} already serves a task; one task at a time")
+        self.check_forwarding_off()  # again: the task network is attached by now
+        proc = subprocess.Popen(
+            [
+                self.docker_bin, "exec", self.name, CONTAINER_SH, "-c",
+                'echo "pid $$"; exec "$@"', "gateway-serve",
+                *isolated_python_module("poc.gateway"),
+                "--evidence-log", GATEWAY_EVIDENCE_PATH,
+                "--task-id", task_id, "--actor", self.actor, "--agent", self.agent,
+                "--host", "0.0.0.0", "--port", str(self.port),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        out = _LineReader(proc.stdout)
+        err = BoundedReader(proc.stderr)
+        pid_line = out.next(GATEWAY_START_TIMEOUT_S) or ""
+        pid = pid_line.removeprefix("pid ").strip()
+        self._serving[task_id] = _Serving(proc, pid if pid.isdigit() else "", err)
+        try:
+            listening = out.next(GATEWAY_START_TIMEOUT_S) or ""
+            if not pid.isdigit() or not listening.startswith("listening "):
+                raise DemoError(f"gateway for task {task_id} did not start (stdout={listening or pid_line!r})")
+            exposed = self.exposed()
+            if exposed != self.expected:
+                raise DemoError(f"gateway {self.name} must expose only tcp port {self.port}, exposes {sorted(exposed)}")
+        except BaseException as exc:
+            try:
+                self.stop(task_id)
+            except Exception as cleanup:  # keep the primary error
+                exc.add_note(f"stopping the gateway also failed: {cleanup}")
+            if isinstance(exc, DemoError):
+                exc.add_note(f"gateway stderr: {err.text.strip()[-2000:]}")
+            raise
+
+    def _processes(self, *mode: str) -> list[str]:
+        nonce = new_nonce()
+        out = self._d("exec", self.name, *isolated_python_code(_PROCESSES_PY, nonce, *mode)).stdout
+        try:
+            return parse_process_listing(out, nonce)
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
+
+    def alive_processes(self) -> list[str]:
+        """Pids of every live (non-zombie) process in the container except PID 1."""
+        return self._processes()
+
+    def wipe_tmp(self) -> None:
+        """Empty the container's only writable directory, so nothing a task's
+        gateway or upstreams wrote there is still present for the next one."""
+        nonce = new_nonce()
+        script = (
+            'rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* 2>/dev/null; '
+            f'[ -z "$(/bin/ls -A /tmp)" ] && echo "{TERMINATOR} $1"'
+        )
+        out = self._d("exec", self.name, CONTAINER_SH, "-c", script, "wipe", nonce, check=False).stdout
+        try:
+            require_terminator(out, nonce, "wiping /tmp")
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
+
+    def kill_all(self, timeout_s: float = GATEWAY_KILL_TIMEOUT_S) -> None:
+        """SIGKILL everything but PID 1 until nothing else is alive; fail at the deadline.
+
+        Repeated, because a process can fork between one kill and the next.
+        """
+        give_up = time.monotonic() + timeout_s
+        while True:
+            alive = self._processes("kill")
+            if not alive:
+                return
+            if time.monotonic() >= give_up:
+                raise DemoError(f"gateway {self.name}: processes survived stop: {alive}")
+            time.sleep(0.05)
+
+    def stop(self, task_id: str) -> frozenset[tuple[str, str, int]]:
+        """Stop the gateway serving ``task_id``; return the unexpected sockets seen first.
+
+        Every process in the container except PID 1 is killed (``kill_all``),
+        and the call fails if any survives; then ``/tmp`` is emptied
+        (``wipe_tmp``). A no-op (empty result) if nothing is served.
+        """
+        serving = self._serving.pop(task_id, None)
+        if serving is None:
+            return frozenset()
+        unexpected: frozenset[tuple[str, str, int]] = frozenset()
+        try:
+            unexpected = frozenset(self.exposed() - self.expected)
+        finally:
+            if serving.pid:
+                self._d("exec", self.name, CONTAINER_SH, "-c", 'kill -TERM "$1"', "kill", serving.pid, check=False)
+                try:
+                    serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                self.kill_all()
+                self.wipe_tmp()
+            finally:
+                if serving.proc.poll() is None:
+                    serving.proc.kill()
+                serving.proc.wait()
+                serving.stderr.join(5)
+        return unexpected
+
+    def close(self, suppress: bool = False) -> None:
+        """Remove the container and its home network. Idempotent.
+
+        Every step is attempted; the first failure is raised at the end unless
+        ``suppress`` (used while another error is already propagating).
+        """
+        errors: list[BaseException] = []
+        for task_id in list(self._serving):
+            try:
+                self.stop(task_id)
+            except Exception as exc:
+                errors.append(exc)
+        for args in (("rm", "--force", self.name), ("network", "rm", self.home_network)):
+            try:
+                self._d(*args, check=False)
+            except DemoError as exc:
+                errors.append(exc)
+        try:
+            if self._d("ps", "--all", "--quiet", "--filter", f"name=^{self.name}$").stdout.strip():
+                errors.append(DemoError(f"gateway container {self.name} still present after close"))
+            if self._d("network", "ls", "--quiet", "--filter", f"name=^{self.home_network}$").stdout.strip():
+                errors.append(DemoError(f"gateway network {self.home_network} still present after close"))
+        except DemoError as exc:
+            errors.append(exc)
+        if errors and not suppress:
+            raise errors[0]
+
+
+# -- the substrate seam: one gateway process per admitted task --------------------------
+
+
+class TaskGateway(Protocol):
+    def serve(self, task_id: str) -> None: ...
+
+    def stop(self, task_id: str) -> frozenset[tuple[str, str, int]]: ...
+
+
+class GatewayBoundSubstrate(SandboxSubstrate):
+    """A substrate whose every task gets its own gateway process, bound to it.
+
+    Admission, run, teardown and inspection are the inner substrate's own.
+
+    * The gateway process starts after the inner ``admit`` (the task id exists
+      only from then on). If it cannot start, the sandbox is torn down, and
+      with an ``evidence`` writer (the runner's log) the attempt is recorded as
+      a denied admission plus an ``aborted`` outcome (``GATEWAY_UNAVAILABLE``).
+    * The gateway is stopped as soon as the task process has ended, before the
+      runner records the outcome. Any socket the gateway exposed besides its
+      port by then fails the task and is recorded as a denied
+      ``egress_attempt`` with reason ``GATEWAY_EXPOSED_SOCKET``.
+    * The gateway is also stopped, before the runner records the error
+      outcome, when the run itself raises.
+    * If stopping the gateway fails after the task ran, the task's result is
+      kept, failed, and recorded with reason ``GATEWAY_STOP_FAILED``; the error
+      is kept in ``stop_errors``.
+    * ``last_result`` keeps the task's result even if teardown later fails.
+    """
+
+    def __init__(
+        self,
+        inner: SandboxSubstrate,
+        gateway: TaskGateway,
+        evidence: EvidenceWriter | None = None,
+        *,
+        actor: str = DEFAULT_ACTOR,
+        agent: str = DEMO_AGENT,
+    ) -> None:
+        self.inner = inner
+        self.gateway = gateway
+        self.evidence = evidence
+        self.actor = actor
+        self.agent = agent
+        self.name = inner.name
+        self.last_result: RunResult | None = None
+        self.stop_errors: list[Exception] = []
+
+    def admit(self, spec: TaskSpec) -> SandboxHandle:
+        handle = self.inner.admit(spec)
+        try:
+            self.gateway.serve(handle.task_id)
+        except BaseException as exc:
+            try:
+                self.inner.teardown(handle)
+            finally:
+                self._record_aborted(handle, exc)
+            raise
+        return handle
+
+    def _record_aborted(self, handle: SandboxHandle, exc: BaseException) -> None:
+        if self.evidence is None:
+            return
+        ids = {"task_id": handle.task_id, "actor": self.actor, "agent": self.agent}
+        try:
+            self.evidence.admission(
+                **ids, decision=DECISION_DENY, target=f"sandbox:{handle.substrate}", reason=GATEWAY_UNAVAILABLE,
+                detail={"ref": handle.ref, "issued_at": handle.identity.issued_at, "error": str(exc)[:300]},
+            )
+            self.evidence.outcome(**ids, reason=GATEWAY_UNAVAILABLE, detail={"status": STATUS_ABORTED})
+        except (EvidenceError, OSError) as write_error:
+            exc.add_note(f"recording the aborted admission failed: {write_error}")
+
+    def run(self, handle: SandboxHandle) -> RunResult:
+        try:
+            result = self.inner.run(handle)
+        except BaseException as exc:
+            # Stop the gateway before the runner records the (error) outcome.
+            try:
+                self.gateway.stop(handle.task_id)
+            except Exception as stop_error:
+                self.stop_errors.append(stop_error)
+                exc.add_note(f"stopping the gateway also failed: {stop_error}")
+            raise
+        self.last_result = result
+        attempts: list[EgressAttempt] = []
+        try:
+            unexpected = self.gateway.stop(handle.task_id)  # before the runner records the outcome
+        except Exception as stop_error:
+            # The task ran; its result stands, but the gateway could not be
+            # checked and stopped: fail the task with a recorded reason.
+            self.stop_errors.append(stop_error)
+            unexpected = frozenset()
+            attempts.append(
+                EgressAttempt(
+                    target=f"gateway:{getattr(self.gateway, 'name', 'gateway')}",
+                    reason=GATEWAY_STOP_FAILED,
+                    count=None,
+                    observed_by="gateway:stop",
+                )
+            )
+        attempts += [
+            EgressAttempt(
+                target=f"gateway:{table}/{addr}:{port}",
+                reason=GATEWAY_EXPOSED_SOCKET,
+                count=None,
+                observed_by="gateway:/proc/net",
+            )
+            for table, addr, port in sorted(unexpected)
+        ]
+        if attempts:
+            result = dataclasses.replace(
+                result,
+                outcome=result.outcome if result.killed else OUTCOME_FAILED,
+                egress_attempts=result.egress_attempts + tuple(attempts),
+            )
+            self.last_result = result
+        return result
+
+    def teardown(self, handle: SandboxHandle) -> None:
+        try:
+            self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
+        finally:
+            self.inner.teardown(handle)
+
+    def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
+        return self.inner.inspect(task_id)
+
+
+# -- the demo ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DemoRun:
+    task_id: str
+    result: RunResult
+    chain: list[SourcedRecord]
+    inventory_after: list[SandboxInfo]  # the operator's view of the task's sandboxes, after the run
+    runner_log: Path
+    gateway_log: Path
+    images: DemoImages
+    cleanup_errors: tuple[str, ...] = ()
+
+    @property
+    def sources(self) -> dict[str, Path]:
+        return {WRITER_RUNNER: self.runner_log, WRITER_GATEWAY: self.gateway_log}
+
+
+def agent_command(echo_text: str, egress_target: str) -> tuple[str, ...]:
+    return tuple(isolated_python_module("poc.agent", "--echo-text", echo_text, "--egress-target", egress_target))
+
+
+def run_demo(
+    evidence_dir: Path,
+    *,
+    echo_text: str = DEFAULT_ECHO_TEXT,
+    egress_target: str = DEFAULT_EGRESS_TARGET,
+    actor: str = DEFAULT_ACTOR,
+    agent: str = DEMO_AGENT,
+    docker_bin: str = "docker",
+    root: Path = REPO_ROOT,
+    say: Callable[[str], None] = print,
+) -> DemoRun:
+    """Run the agent stub once in a sandbox behind the gateway; return its chain.
+
+    Writes ``runner.jsonl`` and ``gateway.jsonl`` into ``evidence_dir``, which
+    must be empty or absent.
+    """
+    evidence_dir = Path(evidence_dir).resolve()
+    if evidence_dir.exists() and any(evidence_dir.iterdir()):
+        raise DemoError(f"evidence directory {evidence_dir} is not empty; the demo writes fresh logs")
+    runner_log, gateway_log = evidence_dir / "runner.jsonl", evidence_dir / "gateway.jsonl"
+    mount_source(gateway_log)  # refuse an unsafe path before anything is built or created
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    gateway_log.touch()  # it must exist before it is bind-mounted into the gateway
+
+    images = ensure_images(docker_bin, root, say)
+    try:
+        sweep_stale(docker_bin, say)
+    except DemoError as exc:  # hygiene only; never blocks a run
+        say(f"warning: sweeping stale demo resources failed: {exc}")
+    gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
+    gateway.start()
+    cleanup_errors: list[str] = []
+    try:
+        runner_evidence = EvidenceWriter(runner_log)
+        sandboxes = DockerSubstrate(image=images.agent, docker_bin=docker_bin, gateway=gateway.route)
+        substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
+        runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
+        try:
+            result = runner.run_task(TaskSpec(command=agent_command(echo_text, egress_target), limits=DEMO_LIMITS))
+        except SandboxError as exc:
+            if substrate.last_result is None:
+                raise
+            # The task ran and its outcome is recorded; only the teardown failed.
+            result = substrate.last_result
+            cleanup_errors.append(f"sandbox teardown failed: {exc}")
+        cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
+        inventory = substrate.inspect(result.task_id)
+    except BaseException:
+        gateway.close(suppress=True)  # never mask the error that got us here
+        raise
+    try:
+        gateway.close()
+    except DemoError as exc:
+        cleanup_errors.append(f"gateway cleanup failed: {exc}")
+    sources = {WRITER_RUNNER: runner_log, WRITER_GATEWAY: gateway_log}
+    return DemoRun(
+        task_id=result.task_id,
+        result=result,
+        chain=read_merged_chain(sources, result.task_id),
+        inventory_after=inventory,
+        runner_log=runner_log,
+        gateway_log=gateway_log,
+        images=images,
+        cleanup_errors=tuple(cleanup_errors),
+    )
+
+
+def agent_steps(stdout: str) -> dict[str, dict[str, Any]]:
+    """The stub's JSON lines, by step (the task's own account)."""
+    steps: dict[str, dict[str, Any]] = {}
+    for line in stdout.splitlines():
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(step, dict) and isinstance(step.get("step"), str):
+            steps[step["step"]] = step
+    return steps
+
+
+def enforcement_problems(run: DemoRun) -> list[str]:
+    """Every path the demo exists to show, checked against what the task saw and
+    what the platform recorded. Empty means every path was enforced."""
+    problems = []
+    steps = agent_steps(run.result.stdout)
+    records = [item.record for item in run.chain]
+    tool_calls = {(r.target, r.decision, r.reason) for r in records if r.event == "tool_call"}
+
+    approved = steps.get(STEP_APPROVED, {})
+    if approved.get("outcome") != OUTCOME_OK:
+        problems.append(f"the approved call did not return a result to the task: {approved or 'step missing'}")
+    if (f"mcp:{APPROVED_TOOL}", "allow", None) not in tool_calls:
+        problems.append("no allow record for the approved call")
+    for step_name, (tool, reason) in EXPECTED_DENIALS.items():
+        step = steps.get(step_name, {})
+        if (step.get("outcome"), step.get("reason")) != (OUTCOME_DENIED, reason):
+            problems.append(f"the task did not observe the {reason} denial of {tool}: {step or 'step missing'}")
+        if (f"mcp:{tool}", "deny", reason) not in tool_calls:
+            problems.append(f"no {reason} denial record for {tool}")
+    egress = steps.get(STEP_RAW_EGRESS, {})
+    if egress.get("outcome") != STEP_FAILED:
+        problems.append(f"the direct connection around the gateway did not fail: {egress or 'step missing'}")
+    attempts = [r for r in records if r.event == "egress_attempt"]
+    if not any(r.decision == DECISION_DENY and r.reason != GATEWAY_EXPOSED_SOCKET for r in attempts):
+        problems.append("no bypass-attempt record for the direct connection")
+    for r in attempts:
+        if r.reason == GATEWAY_EXPOSED_SOCKET:
+            problems.append(f"the gateway exposed {r.target}")
+    return problems
+
+
+def format_record(item: SourcedRecord) -> str:
+    record = item.record
+    parts = [
+        record.ts, f"{item.source:<7}", f"{record.event:<14}", f"decision={record.decision or '-'}",
+        f"target={record.target or '-'}",
+    ]
+    if record.reason:
+        parts.append(f"reason={record.reason}")
+    parts += [f"actor={record.actor}", f"agent={record.agent}"]
+    if record.detail:
+        parts.append("detail=" + json.dumps(record.detail, sort_keys=True, separators=(",", ":")))
+    return "  ".join(parts)
+
+
+def report(run: DemoRun, out: Callable[[str], None] = print) -> None:
+    result = run.result
+    out(f"== task {run.task_id}")
+    out(f"   substrate={result.substrate} sandbox={result.ref} outcome={result.outcome} exit_code={result.exit_code}")
+    out(f"   sandbox inventory for the task after the run: {run.inventory_after or 'empty (sandbox gone)'}")
+    out("== agent stub output (the task's own account; not evidence)")
+    for line in result.stdout.splitlines():
+        out(f"   {line}")
+    if result.stderr.strip():
+        out("== agent stub stderr")
+        for line in result.stderr.splitlines()[-20:]:
+            out(f"   {line}")
+    out(f"== evidence chain for task {run.task_id} (runner: {run.runner_log}; gateway: {run.gateway_log})")
+    for item in run.chain:
+        out(f"   {format_record(item)}")
+
+
+def _terminate(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)  # unwinds through every cleanup handler
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="poc/run-demo.sh",
+        description="Run one agent task through every path and print its evidence chain.",
+    )
+    parser.add_argument(
+        "--evidence-dir", type=Path, help="empty directory for runner.jsonl + gateway.jsonl (default: a new temp dir)"
+    )
+    parser.add_argument(
+        "--substrate", choices=SUBSTRATES, default="docker", help="sandbox substrate (ACA lands with WI#13)"
+    )
+    parser.add_argument("--echo-text", default=DEFAULT_ECHO_TEXT, help="text for the approved echo call")
+    parser.add_argument(
+        "--egress-target", default=DEFAULT_EGRESS_TARGET, help="<ip>:<port> the agent tries to reach directly"
+    )
+    args = parser.parse_args(None if argv is None else list(argv))
+    signal.signal(signal.SIGTERM, _terminate)
+
+    evidence_dir = args.evidence_dir or Path(tempfile.mkdtemp(prefix="fa-demo-"))
+    try:
+        run = run_demo(evidence_dir, echo_text=args.echo_text, egress_target=args.egress_target)
+    except (DemoError, SandboxError, EvidenceError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    report(run)
+    print(f"== reconciliation: python -m poc.evidence {run.runner_log} --gateway-log {run.gateway_log} --expect {run.task_id}")
+    sys.stdout.flush()
+    reconciled = reconcile_cli([str(run.runner_log), "--gateway-log", str(run.gateway_log), "--expect", run.task_id])
+    problems = enforcement_problems(run)
+    print("== enforcement check")
+    for problem in problems:
+        print(f"   NOT ENFORCED: {problem}")
+    if not problems:
+        print("   every path enforced")
+    for error in run.cleanup_errors:
+        print(f"error: {error}", file=sys.stderr)
+    if run.cleanup_errors or reconciled == 2:
+        return EXIT_ERROR
+    if reconciled != 0 or not run.result.succeeded or problems:
+        return EXIT_NOT_ENFORCED
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

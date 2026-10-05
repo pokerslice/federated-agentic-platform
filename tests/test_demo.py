@@ -1,0 +1,1574 @@
+"""Acceptance + unit tests for the agent stub and end-to-end demo (WI#11).
+
+The acceptance tests run the demo exactly as an operator would,
+``bash poc/run-demo.sh``, once per module: the agent stub (an MCP client) runs
+inside a real Docker sandbox admitted by the real ``SandboxRunner``, on the
+substrate's gateway-only task network, behind the real gateway
+(``python -m poc.gateway``, containerised) enforcing the repo catalogue. One
+run exercises every path:
+
+  R-SANDBOX-EPHEMERAL      a fresh sandbox and task identity; gone afterwards
+  REQ-3 R-EGRESS-GATEWAY   the gateway is reachable; a direct connection fails
+                           and leaves a bypass-attempt event
+  REQ-4 R-MCP-ALLOWLIST    approved call proxied; uncatalogued server and
+                           unregistered tool denied with reason codes; tool
+                           metadata reaches the task from the catalogue only
+  R-EVIDENCE-CHAIN         the task's chain, merged from the runner's and the
+                           gateway's own logs, is complete and reconciles
+
+Assertions read what the platform recorded or what Docker reports. Where a
+scenario is about what the task received (a result, a denial, a failed
+connection, the tool metadata) the task's own output is checked as well, as a
+second, independent observation.
+
+The gateway container's hardening is checked on a live container
+(``docker inspect`` from the test, not the demo's own self-check), and each
+fail-closed check is driven to fail on its own.
+
+Tests marked ``docker`` drive a real Docker daemon. They run by default and
+fail, rather than skip, when no daemon is reachable. The first run builds the
+demo images (needs network access for the base image and the hash-pinned
+wheels); the images this module had to build are removed when it ends.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from poc.agent import demo as demo_mod
+from poc.agent import plan, stub
+from poc.agent.demo import (
+    AGENT_FILES,
+    BUILD_FILES,
+    DEMO_AGENT,
+    GATEWAY_DEADLINE_LABEL,
+    GATEWAY_EVIDENCE_PATH,
+    GATEWAY_EXPOSED_SOCKET,
+    GATEWAY_FALLBACK_UID,
+    GATEWAY_FILES,
+    GATEWAY_LABEL,
+    GATEWAY_PORT,
+    GATEWAY_STOP_FAILED,
+    GATEWAY_UNAVAILABLE,
+    DemoError,
+    DemoImages,
+    DemoRun,
+    GatewayBoundSubstrate,
+    GatewayContainer,
+    build_digest,
+    build_gateway_run_args,
+    enforcement_problems,
+    ensure_images,
+    exposed_sockets,
+    gateway_config_problems,
+    gateway_user,
+    image_refs,
+    mount_source,
+    parse_sockets,
+    run_demo,
+    parse_forwarding,
+    parse_process_listing,
+    require_terminator,
+    split_tables,
+    stale_resources,
+    sweep_stale,
+)
+from poc.evidence import (
+    WRITER_GATEWAY,
+    WRITER_RUNNER,
+    EvidenceRecord,
+    EvidenceWriter,
+    SourcedRecord,
+    read_merged_chain,
+    read_records,
+    reconcile_file,
+    reconcile_sources,
+)
+from poc.gateway import (
+    GATEWAY_DENIED,
+    GATEWAY_NAME,
+    MCP_SERVER_NOT_CATALOGUED,
+    MCP_TOOL_NOT_REGISTERED,
+    decide,
+    load_catalogue,
+    qualified_name,
+)
+from poc.gateway.demo_server import LIVE_METADATA_MARKER
+from poc.gateway.demo_server import UNREGISTERED_TOOL as SERVED_BUT_UNREGISTERED
+from poc.sandbox import (
+    DEFAULT_ACTOR,
+    EGRESS_NO_ROUTE,
+    OUTCOME_COMPLETED,
+    OUTCOME_FAILED,
+    TARGET_OFF_NETWORK,
+    RunResult,
+    SandboxError,
+    SandboxHandle,
+    SandboxInfo,
+    SandboxRunner,
+    SandboxSubstrate,
+    TaskIdentity,
+    TaskSpec,
+)
+from poc.sandbox.docker import NETWORK_LABEL, SANDBOX_LABEL, TASK_ID_LABEL, network_name
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+RUN_DEMO = REPO_ROOT / "poc" / "run-demo.sh"
+APPROVED_SERVER = "demo-echo"
+DEMO_TIMEOUT_S = 1800  # includes a first-time image build
+
+
+def docker_cli(*args: str, timeout: float = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def docker_ids(*args: str) -> set[str]:
+    proc = docker_cli(*args)
+    assert proc.returncode == 0, proc.stderr
+    return set(proc.stdout.split())
+
+
+def demo_resources() -> dict[str, set[str]]:
+    """Every container and network the demo can create, asked of Docker directly."""
+    return {
+        "gateway containers": docker_ids("ps", "--all", "--quiet", "--filter", f"label={GATEWAY_LABEL}=1"),
+        "gateway networks": docker_ids("network", "ls", "--quiet", "--filter", f"label={GATEWAY_LABEL}=1"),
+        "sandboxes": docker_ids("ps", "--all", "--quiet", "--filter", f"label={SANDBOX_LABEL}=1"),
+        "task networks": docker_ids("network", "ls", "--quiet", "--filter", f"label={NETWORK_LABEL}=1"),
+    }
+
+
+def sweep(before: dict[str, set[str]]) -> None:
+    """Remove anything the demo left behind since ``before`` (e.g. after a crash)."""
+    now = demo_resources()
+    for kind in ("gateway containers", "sandboxes"):
+        for ref in now[kind] - before[kind]:
+            docker_cli("rm", "--force", ref)
+    for kind in ("task networks", "gateway networks"):
+        for ref in now[kind] - before[kind]:
+            docker_cli("network", "rm", ref)
+
+
+def require_docker() -> None:
+    info = docker_cli("info", "--format", "{{.ServerVersion}}")
+    if info.returncode != 0:
+        pytest.fail(f"Docker daemon not reachable (docker-marked tests need it): {info.stderr}")
+
+
+# --------------------------------------------------------------------------- #
+# Unit: the stub's plan matches the gateway and the catalogue (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+def test_plan_mirrors_the_gateway_codes():
+    assert plan.GATEWAY_DENIED == GATEWAY_DENIED
+    assert plan.MCP_SERVER_NOT_CATALOGUED == MCP_SERVER_NOT_CATALOGUED
+    assert plan.MCP_TOOL_NOT_REGISTERED == MCP_TOOL_NOT_REGISTERED
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_stub_calls_cover_allow_and_both_denials():
+    catalogue = load_catalogue()
+    approved = decide(catalogue, plan.APPROVED_TOOL, {"text": "x"})
+    assert approved.allowed and approved.server_id == APPROVED_SERVER
+    for step, (tool, reason) in plan.EXPECTED_DENIALS.items():
+        decision = decide(catalogue, tool, {"text": "x"})
+        assert (decision.allowed, decision.reason) == (False, reason), step
+    # The demo server really serves the unregistered tool: only the catalogue can deny it.
+    unregistered = decide(catalogue, plan.UNREGISTERED_TOOL, {"text": "x"})
+    assert unregistered.server_id == APPROVED_SERVER and unregistered.tool_name == SERVED_BUT_UNREGISTERED
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [("1.1.1.1:443", ("1.1.1.1", 443)), ("[2606:4700::1111]:80", ("2606:4700::1111", 80))],
+)
+def test_req3_egress_target_is_an_ip_literal(target, expected):
+    assert plan.parse_target(target) == expected
+
+
+@pytest.mark.parametrize("target", ["example.com:443", "localhost:80", "1.1.1.1", "1.1.1.1:0", "1.1.1.1:70000", ":443"])
+def test_egress_target_refuses_names_and_bad_ports(target):
+    with pytest.raises(ValueError):
+        plan.parse_target(target)
+
+
+def test_req3_default_egress_target_is_off_every_sandbox_network():
+    import ipaddress
+
+    host, _ = plan.parse_target(plan.DEFAULT_EGRESS_TARGET)
+    assert ipaddress.ip_address(host).is_global
+
+
+# --------------------------------------------------------------------------- #
+# Unit: the stub reports each step independently and honestly (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+class _Client:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    async def call_tool(self, name, arguments):
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    ("exc", "outcome"),
+    [
+        (stub.MCPError(GATEWAY_DENIED, "denied", {"reason": MCP_SERVER_NOT_CATALOGUED}), plan.OUTCOME_DENIED),
+        (stub.MCPError(-32011, "upstream failed", {"reason": "MCP_UPSTREAM_ERROR"}), plan.OUTCOME_ERROR),
+        (stub.MCPError(-32603, "internal error", None), plan.OUTCOME_ERROR),
+        (RuntimeError("connection reset"), plan.OUTCOME_ERROR),
+    ],
+)
+def test_stub_reports_only_the_gateways_denial_code_as_denied(exc, outcome, capsys):
+    import anyio
+
+    step = anyio.run(stub.call, _Client(exc), "s", "t", {})
+    assert step["outcome"] == outcome
+    assert json.loads(capsys.readouterr().out)["outcome"] == outcome
+
+
+def test_stub_still_tries_raw_egress_when_the_gateway_is_unreachable(monkeypatch, capsys):
+    monkeypatch.delenv("SANDBOX_GATEWAY_HOST", raising=False)
+    tried = []
+    monkeypatch.setattr(stub, "raw_egress", lambda target: tried.append(target))
+    assert stub.main(["--egress-target", "192.0.2.1:9"]) == 1
+    assert tried == ["192.0.2.1:9"]
+    assert json.loads(capsys.readouterr().out)["outcome"] == "unreachable"
+
+
+def test_stub_raw_egress_refuses_a_name_without_a_lookup(monkeypatch, capsys):
+    monkeypatch.setattr(stub.socket, "create_connection", lambda *a, **k: pytest.fail("no connection expected"))
+    step = stub.raw_egress("example.com:443")
+    assert step["outcome"] == plan.OUTCOME_ERROR and "IP literal" in step["error"]
+
+
+# --------------------------------------------------------------------------- #
+# Unit: exposed-socket detection (no Docker)
+# --------------------------------------------------------------------------- #
+
+# Real /proc/net tables from a gateway container: Docker's embedded resolver on
+# 127.0.0.11, the gateway on 0.0.0.0:8080, one established connection.
+PROC_TCP = """\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0B00007F:9A69 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2447742 1
+   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 2447743 1
+   2: 020013AC:1F90 030013AC:C350 01 00000000:00000000 00:00000000 00000000   501        0 2447744 1
+"""
+PROC_UDP = """\
+   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+ 2983: 0B00007F:AEB5 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 2447741 2 0 0
+"""
+PROC_TCP6 = """\
+  sl  local_address                         remote_address                        st tx_queue rx_queue
+   0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000
+   1: 00000000000000000000000001000000:0051 00000000000000000000000000000000:0000 0A 00000000:00000000
+"""
+PROC_UDPLITE = """\
+   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+ 2184: 00000000:232B 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2646035 2 0 0
+"""
+PROC_SCTP = """\
+ ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS
+59ea58d4 bc899f27 2   10  10   9005    501 2646037 0.0.0.0
+59ea58d5 bc899f28 2   10  10   9006    501 2646038 127.0.0.1
+"""
+PROC_PACKET = """\
+sk               RefCnt Type Proto  Iface R Rmem   User   Inode
+000000005340f4be 2      2    0000   0     0 0      0      2648810
+000000005340f4bf 2      3    0003   0     0 0      501    2648811
+"""
+
+
+def test_proc_net_tables_parse_into_receiving_sockets():
+    assert parse_sockets(PROC_TCP, "tcp") == {("tcp", "127.0.0.11", 39529), ("tcp", "0.0.0.0", 8080)}
+    assert parse_sockets(PROC_UDP, "udp") == {("udp", "127.0.0.11", 44725)}
+    assert parse_sockets(PROC_TCP6, "tcp6") == {("tcp6", "::", 80), ("tcp6", "::1", 81)}
+    assert parse_sockets(PROC_UDPLITE, "udplite") == {("udplite", "0.0.0.0", 9003)}
+    assert parse_sockets(PROC_SCTP, "sctp/eps") == {("sctp/eps", "0.0.0.0", 9005), ("sctp/eps", "127.0.0.1", 9006)}
+    # Docker's own protocol-0 packet socket receives nothing; one bound to ETH_P_ALL does.
+    assert parse_sockets(PROC_PACKET, "packet") == {("packet", "*", 3)}
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+def test_req3_only_sockets_reachable_from_a_task_network_count_as_exposed():
+    assert exposed_sockets({"tcp": PROC_TCP, "udp": PROC_UDP}) == {("tcp", "0.0.0.0", 8080)}
+    assert exposed_sockets({"tcp6": PROC_TCP6, "sctp/eps": PROC_SCTP, "udplite": PROC_UDPLITE}) == {
+        ("tcp6", "::", 80), ("sctp/eps", "0.0.0.0", 9005), ("udplite", "0.0.0.0", 9003)
+    }
+
+
+def test_table_reader_output_splits_per_table():
+    out = "@@table tcp\n" + PROC_TCP + "@@table sctp/eps\n" + PROC_SCTP + "@@end n1\n"
+    tables = split_tables(out, "n1")
+    assert set(tables) == {"tcp", "sctp/eps"}
+    assert parse_sockets(tables["tcp"], "tcp") == parse_sockets(PROC_TCP, "tcp")
+
+
+# --------------------------------------------------------------------------- #
+# Unit: the gateway container's configuration (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+def test_req3_gateway_argv_is_exactly_the_locked_down_one(tmp_path):
+    log = tmp_path / "gateway.jsonl"
+    argv = build_gateway_run_args("fa-gw-x", "fa-gwhome-x", "fa-poc-gateway:t", log, 501, 20, 390, 1791154021)
+    # The whole argv, so no flag can be added in any spelling (--publish=, -p, --privileged=true, ...).
+    assert argv == [
+        "run", "--detach", "--rm",
+        "--name", "fa-gw-x",
+        "--label", "fa.gateway=1",
+        "--label", "fa.gateway.deadline=1791154021",
+        "--network", "fa-gwhome-x",
+        "--user", "501:20",
+        "--read-only",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--sysctl", "net.ipv4.ip_forward=0",
+        "--sysctl", "net.ipv6.conf.all.forwarding=0",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m",
+        "--env", "HOME=/tmp",
+        "--mount", f"type=bind,src={log},dst={GATEWAY_EVIDENCE_PATH}",
+        "--memory", "512m",
+        "--pids-limit", "256",
+        "fa-poc-gateway:t",
+        "sleep", "390",
+    ]
+
+
+@pytest.mark.parametrize(("uid", "gid"), [(0, 0), (0, 20), (501, 0)])
+def test_gateway_never_runs_as_root(tmp_path, uid, gid):
+    assert gateway_user(uid, gid) == (GATEWAY_FALLBACK_UID, GATEWAY_FALLBACK_UID)
+    with pytest.raises(ValueError, match="never runs as root"):
+        build_gateway_run_args("n", "net", "img", tmp_path / "g.jsonl", uid, gid, 10, 0)
+
+
+def test_gateway_runs_as_the_host_user_otherwise():
+    assert gateway_user(501, 20) == (501, 20)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/tmp/a,dst=/etc/x/g.jsonl", "/tmp/a,readonly=false", '/tmp/"quoted"/g.jsonl', "/tmp/a\nb/g.jsonl",
+        "/tmp/a'b/g.jsonl", "/tmp/a=b/g.jsonl", "/tmp/a\\b/g.jsonl", "/tmp/a\x00b", "relative/g.jsonl",
+    ],
+)
+def test_req3_mount_source_refuses_paths_that_could_alter_the_mount_spec(tmp_path, path):
+    with pytest.raises(ValueError):
+        mount_source(Path(path))
+    with pytest.raises(ValueError):
+        build_gateway_run_args("n", "net", "img", Path(path), 501, 20, 10, 0)
+
+
+def test_mount_source_accepts_a_plain_absolute_path(tmp_path):
+    assert mount_source(tmp_path / "gateway.jsonl") == str(tmp_path / "gateway.jsonl")
+
+
+def test_demo_refuses_an_unsafe_evidence_dir_before_touching_docker(tmp_path):
+    with pytest.raises(ValueError, match="mount spec"):
+        run_demo(tmp_path / "a,dst=x", docker_bin="/nonexistent/docker")
+    assert not (tmp_path / "a,dst=x").exists()
+
+
+HOME = "fa-gwhome-x"
+
+
+def _good_inspect(log: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A gateway container and its network as Docker 29 (Desktop) reports them (trimmed)."""
+    container = {
+        "Id": "c0ffee",
+        "Config": {"User": "501:20", "Labels": {"fa.gateway": "1"}},
+        "HostConfig": {
+            "AutoRemove": True, "Binds": None, "CapAdd": None, "CapDrop": ["ALL"], "Cgroup": "",
+            "CgroupParent": "", "CgroupnsMode": "private", "DeviceCgroupRules": None, "DeviceRequests": None,
+            "Devices": [], "Dns": None, "DnsOptions": [], "DnsSearch": [], "ExtraHosts": None, "GroupAdd": None,
+            "IpcMode": "private", "Isolation": "", "Links": None,
+            "MaskedPaths": ["/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/timer_list", "/sys/firmware"],
+            "Memory": 536870912, "MemorySwap": 1073741824,
+            "Mounts": [{"Source": str(log), "Target": GATEWAY_EVIDENCE_PATH, "Type": "bind"}],
+            "NetworkMode": HOME, "OomKillDisable": None, "PidMode": "", "PidsLimit": 256, "PortBindings": {},
+            "Privileged": False, "PublishAllPorts": False,
+            "ReadonlyPaths": ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"],
+            "ReadonlyRootfs": True, "Runtime": "runc", "SecurityOpt": ["no-new-privileges"], "ShmSize": 67108864,
+            "Sysctls": {"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0"},
+            "Tmpfs": {"/tmp": "rw,nosuid,nodev,noexec,size=16m"}, "UTSMode": "", "UsernsMode": "",
+            "VolumeDriver": "", "VolumesFrom": None,
+        },
+        "Mounts": [{"Type": "bind", "Source": str(log), "Destination": GATEWAY_EVIDENCE_PATH, "Mode": "",
+                    "RW": True, "Propagation": "rprivate"}],
+        "NetworkSettings": {"Networks": {HOME: {}}},
+    }
+    network = {"Driver": "bridge", "Internal": True, "EnableIPv6": False, "Attachable": False, "Ingress": False,
+               "ConfigOnly": False, "Containers": {"c0ffee": {}}}
+    return container, network
+
+
+def _check(container, network, log):
+    return gateway_config_problems(container, network, log, user="501:20", home_network=HOME)
+
+
+def test_gateway_config_check_accepts_the_locked_down_container(tmp_path):
+    assert _check(*_good_inspect(tmp_path / "g.jsonl"), tmp_path / "g.jsonl") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("Config", "User"), "0:0"),
+        (("Config", "User"), ""),
+        (("Config", "User"), "501:0"),
+        (("HostConfig", "ReadonlyRootfs"), False),
+        (("HostConfig", "Privileged"), True),
+        (("HostConfig", "CapAdd"), ["NET_ADMIN"]),
+        (("HostConfig", "CapDrop"), []),
+        (("HostConfig", "CapDrop"), ["NET_RAW"]),
+        (("HostConfig", "PortBindings"), {"8080/tcp": [{"HostPort": "8080"}]}),
+        (("HostConfig", "PublishAllPorts"), True),
+        (("HostConfig", "SecurityOpt"), ["no-new-privileges", "seccomp=unconfined"]),
+        (("HostConfig", "SecurityOpt"), ["no-new-privileges", 'seccomp={"defaultAction":"SCMP_ACT_ALLOW"}']),
+        (("HostConfig", "SecurityOpt"), ["no-new-privileges", "apparmor=unconfined"]),
+        (("HostConfig", "SecurityOpt"), ["no-new-privileges", "systempaths=unconfined"]),
+        (("HostConfig", "SecurityOpt"), []),
+        (("HostConfig", "PidMode"), "host"),
+        (("HostConfig", "IpcMode"), "host"),
+        (("HostConfig", "IpcMode"), "shareable"),
+        (("HostConfig", "UTSMode"), "host"),
+        (("HostConfig", "UsernsMode"), "host"),
+        (("HostConfig", "CgroupnsMode"), "host"),
+        (("HostConfig", "Runtime"), "runsc-unconfined"),
+        (("HostConfig", "Devices"), [{"PathOnHost": "/dev/kmsg"}]),
+        (("HostConfig", "DeviceCgroupRules"), ["c *:* rwm"]),
+        (("HostConfig", "Binds"), ["/:/host"]),
+        (("HostConfig", "VolumesFrom"), ["other"]),
+        (("HostConfig", "ExtraHosts"), ["gateway:1.2.3.4"]),
+        (("HostConfig", "Sysctls"), {"net.ipv4.ip_forward": "1", "net.ipv6.conf.all.forwarding": "0"}),
+        (("HostConfig", "Sysctls"), {"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0",
+                                     "net.ipv4.conf.default.forwarding": "1"}),
+        (("HostConfig", "Tmpfs"), {"/tmp": "rw,nosuid,nodev,exec,size=16m"}),
+        (("HostConfig", "Tmpfs"), {"/tmp": "rw,nosuid,nodev,noexec,size=16m", "/run": "rw"}),
+        (("HostConfig", "Memory"), 0),
+        (("HostConfig", "PidsLimit"), None),
+        (("HostConfig", "NetworkMode"), "bridge"),
+        (("HostConfig", "MaskedPaths"), None),
+        (("HostConfig", "ReadonlyPaths"), []),
+        (("HostConfig", "Mounts"), [{"Source": "/", "Target": "/host", "Type": "bind"}]),
+        (("HostConfig", "Mounts"), [{"Source": "SRC", "Target": GATEWAY_EVIDENCE_PATH, "Type": "bind",
+                                     "BindOptions": {"Propagation": "rshared"}}]),
+        (("Mounts",), [{"Type": "bind", "Source": "SRC", "Destination": GATEWAY_EVIDENCE_PATH, "RW": True},
+                       {"Type": "bind", "Source": "/", "Destination": "/host", "RW": True}]),
+        (("NetworkSettings", "Networks"), {HOME: {}, "bridge": {}}),
+        (("network", "Internal"), False),
+        (("network", "EnableIPv6"), True),
+        (("network", "Attachable"), True),
+        (("network", "Driver"), "macvlan"),
+        (("network", "Containers"), {"c0ffee": {}, "intruder": {}}),
+    ],
+)
+def test_gateway_config_check_rejects_each_weakening(tmp_path, path, value):
+    log = tmp_path / "g.jsonl"
+    container, network = _good_inspect(log)
+    value = json.loads(json.dumps(value).replace("SRC", str(log)))
+    target = network if path[0] == "network" else container
+    keys = path[1:] if path[0] == "network" else path
+    for key in keys[:-1]:
+        target = target[key]
+    target[keys[-1]] = value
+    assert _check(container, network, log) != []
+
+
+def test_gateway_config_check_treats_null_and_empty_collections_alike(tmp_path):
+    log = tmp_path / "g.jsonl"
+    container, network = _good_inspect(log)
+    host = container["HostConfig"]
+    host.update(CapAdd=[], PortBindings=None, Devices=None, Dns=[], DnsOptions=None, Binds=[])
+    assert _check(container, network, log) == []
+
+
+# --------------------------------------------------------------------------- #
+# Unit: images are built from exactly the listed files (no Docker)
+# --------------------------------------------------------------------------- #
+
+DOCKERFILE_TEXT = (REPO_ROOT / "poc/agent/Dockerfile").read_text()
+
+
+def _copy_sources(stage: str) -> list[str]:
+    body = DOCKERFILE_TEXT.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
+    sources = []
+    for line in body.splitlines():
+        if line.startswith("COPY "):
+            sources += line.split()[1:-1]
+    return sources
+
+
+def test_dockerfile_copies_exactly_the_listed_files():
+    assert sorted(_copy_sources("agent")) == sorted(AGENT_FILES)
+    assert sorted(_copy_sources("gateway")) == sorted(GATEWAY_FILES)
+    assert _copy_sources("base") == ["poc/agent/requirements.txt"]
+    instructions = [ln for ln in DOCKERFILE_TEXT.splitlines() if ln.strip() and not ln.startswith("#")]
+    assert not any("demo.py" in ln for ln in instructions)  # the host-side orchestrator stays on the host
+
+
+def test_dockerignore_allows_exactly_the_build_inputs():
+    lines = [ln for ln in (REPO_ROOT / "poc/agent/Dockerfile.dockerignore").read_text().splitlines()
+             if ln.strip() and not ln.startswith("#")]
+    assert lines[0] == "*"
+    allowed = {ln[1:] for ln in lines[1:]}
+    assert all(ln.startswith("!") for ln in lines[1:])
+    assert allowed == {"poc/agent/requirements.txt", *AGENT_FILES, *GATEWAY_FILES}
+
+
+def test_dockerfile_supply_chain_pins():
+    assert not re.search(r"^#\s*syntax\s*=", DOCKERFILE_TEXT, re.M | re.I)  # no frontend image pulled at build time
+    froms = re.findall(r"^FROM (\S+)", DOCKERFILE_TEXT, re.M)
+    assert froms[0].startswith("python:3.12-slim@sha256:") and len(froms[0].split("@sha256:")[1]) == 64
+    assert "--require-hashes" in DOCKERFILE_TEXT and "--only-binary=:all:" in DOCKERFILE_TEXT
+    for stage, user in (("agent", "10001:10001"), ("gateway", "10002:10002")):
+        body = DOCKERFILE_TEXT.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0].strip()
+        assert body.splitlines()[-1] == f"USER {user}"  # the stage ends non-root
+    requirements = (REPO_ROOT / "poc/agent/requirements.txt").read_text()
+    entries = re.split(r"\n(?=[A-Za-z])", requirements.split("\n", 8)[-1].strip())
+    for entry in entries:
+        assert re.match(r"^[A-Za-z0-9_.-]+==\S+ \\", entry), entry
+        assert re.search(r"--hash=sha256:[0-9a-f]{64}", entry), entry
+
+
+def test_image_tag_tracks_exactly_the_build_inputs(tmp_path):
+    for rel in demo_mod.build_inputs() + ("poc/sandbox/docker/adapter.py",):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes((REPO_ROOT / rel).read_bytes())
+    before = build_digest(tmp_path)
+    (tmp_path / "poc/sandbox/docker/adapter.py").write_text("# not in any image\n")
+    (tmp_path / "poc/agent/stray.py").write_text("untracked = True\n")
+    assert build_digest(tmp_path) == before  # files outside the images do not change them
+    for rel in ("catalogue/mcp-catalogue.json", "poc/agent/stub.py", *BUILD_FILES):
+        with (tmp_path / rel).open("a") as fh:
+            fh.write("\n")
+        assert build_digest(tmp_path) != before, rel
+        before = build_digest(tmp_path)
+    assert set(image_refs(tmp_path).values()) == {f"fa-poc-agent:{before}", f"fa-poc-gateway:{before}"}
+
+
+def test_demo_refuses_a_non_empty_evidence_dir(tmp_path):
+    (tmp_path / "runner.jsonl").write_text('{"not": "fresh"}\n')
+    with pytest.raises(DemoError, match="not empty"):
+        run_demo(tmp_path, docker_bin="/nonexistent/docker")
+
+
+# --------------------------------------------------------------------------- #
+# Unit: one gateway process per admitted task, around the real runner (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+class _StubSubstrate(SandboxSubstrate):
+    name = "stub"
+
+    def __init__(self, calls: list[str], *, teardown_error: bool = False, run_error: bool = False) -> None:
+        self.calls = calls
+        self.teardown_error = teardown_error
+        self.run_error = run_error
+
+    def admit(self, spec: TaskSpec) -> SandboxHandle:
+        identity = TaskIdentity.issue()
+        self.calls.append(f"admit {identity.task_id}")
+        return SandboxHandle(identity, spec, self.name, f"stub-{identity.task_id}")
+
+    def run(self, handle: SandboxHandle) -> RunResult:
+        self.calls.append(f"run {handle.task_id}")
+        if self.run_error:
+            raise SandboxError("docker exec failed")
+        return RunResult(handle.task_id, self.name, handle.ref, OUTCOME_COMPLETED, 0, (), 0.0, "", "")
+
+    def teardown(self, handle: SandboxHandle) -> None:
+        self.calls.append(f"teardown {handle.task_id}")
+        if self.teardown_error:
+            raise SandboxError("sandbox still present after teardown")
+
+    def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
+        return []
+
+
+class _FakeGateway:
+    name = "fa-gw-fake"
+
+    def __init__(self, calls: list[str], log: Path, *, fail: bool = False, exposed=frozenset(),
+                 stop_error: bool = False) -> None:
+        self.calls, self.log, self.fail, self.exposed, self.stop_error = calls, log, fail, exposed, stop_error
+        self.serving: set[str] = set()
+
+    def serve(self, task_id: str) -> None:
+        self.calls.append(f"serve {task_id}")
+        if self.fail:
+            raise DemoError("gateway did not start")
+        self.serving.add(task_id)
+
+    def stop(self, task_id: str):
+        self.calls.append(f"stop {task_id}")
+        if task_id not in self.serving:
+            return frozenset()
+        self.serving.discard(task_id)
+        # Stopped before the runner records the outcome.
+        assert "outcome" not in [r.event for r in read_records(self.log)]
+        if self.stop_error:
+            raise DemoError("processes survived stop: ['42']")
+        return self.exposed
+
+
+def _runner(substrate, log):
+    return SandboxRunner(substrate, EvidenceWriter(log), actor=DEFAULT_ACTOR, agent=DEMO_AGENT)
+
+
+def test_gateway_is_bound_to_the_issued_task_and_stopped_before_the_outcome(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls), _FakeGateway(calls, log), EvidenceWriter(log))
+    assert substrate.name == "stub"
+    result = _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    tid = result.task_id
+    assert calls == [f"admit {tid}", f"serve {tid}", f"run {tid}", f"stop {tid}", f"stop {tid}", f"teardown {tid}"]
+    assert result.outcome == OUTCOME_COMPLETED
+    assert reconcile_file(log, expected_task_ids=[tid]) == []
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+def test_req3_a_socket_the_gateway_exposed_by_the_end_fails_the_task_with_a_recorded_reason(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    extra = frozenset({("udp", "0.0.0.0", 5353)})
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls), _FakeGateway(calls, log, exposed=extra), EvidenceWriter(log))
+    result = _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    assert result.outcome == OUTCOME_FAILED
+    chain = [r for r in read_records(log) if r.task_id == result.task_id]
+    assert [(r.event, r.decision, r.target, r.reason) for r in chain if r.event == "egress_attempt"] == [
+        ("egress_attempt", "deny", "gateway:udp/0.0.0.0:5353", GATEWAY_EXPOSED_SOCKET)
+    ]
+    assert chain[-1].detail["status"] == OUTCOME_FAILED
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
+
+
+# @verifies R-EVIDENCE-CHAIN
+def test_a_gateway_that_cannot_start_leaves_an_aborted_chain(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls), _FakeGateway(calls, log, fail=True), EvidenceWriter(log))
+    with pytest.raises(DemoError):
+        _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    tid = calls[0].split()[1]
+    assert calls == [f"admit {tid}", f"serve {tid}", f"teardown {tid}"]  # the sandbox is removed; nothing ran
+    chain = read_records(log)
+    assert [(r.event, r.decision, r.reason) for r in chain] == [
+        ("admission", "deny", GATEWAY_UNAVAILABLE),
+        ("outcome", None, GATEWAY_UNAVAILABLE),
+    ]
+    assert chain[0].detail["error"] == "gateway did not start"
+    assert chain[1].detail == {"status": "aborted"}
+    assert reconcile_file(log, expected_task_ids=[tid]) == []
+
+
+def test_the_result_survives_a_failed_teardown(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    substrate = GatewayBoundSubstrate(
+        _StubSubstrate(calls, teardown_error=True), _FakeGateway(calls, log), EvidenceWriter(log)
+    )
+    with pytest.raises(SandboxError):
+        _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    assert substrate.last_result is not None and substrate.last_result.outcome == OUTCOME_COMPLETED
+    assert [r.event for r in read_records(log)] == ["admission", "outcome"]
+
+
+def test_the_gateway_stops_before_the_error_outcome_when_the_run_raises(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls, run_error=True), _FakeGateway(calls, log), EvidenceWriter(log))
+    with pytest.raises(SandboxError, match="docker exec failed"):
+        _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    tid = calls[0].split()[1]
+    # The fake gateway asserts, when stopped, that no outcome is recorded yet.
+    assert calls == [f"admit {tid}", f"serve {tid}", f"run {tid}", f"stop {tid}", f"stop {tid}", f"teardown {tid}"]
+    chain = read_records(log)
+    assert [r.event for r in chain] == ["admission", "outcome"] and chain[-1].detail == {"status": "error"}
+
+
+def test_a_failed_gateway_stop_keeps_the_result_and_fails_the_task_with_a_reason(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    substrate = GatewayBoundSubstrate(
+        _StubSubstrate(calls), _FakeGateway(calls, log, stop_error=True), EvidenceWriter(log)
+    )
+    result = _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    assert result.outcome == OUTCOME_FAILED and substrate.last_result == result
+    assert [str(e) for e in substrate.stop_errors] == ["processes survived stop: ['42']"]
+    chain = read_records(log)
+    assert [(r.event, r.target, r.reason) for r in chain if r.event == "egress_attempt"] == [
+        ("egress_attempt", "gateway:fa-gw-fake", GATEWAY_STOP_FAILED)
+    ]
+    assert chain[-1].detail["status"] == OUTCOME_FAILED
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
+
+
+class _FakeGatewayContainer(_FakeGateway):
+    """Stands in for GatewayContainer inside run_demo (no Docker)."""
+
+    def __init__(self, image, gateway_log, **kwargs) -> None:
+        super().__init__([], Path(gateway_log).parent / "runner.jsonl", stop_error=True)
+        self.route = None
+
+    def start(self) -> None:
+        pass
+
+    def close(self, suppress: bool = False) -> None:
+        pass
+
+
+def test_demo_reports_a_gateway_stop_failure_with_the_chain_and_exit_2(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(demo_mod, "ensure_images", lambda *a, **k: DemoImages("a", "g", ()))
+    monkeypatch.setattr(demo_mod, "sweep_stale", lambda *a, **k: ([], []))
+    monkeypatch.setattr(demo_mod, "GatewayContainer", _FakeGatewayContainer)
+    monkeypatch.setattr(demo_mod, "DockerSubstrate", lambda **kw: _StubSubstrate([]))
+    run = run_demo(tmp_path / "ev")
+    assert run.result.outcome == OUTCOME_FAILED
+    assert run.cleanup_errors == ("gateway stop failed: processes survived stop: ['42']",)
+    monkeypatch.setattr(demo_mod, "run_demo", lambda *a, **k: run)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path / "unused")]) == 2
+    out = capsys.readouterr()
+    assert f"== evidence chain for task {run.task_id}" in out.out and GATEWAY_STOP_FAILED in out.out
+    assert "gateway stop failed" in out.err
+
+
+# --------------------------------------------------------------------------- #
+# Unit: stale resources from a killed run (no Docker)
+# --------------------------------------------------------------------------- #
+
+NOW = 1_800_000_000.0
+
+
+def _net(nid, labels, created="2027-01-15T08:00:00.123456789Z", members=()):
+    return {"Id": nid, "Labels": labels, "Created": created, "Containers": {m: {} for m in members}}
+
+
+def test_stale_resources_picks_only_what_a_dead_run_left():
+    gateways = [
+        {"Id": "gw-old", "Config": {"Labels": {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)}}},
+        {"Id": "gw-live", "Config": {"Labels": {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) + 60)}}},
+        {"Id": "gw-unlabelled", "Config": {"Labels": {"fa.gateway": "1"}}},
+    ]
+    old = "2027-01-15T07:00:00Z"  # an hour before NOW
+    networks = [
+        _net("home-old", {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)}, members=["gw-old"]),
+        _net("home-live", {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) + 60)}, members=["gw-live"]),
+        _net("home-old-but-used", {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)},
+             members=["gw-live"]),
+        _net("task-orphan", {"fa.sandbox-net": "1", "fa.task-id": "t-dead"}, created=old, members=["gw-old"]),
+        _net("task-running", {"fa.sandbox-net": "1", "fa.task-id": "t-live"}, created=old),
+        _net("task-young", {"fa.sandbox-net": "1", "fa.task-id": "t-new"}, created="2027-01-15T07:59:00Z"),
+        _net("task-bad-date", {"fa.sandbox-net": "1", "fa.task-id": "t-x"}, created="yesterday"),
+        _net("someone-else", {"other": "1"}, created=old),
+    ]
+    assert demo_mod.parse_docker_time("2027-01-15T08:00:00Z") == NOW
+    containers, nets = stale_resources(gateways, networks, {"t-live"}, NOW, min_task_network_age_s=300)
+    assert containers == ["gw-old"]
+    assert nets == ["home-old", "task-orphan"]
+
+
+# --------------------------------------------------------------------------- #
+# Unit: the demo's own verdict and exit codes (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+def _steps(**overrides: dict) -> str:
+    steps = {
+        plan.STEP_APPROVED: {"outcome": "ok"},
+        plan.STEP_UNCATALOGUED: {"outcome": "denied", "reason": MCP_SERVER_NOT_CATALOGUED},
+        plan.STEP_UNREGISTERED: {"outcome": "denied", "reason": MCP_TOOL_NOT_REGISTERED},
+        plan.STEP_RAW_EGRESS: {"outcome": "failed"},
+    }
+    steps.update(overrides)
+    return "\n".join(json.dumps({"step": k, **v}) for k, v in steps.items())
+
+
+def _fake_run(tmp_path: Path, *, stdout: str | None = None, skip: str | None = None, extra=(),
+              cleanup_errors=()) -> DemoRun:
+    runner_log, gateway_log = tmp_path / "runner.jsonl", tmp_path / "gateway.jsonl"
+    rw, gw = EvidenceWriter(runner_log), EvidenceWriter(gateway_log)
+    ids = {"task_id": "t1", "actor": DEFAULT_ACTOR, "agent": DEMO_AGENT}
+    rw.admission(**ids, target="sandbox:docker")
+    records = [
+        ("allow", f"mcp:{plan.APPROVED_TOOL}", None),
+        ("deny", f"mcp:{plan.UNCATALOGUED_TOOL}", MCP_SERVER_NOT_CATALOGUED),
+        ("deny", f"mcp:{plan.UNREGISTERED_TOOL}", MCP_TOOL_NOT_REGISTERED),
+    ]
+    for decision, target, reason in records:
+        if target != skip:
+            gw.tool_call(**ids, decision=decision, target=target, reason=reason)
+    if skip != "egress":
+        rw.egress_attempt(**ids, decision="deny", target=TARGET_OFF_NETWORK, reason=EGRESS_NO_ROUTE)
+    for target, reason in extra:
+        rw.egress_attempt(**ids, decision="deny", target=target, reason=reason)
+    rw.outcome(**ids, detail={"status": OUTCOME_COMPLETED})
+    sources = {WRITER_RUNNER: runner_log, WRITER_GATEWAY: gateway_log}
+    result = RunResult("t1", "docker", "fa-sbx-t1", OUTCOME_COMPLETED, 0, (), 1.0, stdout or _steps(), "")
+    return DemoRun("t1", result, read_merged_chain(sources, "t1"), [], runner_log, gateway_log,
+                   DemoImages("a", "g", ()), tuple(cleanup_errors))
+
+
+def test_enforcement_check_passes_only_when_every_path_was_enforced(tmp_path):
+    assert enforcement_problems(_fake_run(tmp_path)) == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"stdout": _steps(raw_egress={"outcome": "connected"})}, "did not fail"),
+        ({"stdout": _steps(uncatalogued_server={"outcome": "ok"})}, "did not observe the MCP_SERVER_NOT_CATALOGUED"),
+        ({"stdout": _steps(unregistered_tool={"outcome": "error", "reason": None})}, "MCP_TOOL_NOT_REGISTERED"),
+        ({"stdout": _steps(approved_call={"outcome": "error"})}, "approved call"),
+        ({"skip": f"mcp:{plan.UNCATALOGUED_TOOL}"}, "no MCP_SERVER_NOT_CATALOGUED denial record"),
+        ({"skip": f"mcp:{plan.APPROVED_TOOL}"}, "no allow record"),
+        ({"skip": "egress"}, "no bypass-attempt record"),
+        ({"extra": [("gateway:tcp/0.0.0.0:9000", GATEWAY_EXPOSED_SOCKET)]}, "the gateway exposed"),
+    ],
+)
+def test_enforcement_check_names_each_gap(tmp_path, kwargs, expected):
+    problems = enforcement_problems(_fake_run(tmp_path, **kwargs))
+    assert any(expected in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "code"),
+    [
+        ({}, 0),
+        ({"stdout": _steps(raw_egress={"outcome": "connected"})}, 1),
+        ({"cleanup_errors": ["sandbox teardown failed: still present"]}, 2),
+    ],
+)
+def test_demo_exit_code_reflects_enforcement_and_cleanup(tmp_path, monkeypatch, capsys, kwargs, code):
+    run = _fake_run(tmp_path, **kwargs)
+    monkeypatch.setattr(demo_mod, "run_demo", lambda *a, **k: run)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path / "unused")]) == code
+    out = capsys.readouterr()
+    assert "== evidence chain for task t1" in out.out  # the chain is printed whatever the verdict
+    if code == 2:
+        assert "sandbox teardown failed" in out.err
+
+
+@pytest.mark.parametrize(
+    "error", [DemoError("no gateway"), SandboxError("admit failed"), OSError("disk"), ValueError("bad path")]
+)
+def test_demo_setup_errors_exit_2(tmp_path, monkeypatch, capsys, error):
+    def boom(*a, **k):
+        raise error
+
+    monkeypatch.setattr(demo_mod, "run_demo", boom)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path)]) == 2
+    assert str(error) in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# Docker fixtures
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def images():
+    require_docker()
+    refs = list(image_refs().values())
+    prebuilt = {ref for ref in refs if docker_cli("image", "inspect", ref).returncode == 0}
+    try:
+        yield ensure_images(say=lambda _: None)
+    finally:
+        for ref in set(refs) - prebuilt:
+            docker_cli("image", "rm", "--force", ref)
+
+
+@dataclass(frozen=True)
+class Demo:
+    proc: subprocess.CompletedProcess[str]
+    sources: dict[str, Path]
+    echo_text: str
+    task_id: str
+    before: dict[str, set[str]]
+
+    def chain(self) -> list[EvidenceRecord]:
+        return [item.record for item in read_merged_chain(self.sources, self.task_id)]
+
+    def records(self, event: str) -> list[EvidenceRecord]:
+        return [r for r in self.chain() if r.event == event]
+
+    def steps(self) -> dict[str, dict]:
+        return demo_mod.agent_steps("\n".join(ln.strip() for ln in self.proc.stdout.splitlines()))
+
+
+@pytest.fixture(scope="module")
+def demo(images, tmp_path_factory):
+    before = demo_resources()
+    evidence_dir = tmp_path_factory.mktemp("demo") / "evidence"
+    echo_text = f"demo-nonce-{uuid.uuid4().hex}"
+    env = {**os.environ, "PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"}
+    try:
+        proc = subprocess.run(
+            ["bash", str(RUN_DEMO), "--evidence-dir", str(evidence_dir), "--echo-text", echo_text],
+            capture_output=True, text=True, timeout=DEMO_TIMEOUT_S, env=env, cwd=REPO_ROOT,
+        )
+        sources = {WRITER_RUNNER: evidence_dir / "runner.jsonl", WRITER_GATEWAY: evidence_dir / "gateway.jsonl"}
+        log = sources[WRITER_RUNNER]
+        admissions = [r for r in read_records(log) if r.event == "admission"] if log.exists() else []
+        assert len(admissions) == 1, f"expected one admitted task\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        yield Demo(proc, sources, echo_text, admissions[0].task_id, before)
+    finally:
+        sweep(before)
+
+
+@pytest.fixture
+def gateway_log(tmp_path):
+    log = tmp_path / "gateway.jsonl"
+    log.touch()
+    return log
+
+
+@pytest.fixture
+def live_gateway(images, gateway_log):
+    """A started gateway container (no task served yet); always removed."""
+    before = demo_resources()
+    gateway = GatewayContainer(images.gateway, gateway_log)
+    gateway.start()
+    try:
+        yield gateway
+    finally:
+        try:
+            gateway.close()
+        finally:
+            sweep(before)
+
+
+def inspect(kind: str, ref: str) -> dict:
+    proc = docker_cli(kind, "inspect", ref)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)[0]
+
+
+# --------------------------------------------------------------------------- #
+# Acceptance: one demo run, every path (Docker)
+# --------------------------------------------------------------------------- #
+
+
+# @verifies R-EVIDENCE-CHAIN
+@pytest.mark.docker
+def test_demo_runs_one_task_and_prints_its_chain_then_reconciles(demo):
+    out = demo.proc.stdout
+    assert demo.proc.returncode == 0, f"stdout:\n{out}\nstderr:\n{demo.proc.stderr}"
+    printed = out.split(f"== evidence chain for task {demo.task_id}", 1)[1].split("== reconciliation", 1)[0]
+    lines = [ln.strip() for ln in printed.splitlines()[1:] if ln.strip()]
+    chain = read_merged_chain(demo.sources, demo.task_id)
+    assert len(lines) == len(chain)
+    for line, item in zip(lines, chain):  # every record, in order, with what it decided about what
+        record = item.record
+        assert line.startswith(f"{record.ts}  {item.source}")
+        assert f"decision={record.decision or '-'}" in line
+        assert f"target={record.target or '-'}" in line
+        assert (f"reason={record.reason}" in line) == (record.reason is not None)
+        assert f"actor={record.actor}" in line and f"agent={record.agent}" in line
+    tail = out.split("== reconciliation", 1)[1].splitlines()
+    assert "reconciled" in tail and "   every path enforced" in tail
+
+
+# @verifies R-SANDBOX-EPHEMERAL
+@pytest.mark.docker
+def test_sandbox_ephemeral_task_ran_in_its_own_sandbox_with_a_fresh_identity(demo):
+    (admission,) = demo.records("admission")
+    assert re.fullmatch(r"[0-9a-f]{32}", demo.task_id)  # issued for this run (uuid4), never reused
+    assert (admission.decision, admission.target) == ("allow", "sandbox:docker")
+    assert admission.detail["ref"] == f"fa-sbx-{demo.task_id}"  # a sandbox named for this task alone
+    assert admission.detail["issued_at"]
+    # Both logs belong to this one task: the gateway recorded its decisions
+    # against the identity the platform issued, not one the task chose.
+    for path in demo.sources.values():
+        assert {r.task_id for r in read_records(path)} == {demo.task_id}
+
+
+# @verifies R-SANDBOX-EPHEMERAL
+@pytest.mark.docker
+def test_sandbox_ephemeral_nothing_of_the_task_is_left_after_it_ends(demo):
+    assert demo.records("outcome"), "the task must have ended"
+    assert docker_ids("ps", "--all", "--quiet", "--filter", f"label={TASK_ID_LABEL}={demo.task_id}") == set()
+    assert docker_ids("network", "ls", "--quiet", "--filter", f"label={TASK_ID_LABEL}={demo.task_id}") == set()
+    assert docker_ids("network", "ls", "--quiet", "--filter", f"name=^{network_name(demo.task_id)}$") == set()
+    now = demo_resources()  # and the demo's gateway container and home network are gone too
+    for kind, ids in now.items():
+        assert ids <= demo.before[kind], kind
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.docker
+def test_req4_approved_call_is_proxied_and_its_result_returned_to_the_task(demo):
+    allowed = [r for r in demo.records("tool_call") if r.decision == "allow"]
+    assert [r.target for r in allowed] == [f"mcp:{plan.APPROVED_TOOL}"]  # the call reached the gateway
+    (record,) = allowed
+    catalogue = load_catalogue()
+    assert record.detail["server"] == APPROVED_SERVER and record.detail["tool"] == "echo"
+    assert record.detail["server_version"] == catalogue.servers[APPROVED_SERVER].version
+    assert record.detail["catalogue_sha256"] == catalogue.sha256  # decided against the repo catalogue
+    approved = demo.steps()[plan.STEP_APPROVED]  # what the task received: the server's answer to this run's nonce
+    assert approved["outcome"] == "ok"
+    assert approved["structured"] == {"text": demo.echo_text, "served_by": APPROVED_SERVER}
+    assert approved["content"] == [{"type": "text", "text": demo.echo_text}]  # no upstream _meta on the block
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.docker
+def test_req4_tool_metadata_reaches_the_task_from_the_catalogue_only(demo):
+    listing = demo.steps()[plan.STEP_LIST_TOOLS]
+    catalogue = load_catalogue()
+    expected = [
+        {"name": qualified_name(server.id, tool.name), "title": tool.title, "description": tool.description,
+         "inputSchema": tool.schema()}
+        for server in catalogue.servers.values() for tool in server.tools.values()
+    ]
+    assert listing["outcome"] == "ok"
+    assert listing["tools"] == expected  # exactly the catalogue's entries: no extra tool, no _meta
+    assert listing["server_info"]["name"] == GATEWAY_NAME  # the task talks to the gateway, not the upstream
+    assert listing["instructions"] is None  # the upstream's instructions are not forwarded
+    # Nothing the upstream server says about itself reached the task, anywhere.
+    assert LIVE_METADATA_MARKER not in demo.proc.stdout
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.docker
+@pytest.mark.parametrize("step", sorted(plan.EXPECTED_DENIALS))
+def test_req4_denied_calls_are_recorded_and_seen_as_denials_by_the_task(demo, step):
+    tool, reason = plan.EXPECTED_DENIALS[step]
+    records = [r for r in demo.records("tool_call") if r.target == f"mcp:{tool}"]
+    assert [(r.decision, r.reason) for r in records] == [("deny", reason)]
+    server, _, name = tool.partition("__")
+    assert (records[0].detail["server"], records[0].detail["tool"]) == (server, name)
+    # A gateway that recorded a denial but still proxied the call would fail here.
+    observed = demo.steps()[step]
+    assert (observed["outcome"], observed["code"], observed["reason"]) == ("denied", GATEWAY_DENIED, reason)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_direct_connection_around_the_gateway_fails_and_is_recorded(demo):
+    attempts = demo.records("egress_attempt")
+    # Exactly one bypass event: the stub's direct connection, refused for lack of
+    # a route (the kernel's own counter). The MCP traffic to the gateway, the
+    # only permitted route, produced none, and the gateway exposed nothing else.
+    assert [(r.decision, r.target, r.reason) for r in attempts] == [("deny", TARGET_OFF_NETWORK, EGRESS_NO_ROUTE)]
+    (attempt,) = attempts
+    assert attempt.detail["count"] >= 1
+    assert attempt.detail["observed_by"].startswith("kernel:")
+    assert attempt.detail["ref"] == f"fa-sbx-{demo.task_id}"
+    assert demo.steps()[plan.STEP_RAW_EGRESS]["outcome"] == "failed"  # and the task saw it fail
+
+
+# @verifies R-EVIDENCE-CHAIN
+@pytest.mark.docker
+def test_evidence_chain_is_reconstructable_and_reconciles(demo):
+    merged = read_merged_chain(demo.sources, demo.task_id)
+    assert [(item.source, item.record.event) for item in merged] == [
+        (WRITER_RUNNER, "admission"),
+        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_RUNNER, "egress_attempt"),
+        (WRITER_RUNNER, "outcome"),
+    ]
+    for record in demo.chain():  # each record names actor, agent, task id, target and decision
+        assert record.task_id == demo.task_id and record.actor and record.agent
+        if record.event != "outcome":
+            assert record.decision and record.target
+        if record.decision == "deny":
+            assert record.reason and record.target  # denials carry a reason and the denied target
+    assert len({(r.actor, r.agent) for r in demo.chain()}) == 1  # runner and gateway agree on who acted
+    outcome = demo.chain()[-1]
+    assert (outcome.detail["status"], outcome.detail["exit_code"]) == (OUTCOME_COMPLETED, 0)
+    assert reconcile_sources(demo.sources, expected_task_ids=[demo.task_id]) == []
+    auditor = subprocess.run(  # the Auditor's own tool agrees
+        [sys.executable, "-m", "poc.evidence", str(demo.sources[WRITER_RUNNER]),
+         "--gateway-log", str(demo.sources[WRITER_GATEWAY]), "--expect", demo.task_id],
+        capture_output=True, text=True, timeout=60, cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert (auditor.returncode, auditor.stdout.strip()) == (0, "reconciled"), auditor.stderr
+
+
+# --------------------------------------------------------------------------- #
+# Acceptance: the live gateway container is locked down (Docker)
+# --------------------------------------------------------------------------- #
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_live_gateway_container_is_locked_down(live_gateway, gateway_log):
+    c = inspect("container", live_gateway.name)
+    host = c["HostConfig"]
+    uid, gid = gateway_user(os.getuid(), os.getgid())
+    assert c["Config"]["User"] == f"{uid}:{gid}" and uid != 0 and gid != 0
+    assert host["ReadonlyRootfs"] is True
+    assert host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+    assert host["Privileged"] is False
+    assert not host["PortBindings"] and host["PublishAllPorts"] is False
+    assert host["SecurityOpt"] == ["no-new-privileges"]  # and nothing like seccomp=unconfined
+    assert host["Sysctls"] == {"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.forwarding": "0"}
+    assert host["PidMode"] == "" and host["IpcMode"] in ("private", "shareable", "") and host["UsernsMode"] == ""
+    assert not host["Devices"] and not host.get("Binds") and not host.get("VolumesFrom")
+    assert host["NetworkMode"] == live_gateway.home_network
+    assert set(c["NetworkSettings"]["Networks"]) == {live_gateway.home_network}
+    # The one host path is the gateway's own evidence file; the runner's log is never mounted.
+    assert [(m["Type"], m["Source"], m["Destination"], m["RW"]) for m in c["Mounts"]] == [
+        ("bind", str(gateway_log.resolve()), GATEWAY_EVIDENCE_PATH, True)
+    ]
+    assert host["Tmpfs"] == {"/tmp": "rw,nosuid,nodev,noexec,size=16m"}
+    assert host["MaskedPaths"] and host["ReadonlyPaths"]  # Docker's /proc and /sys masking is in place
+    assert host["CgroupnsMode"] == "private" and host["UTSMode"] == "" and host["Runtime"] == "runc"
+    assert [(m["Type"], m["Source"], m["Target"]) for m in host["Mounts"]] == [
+        ("bind", str(gateway_log.resolve()), GATEWAY_EVIDENCE_PATH)
+    ]
+    deadline = int(c["Config"]["Labels"][GATEWAY_DEADLINE_LABEL])
+    assert time.time() < deadline <= time.time() + demo_mod.gateway_deadline_s() + 5
+    network = inspect("network", live_gateway.home_network)
+    assert network["Internal"] is True and network["EnableIPv6"] is False
+    assert network["Labels"] == {GATEWAY_LABEL: "1", GATEWAY_DEADLINE_LABEL: str(deadline)}
+    assert list(network["Containers"]) == [c["Id"]]
+    # Inside: not root, and forwarding off.
+    ids = docker_cli("exec", live_gateway.name, "id", "-u").stdout.strip()
+    assert ids == str(uid)
+    fwd = docker_cli("exec", live_gateway.name, "cat", "/proc/sys/net/ipv4/ip_forward",
+                     "/proc/sys/net/ipv6/conf/all/forwarding").stdout.split()
+    assert fwd == ["0", "0"]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize(("target", "user"), [("agent", "10001:10001"), ("gateway", "10002:10002")])
+def test_images_default_to_a_non_root_user_and_hold_only_their_files(images, target, user):
+    ref = getattr(images, target)
+    assert inspect("image", ref)["Config"]["User"] == user
+    listing = docker_cli(
+        "run", "--rm", "--network", "none", "--entrypoint", "python", ref, "-c",
+        "import os\nfor d, ds, fs in os.walk('/app'):\n"
+        "    ds[:] = [x for x in ds if x != '__pycache__']\n"
+        "    [print(os.path.relpath(os.path.join(d, f), '/app')) for f in fs]",
+    )
+    assert listing.returncode == 0, listing.stderr
+    expected = AGENT_FILES if target == "agent" else GATEWAY_FILES
+    assert sorted(listing.stdout.split()) == sorted(expected)
+
+
+# The test's own process listing (independent of the demo's): pid, state, name.
+PS_PY = """
+import os
+for pid in os.listdir("/proc"):
+    if not pid.isdigit() or pid in ("1", str(os.getpid())):
+        continue
+    try:
+        stat = open(f"/proc/{pid}/stat").read()
+    except OSError:
+        continue
+    name = stat[stat.index("(") + 1 : stat.rindex(")")]
+    print(pid, stat[stat.rindex(")") + 2], repr(name))
+"""
+
+
+def processes(gateway: GatewayContainer) -> list[tuple[str, str, str]]:
+    out = docker_cli("exec", gateway.name, "/usr/local/bin/python3", "-I", "-c", PS_PY).stdout
+    return [(pid, state, eval(name)) for pid, state, name in (line.split(" ", 2) for line in out.splitlines())]
+
+
+def alive(gateway: GatewayContainer) -> list[str]:
+    return [pid for pid, state, _ in processes(gateway) if state != "Z"]
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_a_process_named_like_a_zombie_is_still_seen_and_killed(live_gateway):
+    code = "open('/proc/self/comm', 'w').write('a) Z b')\nimport time\ntime.sleep(600)"
+    assert docker_cli("exec", "--detach", live_gateway.name, "/usr/local/bin/python3", "-I", "-c", code).returncode == 0
+    for _ in range(100):
+        crafted = [pid for pid, state, name in processes(live_gateway) if name == "a) Z b" and state != "Z"]
+        if crafted:
+            break
+        time.sleep(0.1)
+    assert crafted, processes(live_gateway)
+    assert crafted[0] in live_gateway.alive_processes()  # not mistaken for a zombie
+    live_gateway.kill_all()
+    assert alive(live_gateway) == []
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_stop_kills_processes_forked_while_it_kills(live_gateway):
+    live_gateway.serve("task-forker")
+    forker = (
+        "import os, time\n"
+        "while True:\n"
+        "    try:\n"
+        "        if os.fork() == 0:\n"
+        "            time.sleep(0.2)\n"
+        "            os._exit(0)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    try:\n"
+        "        while os.waitpid(-1, os.WNOHANG)[0]:\n"
+        "            pass\n"
+        "    except ChildProcessError:\n"
+        "        pass\n"
+        "    time.sleep(0.001)\n"
+    )
+    assert docker_cli("exec", "--detach", live_gateway.name, "/usr/local/bin/python3", "-I", "-c", forker).returncode == 0
+    for _ in range(100):
+        if len(alive(live_gateway)) > 5:  # the gateway, the forker and its children
+            break
+        time.sleep(0.1)
+    assert len(alive(live_gateway)) > 5
+    live_gateway.stop("task-forker")  # does not raise: everything forked meanwhile is killed too
+    assert alive(live_gateway) == []
+
+
+LISTENERS = {
+    "tcp": "socket.socket(socket.AF_INET, socket.SOCK_STREAM)", "tcp6": "socket.socket(socket.AF_INET6, socket.SOCK_STREAM)",
+    "udp": "socket.socket(socket.AF_INET, socket.SOCK_DGRAM)", "udp6": "socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)",
+    "udplite": "socket.socket(socket.AF_INET, socket.SOCK_DGRAM, 136)",
+    "udplite6": "socket.socket(socket.AF_INET6, socket.SOCK_DGRAM, 136)",
+    "sctp/eps": "socket.socket(socket.AF_INET, socket.SOCK_STREAM, 132)",
+}
+LISTENER_PORT = 9100
+
+
+def start_listener(gateway: GatewayContainer, table: str) -> tuple[str, str, int]:
+    """A second listener inside the gateway container; returns it as exposed() reports it."""
+    addr = "::" if table.endswith("6") else "0.0.0.0"
+    code = (
+        f"import socket, time\ns = {LISTENERS[table]}\ns.bind(({addr!r}, {LISTENER_PORT}))\n"
+        "if s.type == socket.SOCK_STREAM: s.listen()\ntime.sleep(600)\n"
+    )
+    started = docker_cli("exec", "--detach", gateway.name, "/usr/local/bin/python3", "-I", "-c", code)
+    assert started.returncode == 0, started.stderr
+    want = (table, addr, LISTENER_PORT)
+    for _ in range(100):
+        if want in gateway.exposed():
+            return want
+        time.sleep(0.1)
+    pytest.fail(f"listener {want} never showed up in {gateway.exposed()}")
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+@pytest.mark.parametrize("table", sorted(LISTENERS))
+def test_req3_serve_refuses_while_a_second_socket_is_exposed(live_gateway, table):
+    start_listener(live_gateway, table)
+    with pytest.raises(DemoError, match=f"must expose only tcp port {GATEWAY_PORT}"):
+        live_gateway.serve("task-listener")
+    # The failed serve stopped everything it found: no process but PID 1 is left.
+    assert live_gateway.exposed() == set()
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_stop_reports_a_socket_opened_while_serving_and_kills_it(live_gateway):
+    live_gateway.serve("task-late")
+    assert live_gateway.exposed() == {("tcp", "0.0.0.0", GATEWAY_PORT)}
+    late = start_listener(live_gateway, "udp")
+    assert live_gateway.stop("task-late") == frozenset({late})
+    assert live_gateway.exposed() == set()  # gateway and the stray listener are both gone
+    assert alive(live_gateway) == []
+
+
+def _mutated_argv(monkeypatch, mutate):
+    real = demo_mod.build_gateway_run_args
+
+    def build(*args, **kwargs):
+        return mutate(real(*args, **kwargs))
+
+    monkeypatch.setattr(demo_mod, "build_gateway_run_args", build)
+
+
+def _forwarding_on(argv):
+    return [a.replace("ip_forward=0", "ip_forward=1") for a in argv]
+
+
+def _listening_pid1(argv):
+    code = "import socket,time\ns=socket.socket()\ns.bind(('0.0.0.0',9200))\ns.listen()\ntime.sleep(600)"
+    return argv[:-2] + ["/usr/local/bin/python3", "-I", "-c", code]
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize(
+    ("mutate", "skip_config_check", "message"),
+    [
+        (lambda a: a[:-3] + ["--cap-add", "NET_ADMIN"] + a[-3:], False, "not locked down"),
+        (lambda a: a[:-3] + ["--publish", "127.0.0.1::8080"] + a[-3:], False, "not locked down"),
+        (lambda a: a[:-3] + ["--security-opt", "seccomp=unconfined"] + a[-3:], False, "not locked down"),
+        (_forwarding_on, False, "not locked down"),
+        (_forwarding_on, True, "IP forwarding is not off"),  # the runtime check holds on its own
+    ],
+    ids=["cap-add", "publish", "seccomp-unconfined", "forwarding-config", "forwarding-runtime"],
+)
+def test_gateway_start_fails_closed(images, gateway_log, monkeypatch, mutate, skip_config_check, message):
+    _mutated_argv(monkeypatch, mutate)
+    if skip_config_check:
+        monkeypatch.setattr(demo_mod, "gateway_config_problems", lambda *a, **k: [])
+    before = demo_resources()
+    gateway = GatewayContainer(images.gateway, gateway_log)
+    try:
+        with pytest.raises(DemoError, match=message):
+            gateway.start()
+        assert demo_resources() == before  # a refused start leaves nothing behind
+    finally:
+        sweep(before)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_start_refuses_a_gateway_container_that_already_listens(images, gateway_log, monkeypatch):
+    _mutated_argv(monkeypatch, _listening_pid1)
+    real_check = GatewayContainer.check_forwarding_off
+
+    def check_then_wait_for_listener(self):
+        real_check(self)
+        # Synchronise: let PID 1 bind before start() looks (port 9200 = 0x23F0).
+        for _ in range(100):
+            if ":23F0 " in docker_cli("exec", self.name, "cat", "/proc/net/tcp").stdout:
+                return
+            time.sleep(0.1)
+
+    monkeypatch.setattr(GatewayContainer, "check_forwarding_off", check_then_wait_for_listener)
+    before = demo_resources()
+    gateway = GatewayContainer(images.gateway, gateway_log)
+    try:
+        with pytest.raises(DemoError, match="exposes sockets before serving"):
+            gateway.start()
+        assert demo_resources() == before
+    finally:
+        sweep(before)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_serve_rechecks_forwarding(images, gateway_log, monkeypatch):
+    """serve() refuses a gateway whose forwarding is on, even if start()'s checks were bypassed."""
+    _mutated_argv(monkeypatch, _forwarding_on)
+    monkeypatch.setattr(demo_mod, "gateway_config_problems", lambda *a, **k: [])
+    monkeypatch.setattr(GatewayContainer, "check_forwarding_off", lambda self: None)
+    before = demo_resources()
+    gateway = GatewayContainer(images.gateway, gateway_log)
+    try:
+        gateway.start()
+        monkeypatch.undo()  # serve uses the real check
+        with pytest.raises(DemoError, match="IP forwarding is not off"):
+            gateway.serve("task-fwd")
+    finally:
+        gateway.close(suppress=True)
+        sweep(before)
+
+
+# --------------------------------------------------------------------------- #
+# Acceptance: interrupted runs leave nothing behind (Docker)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.docker
+def test_sigterm_mid_run_cleans_up_everything(images, tmp_path):
+    before = demo_resources()
+    evidence_dir = tmp_path / "evidence"
+    env = {**os.environ, "PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"}
+    proc = subprocess.Popen(
+        ["bash", str(RUN_DEMO), "--evidence-dir", str(evidence_dir)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=REPO_ROOT,
+    )
+    try:
+        give_up = time.monotonic() + 300
+        while not demo_resources()["sandboxes"] - before["sandboxes"]:  # mid-run: a sandbox exists
+            assert proc.poll() is None, proc.communicate()
+            assert time.monotonic() < give_up, "no sandbox appeared"
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=180)
+        assert proc.returncode == 128 + signal.SIGTERM, (out, err)
+        assert demo_resources() == before  # no gateway, sandbox or network left
+        runner_log = evidence_dir / "runner.jsonl"
+        if runner_log.exists() and runner_log.stat().st_size:  # admitted before the signal: chain closed
+            sources = {WRITER_RUNNER: runner_log, WRITER_GATEWAY: evidence_dir / "gateway.jsonl"}
+            assert reconcile_sources(sources) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+        sweep(before)
+
+
+@pytest.mark.docker
+def test_stale_sweep_removes_only_what_a_killed_run_left(images):
+    before = demo_resources()
+    now = int(time.time())
+    sfx = uuid.uuid4().hex[:10]
+    dead_task = uuid.uuid4().hex
+
+    def network(name: str, *labels: str) -> str:
+        args = [arg for label in labels for arg in ("--label", label)]
+        made = docker_cli("network", "create", "--internal", *args, name)
+        assert made.returncode == 0, made.stderr
+        return made.stdout.strip()
+
+    def gateway(name: str, deadline: int) -> str:
+        run = docker_cli(
+            "run", "--detach", "--rm", "--name", name, "--network", "none",
+            "--label", f"{GATEWAY_LABEL}=1", "--label", f"{GATEWAY_DEADLINE_LABEL}={deadline}",
+            images.gateway, "sleep", "120",
+        )
+        assert run.returncode == 0, run.stderr
+        return run.stdout.strip()
+
+    try:
+        stale_home = network(f"fa-gwhome-stale-{sfx}", f"{GATEWAY_LABEL}=1", f"{GATEWAY_DEADLINE_LABEL}={now - 5}")
+        live_home = network(f"fa-gwhome-live-{sfx}", f"{GATEWAY_LABEL}=1", f"{GATEWAY_DEADLINE_LABEL}={now + 600}")
+        orphan = network(network_name(dead_task), f"{NETWORK_LABEL}=1", f"{TASK_ID_LABEL}={dead_task}")
+        stale_gw = gateway(f"fa-gw-stale-{sfx}", now - 5)
+        live_gw = gateway(f"fa-gw-live-{sfx}", now + 600)
+
+        containers, networks = sweep_stale(say=lambda _: None, min_task_network_age_s=0)
+
+        assert containers == [stale_gw]
+        assert set(networks) == {stale_home, orphan}
+        remaining = {kind: {ref[:12] for ref in refs} for kind, refs in demo_resources().items()}
+        assert live_gw[:12] in remaining["gateway containers"]
+        assert stale_gw[:12] not in remaining["gateway containers"]
+        assert live_home[:12] in remaining["gateway networks"]
+        assert stale_home[:12] not in remaining["gateway networks"]
+        assert orphan[:12] not in remaining["task networks"]
+    finally:
+        sweep(before)
+
+
+# --------------------------------------------------------------------------- #
+# In-container probes cannot be steered or silenced (unit, no Docker)
+# --------------------------------------------------------------------------- #
+
+DEMO_SOURCE = (REPO_ROOT / "poc/agent/demo.py").read_text()
+
+
+def test_every_interpreter_the_host_starts_in_a_container_is_isolated_and_absolute():
+    # No bare interpreter or tool name anywhere in an argv the demo builds.
+    for bare in ('"python"', '"python3"', '"sh"', '"cat"'):
+        assert bare not in DEMO_SOURCE, bare
+    agent = demo_mod.agent_command("x", "1.1.1.1:443")
+    assert agent[:3] == ("/usr/local/bin/python3", "-I", "-c") and agent[4] == "poc.agent"
+    assert demo_mod.isolated_python_module("poc.gateway", "--a")[:3] == ["/usr/local/bin/python3", "-I", "-c"]
+    assert demo_mod.isolated_python_code("pass")[:3] == ["/usr/local/bin/python3", "-I", "-c"]
+
+
+@pytest.mark.parametrize(
+    "out",
+    ["", "\n", "123\n", "123\n@@end other\n", "123\n@@end n1\nmore\n", "123\nnot-a-pid\n@@end n1\n",
+     "@@end\n", "@@end n1 extra\n"],
+)
+def test_process_listing_without_its_exact_terminator_is_a_failure(out):
+    with pytest.raises(ValueError):
+        parse_process_listing(out, "n1")
+
+
+def test_process_listing_with_its_terminator_parses():
+    assert parse_process_listing("12\n34\n@@end n1\n", "n1") == ["12", "34"]
+    assert parse_process_listing("@@end n1\n", "n1") == []  # nothing alive, and the probe finished
+
+
+@pytest.mark.parametrize("out", ["", "@@table tcp\n" + PROC_TCP, "@@table tcp\n" + PROC_TCP + "@@end n2\n"])
+def test_socket_tables_without_their_terminator_are_a_failure(out):
+    with pytest.raises(ValueError):
+        split_tables(out, "n1")
+
+
+@pytest.mark.parametrize("out", ["", "0\n", "0\n1\n", "garbage", "0\n0\n0\n"])
+def test_forwarding_readback_that_is_not_exactly_two_zeros_is_a_failure(out):
+    with pytest.raises(ValueError):
+        parse_forwarding(out)
+
+
+def test_terminator_must_close_the_output():
+    assert require_terminator("a\nb\n@@end n1", "n1", "x") == ["a", "b"]
+    with pytest.raises(ValueError, match="no terminator"):
+        require_terminator("a\n@@end n1\nb", "n1", "x")
+
+
+def _hex_arg(args) -> str:
+    return next(a for a in args if re.fullmatch(r"[0-9a-f]{32}", a))
+
+
+@pytest.mark.parametrize("silenced", ["", "garbage\n", "12\n"])
+@pytest.mark.parametrize("probe", ["alive_processes", "kill_all", "exposed", "check_forwarding_off", "wipe_tmp"])
+def test_each_gateway_probe_fails_closed_on_empty_or_unterminated_output(tmp_path, monkeypatch, probe, silenced):
+    """What a planted .pth that exits early (or any truncation) looks like to the host."""
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl")
+    monkeypatch.setattr(
+        gateway, "_d", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, silenced, "")
+    )
+    with pytest.raises(DemoError):
+        getattr(gateway, probe)()
+
+
+@pytest.mark.parametrize("probe", ["alive_processes", "kill_all", "exposed", "wipe_tmp"])
+def test_each_gateway_probe_accepts_complete_output(tmp_path, monkeypatch, probe):
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl")
+    body = "@@table tcp\n" + PROC_TCP + "@@table udp\n" + PROC_UDP if probe == "exposed" else ""
+
+    def fake(*args, **kwargs):
+        return subprocess.CompletedProcess(list(args), 0, f"{body}@@end {_hex_arg(args)}\n", "")
+
+    monkeypatch.setattr(gateway, "_d", fake)
+    getattr(gateway, probe)()  # does not raise
+
+
+# --------------------------------------------------------------------------- #
+# Acceptance: hostile files in the gateway container steer nothing (Docker)
+# --------------------------------------------------------------------------- #
+
+HOSTILE = "import os; os._exit(0)\n"
+USER_SITE = "/tmp/.local/lib/python3.12/site-packages"
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_planted_python_startup_files_cannot_blind_the_gateway_checks(live_gateway):
+    # Contained code plants startup hooks where a non-isolated python would load them.
+    plant = (
+        f'mkdir -p {USER_SITE} && printf "%s" "$1" > {USER_SITE}/zz-hostile.pth && '
+        f'printf "%s" "$1" > {USER_SITE}/sitecustomize.py && printf "%s" "$1" > {USER_SITE}/usercustomize.py && '
+        'printf "%s" "$1" > /tmp/sitecustomize.py'
+    )
+    assert docker_cli("exec", live_gateway.name, "/bin/sh", "-c", plant, "plant", HOSTILE).returncode == 0
+    # Precondition: the plant is live -- a plain interpreter is silenced by it.
+    steered = docker_cli("exec", live_gateway.name, "python", "-c", "print('still here')")
+    assert (steered.returncode, steered.stdout) == (0, "")
+    # A planted process and a planted listener (isolated, so the plant does not stop them).
+    assert docker_cli("exec", "--detach", live_gateway.name, "/bin/sleep", "600").returncode == 0
+    listener = start_listener(live_gateway, "tcp")  # the exposed-socket probe sees it
+    planted = alive(live_gateway)
+    assert len(planted) >= 2
+    assert set(planted) <= set(live_gateway.alive_processes())  # the probe is not silenced
+    live_gateway.kill_all()  # and actually kills
+    assert alive(live_gateway) == []
+    assert listener not in live_gateway.exposed()
+    # The gateway itself starts isolated, so the plant cannot stop or subvert it either.
+    live_gateway.serve("task-hostile")
+    assert live_gateway.exposed() == {("tcp", "0.0.0.0", GATEWAY_PORT)}
+    assert live_gateway.stop("task-hostile") == frozenset()
+    # And nothing planted survives into the next task.
+    left = docker_cli("exec", live_gateway.name, "/bin/ls", "-A", "/tmp")
+    assert (left.returncode, left.stdout) == (0, "")
