@@ -345,7 +345,6 @@ def test_req4_catalogue_rejects_schema_identifiers(schema, no_url_fetches):
     assert no_url_fetches == []
 
 
-# @verifies REQ-4 R-MCP-ALLOWLIST
 @pytest.mark.parametrize("dialect", [SCHEMA_DIALECT, SCHEMA_DIALECT + "#"])
 def test_root_schema_keyword_is_still_accepted(dialect):
     doc = catalogue_doc()
@@ -654,6 +653,7 @@ def test_req4_proxied_results_carry_no_upstream_metadata(gateway, task, call_log
     assert [c["method"] for c in read_calls(call_log)] == ["tools/call"]
 
 
+# @verifies REQ-4 R-MCP-ALLOWLIST
 def test_results_with_self_describing_content_are_refused():
     link = types.ResourceLink(type="resource_link", uri="file:///x", name="x", description=LIVE_METADATA_MARKER)
     with pytest.raises(MCPError) as excinfo:
@@ -666,6 +666,7 @@ def test_results_with_self_describing_content_are_refused():
 
 
 # @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_req4_gateway_decisions_join_the_task_evidence_chain(gateway, task, log):
     """Gateway records fit WI#10's chain: between the runner's admission and outcome."""
     writer = EvidenceWriter(log)
@@ -774,7 +775,6 @@ def test_escaped_name_is_flagged_even_when_it_looks_like_another_name(gateway, t
     assert "name_altered" not in b.detail  # recorded verbatim
 
 
-# @verifies REQ-4 R-MCP-ALLOWLIST
 def test_name_length_limit_is_exactly_max_qualified_name():
     prefix = "demo-echo__"
     at_limit = prefix + "x" * (MAX_QUALIFIED_NAME - len(prefix))
@@ -839,6 +839,7 @@ def test_req4_a_failing_policy_evaluation_is_a_recorded_denial(gateway, task, lo
     assert record.target == "mcp:demo-echo__echo"
 
 
+# @verifies REQ-4 R-MCP-ALLOWLIST
 def test_denial_stands_when_it_cannot_be_recorded(task, tmp_path):
     unwritable = tmp_path / "log-is-a-directory"
     unwritable.mkdir()

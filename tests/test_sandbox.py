@@ -119,14 +119,14 @@ def admitted(substrate: DockerSubstrate):
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 def test_task_identity_is_unique_per_issue():
     ids = {TaskIdentity.issue().task_id for _ in range(200)}
     assert len(ids) == 200
     assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in ids)
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -155,7 +155,7 @@ def test_task_spec_validation():
     assert spec.command == ("echo", "hi")
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.parametrize(
     ("exit_code", "exceeded", "outcome"),
     [
@@ -204,7 +204,7 @@ class _StubSubstrate(SandboxSubstrate):
         return [SandboxInfo(t, f"stub-{t}", "running") for t in self.live if task_id in (None, t)]
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.parametrize("fail_run", [False, True])
 def test_runner_always_tears_down(fail_run):
     stub = _StubSubstrate(fail_run)
@@ -227,7 +227,7 @@ def _pairs(argv: list[str]) -> list[tuple[str, str]]:
     return list(zip(argv, argv[1:]))
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 def test_run_args_apply_isolation_and_limits():
     identity = TaskIdentity.issue()
     limits = Limits(cpus=0.5, memory_mb=64, pids=32, timeout_s=10)
@@ -256,6 +256,7 @@ def test_run_args_apply_isolation_and_limits():
     assert SUPERVISOR_UID != 0 and AGENT_UID != 0 and SUPERVISOR_UID != AGENT_UID
 
 
+# @verifies REQ-2 R-SANDBOX-LIMITS
 def test_exec_args_run_task_as_agent_uid():
     spec = TaskSpec(command=("echo", "hi"), env={"FOO": "bar"})
     handle = SandboxHandle(TaskIdentity.issue(), spec, "docker", "fa-sbx-x")
@@ -266,7 +267,7 @@ def test_exec_args_run_task_as_agent_uid():
     assert argv[-3:] == ["fa-sbx-x", "echo", "hi"]
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 def test_probe_parsing_and_breach_detection():
     log = "\n".join(
         [
@@ -306,7 +307,6 @@ class _FloodStream:
         return b"y" * size
 
 
-# @verifies R-SANDBOX-LIMITS
 def test_bounded_reader_keeps_only_the_cap_of_a_flood():
     stream = _FloodStream(FLOOD_BYTES)
     reader = BoundedReader(stream)
@@ -320,7 +320,6 @@ def test_bounded_reader_keeps_only_the_cap_of_a_flood():
     assert 0 < stream.max_request <= OUTPUT_LIMIT_BYTES
 
 
-# @verifies R-SANDBOX-LIMITS
 def test_bounded_reader_drains_a_real_pipe_without_blocking_the_writer():
     writer = (
         "import sys\n"
@@ -358,7 +357,7 @@ def test_bounded_reader_slices_bytes_before_decoding():
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_each_task_runs_in_its_own_fresh_sandbox(substrate, runner):
     script = 'echo "$SANDBOX_TASK_ID $(hostname) $(ls -A /work | wc -l)"'
@@ -375,7 +374,7 @@ def test_each_task_runs_in_its_own_fresh_sandbox(substrate, runner):
     assert first.ref != second.ref
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_admitted_sandbox_belongs_to_that_task_alone(substrate, admitted):
     handle = admitted(sh("true"))
@@ -394,7 +393,7 @@ def test_admitted_sandbox_belongs_to_that_task_alone(substrate, admitted):
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 @pytest.mark.parametrize(
     ("script", "limits", "outcome"),
@@ -411,7 +410,7 @@ def test_no_sandbox_remains_after_task_ends(substrate, runner, script, limits, o
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_nothing_written_persists_for_the_next_task(substrate, runner):
     marker = f"marker-{uuid.uuid4().hex}"
@@ -441,7 +440,7 @@ def test_nothing_written_persists_for_the_next_task(substrate, runner):
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_isolation_is_set_by_the_runtime_before_the_task_runs(substrate, admitted):
     """The refusal comes from the container config, not from the agent's code."""
@@ -470,7 +469,7 @@ def test_isolation_is_set_by_the_runtime_before_the_task_runs(substrate, admitte
     assert container["Config"]["Labels"][TASK_ID_LABEL] == handle.task_id
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_task_runs_without_root_or_capabilities(runner):
     result = runner.run_task(sh("id -u; grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/self/status"))
@@ -483,7 +482,7 @@ def test_task_runs_without_root_or_capabilities(runner):
     assert status["NoNewPrivs"] == "1"
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 @pytest.mark.parametrize(
     ("attempt", "script", "refusal"),
@@ -517,7 +516,7 @@ def test_privileged_operations_are_refused(substrate, runner, attempt, script, r
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_wall_clock_runaway_is_killed(substrate, runner):
     result = runner.run_task(sh("echo started; sleep 60; echo never", timeout_s=2))
@@ -529,7 +528,7 @@ def test_wall_clock_runaway_is_killed(substrate, runner):
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_memory_runaway_is_killed(substrate, runner):
     # dd allocates its 128 MiB block buffer, far above the 32 MiB cap.
@@ -542,7 +541,7 @@ def test_memory_runaway_is_killed(substrate, runner):
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_process_runaway_is_killed(substrate, runner):
     script = "i=0; while [ $i -lt 200 ]; do sleep 60 >/dev/null 2>&1 & i=$((i+1)); done; wait"
@@ -553,7 +552,7 @@ def test_process_runaway_is_killed(substrate, runner):
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_processor_runaway_is_killed(substrate, runner):
     result = runner.run_task(sh("while :; do :; done", cpus=1, cpu_seconds=1, timeout_s=30))
@@ -563,7 +562,6 @@ def test_processor_runaway_is_killed(substrate, runner):
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_output_flood_is_capped_on_the_host(substrate, runner):
     """A task printing far more than the cap is drained, clipped and recorded."""
@@ -576,7 +574,7 @@ def test_output_flood_is_capped_on_the_host(substrate, runner):
     assert_gone(substrate, result.task_id)
 
 
-# @verifies R-SANDBOX-LIMITS
+# @verifies REQ-2 R-SANDBOX-LIMITS
 @pytest.mark.docker
 def test_processor_rate_is_capped(runner):
     """--cpus throttles: a spinner at cpus=0.25 gets ~0.25 cpu-s per wall second."""

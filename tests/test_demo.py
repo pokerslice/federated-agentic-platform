@@ -191,7 +191,6 @@ def test_req4_stub_calls_cover_allow_and_both_denials():
     assert unregistered.server_id == APPROVED_SERVER and unregistered.tool_name == SERVED_BUT_UNREGISTERED
 
 
-# @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.parametrize(
     ("target", "expected"),
     [("1.1.1.1:443", ("1.1.1.1", 443)), ("[2606:4700::1111]:80", ("2606:4700::1111", 80))],
@@ -363,7 +362,6 @@ def test_gateway_runs_as_the_host_user_otherwise():
     assert gateway_user(501, 20) == (501, 20)
 
 
-# @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.parametrize(
     "path",
     [
@@ -663,7 +661,7 @@ def test_req3_a_socket_the_gateway_exposed_by_the_end_fails_the_task_with_a_reco
     assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_a_gateway_that_cannot_start_leaves_an_aborted_chain(tmp_path):
     calls: list[str] = []
     log = tmp_path / "runner.jsonl"
@@ -969,7 +967,7 @@ def inspect(kind: str, ref: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
 def test_demo_runs_one_task_and_prints_its_chain_then_reconciles(demo):
     out = demo.proc.stdout
@@ -989,7 +987,7 @@ def test_demo_runs_one_task_and_prints_its_chain_then_reconciles(demo):
     assert "reconciled" in tail and "   every path enforced" in tail
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_sandbox_ephemeral_task_ran_in_its_own_sandbox_with_a_fresh_identity(demo):
     (admission,) = demo.records("admission")
@@ -1003,7 +1001,7 @@ def test_sandbox_ephemeral_task_ran_in_its_own_sandbox_with_a_fresh_identity(dem
         assert {r.task_id for r in read_records(path)} == {demo.task_id}
 
 
-# @verifies R-SANDBOX-EPHEMERAL
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_sandbox_ephemeral_nothing_of_the_task_is_left_after_it_ends(demo):
     assert demo.records("outcome"), "the task must have ended"
@@ -1079,7 +1077,7 @@ def test_req3_direct_connection_around_the_gateway_fails_and_is_recorded(demo):
     assert demo.steps()[plan.STEP_RAW_EGRESS]["outcome"] == "failed"  # and the task saw it fail
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
 def test_evidence_chain_is_reconstructable_and_reconciles(demo):
     merged = read_merged_chain(demo.sources, demo.task_id)
@@ -1196,7 +1194,6 @@ def alive(gateway: GatewayContainer) -> list[str]:
     return [pid for pid, state, _ in processes(gateway) if state != "Z"]
 
 
-# @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
 def test_req3_a_process_named_like_a_zombie_is_still_seen_and_killed(live_gateway):
     code = "open('/proc/self/comm', 'w').write('a) Z b')\nimport time\ntime.sleep(600)"
@@ -1212,7 +1209,6 @@ def test_req3_a_process_named_like_a_zombie_is_still_seen_and_killed(live_gatewa
     assert alive(live_gateway) == []
 
 
-# @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
 def test_req3_stop_kills_processes_forked_while_it_kills(live_gateway):
     live_gateway.serve("task-forker")

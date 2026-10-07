@@ -79,7 +79,7 @@ def raw(task_id: str, event: str, **kw) -> dict:
 # --- Scenario: A completed task is reconstructable -------------------------------
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_completed_task_chain_is_reconstructable_by_task_id(writer, log_path):
     run_task(writer, "task-1")
     run_task(writer, "task-2")  # interleaved noise from another task must not leak in
@@ -98,7 +98,7 @@ def test_completed_task_chain_is_reconstructable_by_task_id(writer, log_path):
         assert rec.target and rec.decision in ("allow", "deny")
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_every_line_has_exactly_the_schema_fields(writer, log_path):
     run_task(writer, "task-1")
 
@@ -110,7 +110,7 @@ def test_every_line_has_exactly_the_schema_fields(writer, log_path):
         assert data["ts"].endswith("Z")
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_writer_is_append_only(writer, log_path):
     run_task(writer, "task-1")
     before = log_path.read_bytes()
@@ -126,7 +126,7 @@ def test_writer_is_append_only(writer, log_path):
 # --- Scenario: Denials carry reasons ---------------------------------------------
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_denial_record_carries_reason_code_and_denied_target(writer, log_path):
     run_task(writer, "task-1")
 
@@ -138,7 +138,7 @@ def test_denial_record_carries_reason_code_and_denied_target(writer, log_path):
     }
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.parametrize(
     "missing, kwargs",
     [
@@ -152,7 +152,7 @@ def test_writer_rejects_denial_without_reason_or_target(writer, log_path, missin
     assert not log_path.exists()  # nothing reached the log
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -184,7 +184,7 @@ def test_schema_rejects_extra_and_missing_fields():
 # --- Scenario: The chain reconciles ----------------------------------------------
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_happy_path_reconciles_clean(writer, log_path):
     for n in range(3):
         run_task(writer, f"task-{n}")
@@ -196,7 +196,7 @@ def test_happy_path_reconciles_clean(writer, log_path):
     assert reconcile_file(log_path, expected_task_ids=["task-0", "task-1", "task-2", "task-empty"]) == []
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_catches_missing_admission(log_path):
     write_raw(
         log_path,
@@ -212,7 +212,7 @@ def test_reconciliation_catches_missing_admission(log_path):
     assert all(f.task_id == "task-1" for f in findings)
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_catches_missing_outcome(writer, log_path):
     run_task(writer, "task-done")
     writer.admission(task_id="task-hung", actor=ACTOR, agent=AGENT)
@@ -224,7 +224,7 @@ def test_reconciliation_catches_missing_outcome(writer, log_path):
     assert findings[0].task_id == "task-hung"
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_catches_unknown_task_id(writer, log_path):
     run_task(writer, "task-1")
     writer.tool_call(task_id="task-ghost", actor=ACTOR, agent=AGENT, decision="allow", target="echo-server/echo")
@@ -238,7 +238,7 @@ def test_reconciliation_catches_unknown_task_id(writer, log_path):
     assert all(f.task_id == "task-ghost" for f in findings)
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_against_expected_task_ids(writer, log_path):
     run_task(writer, "task-1")
     run_task(writer, "task-rogue")
@@ -252,7 +252,7 @@ def test_reconciliation_against_expected_task_ids(writer, log_path):
     assert not any(f.task_id == "task-1" for f in findings)
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_enforces_exactly_one_admission_and_outcome_in_order(log_path):
     write_raw(
         log_path,
@@ -278,7 +278,7 @@ def test_reconciliation_enforces_exactly_one_admission_and_outcome_in_order(log_
     )
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_reconciliation_flags_malformed_lines_including_reasonless_denial(writer, log_path):
     """A log not written by EvidenceWriter can still contain a bad denial; reconciliation flags it."""
     run_task(writer, "task-1")
@@ -300,7 +300,7 @@ def test_reconciliation_flags_malformed_lines_including_reasonless_denial(writer
 # --- CLI ---------------------------------------------------------------------------
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_cli_exit_codes(writer, log_path, tmp_path, capsys):
     run_task(writer, "task-1")
     assert cli_main([str(log_path)]) == 0
@@ -313,7 +313,7 @@ def test_cli_exit_codes(writer, log_path, tmp_path, capsys):
     assert cli_main([str(tmp_path / "absent.jsonl")]) == 2
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_cli_runs_as_module(writer, log_path):
     run_task(writer, "task-1")
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
@@ -370,7 +370,7 @@ def run_split_task(logs: dict[str, Path], task_id: str, *, outcome: bool = True)
         runner.outcome(**ids, detail={"status": "completed"}, ts=ts(6))
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_split_chain_merges_by_writer_and_reconciles(two_logs):
     run_split_task(two_logs, "task-1")
     assert reconcile_sources(two_logs, expected_task_ids=["task-1"]) == []
@@ -384,7 +384,7 @@ def test_split_chain_merges_by_writer_and_reconciles(two_logs):
     ]
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.parametrize("event", ["admission", "egress_attempt", "outcome"])
 def test_runner_records_forged_in_the_gateway_log_are_findings(two_logs, event):
     run_split_task(two_logs, "task-1", outcome=False)
@@ -403,14 +403,14 @@ def test_runner_records_forged_in_the_gateway_log_are_findings(two_logs, event):
     )
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_a_forged_outcome_cannot_close_a_task_the_runner_left_open(two_logs):
     run_split_task(two_logs, "task-1", outcome=False)
     write_raw(two_logs[WRITER_GATEWAY], [raw("task-1", "outcome", ts=ts(7), detail={"status": "completed"})])
     assert sorted(codes(reconcile_sources(two_logs))) == [MISSING_OUTCOME, WRONG_WRITER]
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_tool_call_in_the_runner_log_is_a_finding(two_logs):
     run_split_task(two_logs, "task-1", outcome=False)
     write_raw(
@@ -423,7 +423,7 @@ def test_tool_call_in_the_runner_log_is_a_finding(two_logs):
     assert "wrong_writer [runner line 3 task=task-1]" in str(findings[0])
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_a_deleted_runner_record_is_a_finding(two_logs):
     run_split_task(two_logs, "task-1")
     lines = two_logs[WRITER_RUNNER].read_text().splitlines()
@@ -433,7 +433,7 @@ def test_a_deleted_runner_record_is_a_finding(two_logs):
     assert set(codes(reconcile_sources(two_logs))) == {UNKNOWN_TASK_ID, MISSING_ADMISSION}
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.parametrize(("second", "where"), [(0, "precedes"), (9, "follows")])
 def test_gateway_records_outside_the_task_window_are_out_of_order(two_logs, second, where):
     run_split_task(two_logs, "task-1")
@@ -452,7 +452,7 @@ def test_gateway_records_outside_the_task_window_are_out_of_order(two_logs, seco
     assert where in findings[-1].message
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_gateway_records_for_an_unadmitted_task_and_bad_lines_are_findings(two_logs):
     run_split_task(two_logs, "task-1")
     EvidenceWriter(two_logs[WRITER_GATEWAY]).tool_call(
@@ -470,7 +470,7 @@ def test_gateway_records_for_an_unadmitted_task_and_bad_lines_are_findings(two_l
     )
 
 
-# @verifies R-EVIDENCE-CHAIN
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_cli_reconciles_runner_and_gateway_logs(two_logs, tmp_path, capsys):
     run_split_task(two_logs, "task-1")
     args = [str(two_logs[WRITER_RUNNER]), "--gateway-log", str(two_logs[WRITER_GATEWAY]), "--expect", "task-1"]

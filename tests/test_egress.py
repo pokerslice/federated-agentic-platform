@@ -394,6 +394,7 @@ class _StubSubstrate(SandboxSubstrate):
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_req3_runner_records_each_bypass_attempt_as_a_conformant_denial(log):
     attempts = (
         EgressAttempt(TARGET_OFF_NETWORK, EGRESS_NO_ROUTE, 2, "kernel:Ip.OutNoRoutes+Ip6.OutNoRoutes"),
@@ -415,6 +416,7 @@ def test_req3_runner_records_each_bypass_attempt_as_a_conformant_denial(log):
     assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
 
 
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 def test_req3_runner_closes_the_chain_when_the_substrate_raises(log):
     stub = _StubSubstrate(fail_run=True)
     with pytest.raises(RuntimeError):
