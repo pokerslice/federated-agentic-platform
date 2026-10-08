@@ -12,25 +12,33 @@ ACA this NSG alone does NOT give the gateway-only property (docs/poc-design.md,
 "Azure runtime", residual risks; the operator chose Azure Firewall, WI#16).
 
 Plain tests compile every template with Bicep (the standalone ``bicep`` CLI if it
-is present, otherwise ``az bicep``) and check the compiled ARM JSON. The security
-contract is checked over the WHOLE compiled tree (main.bicep plus every nested
-module template), so a resource added in any module is seen. Each contract check
-is shown to bite by ``test_tree_contract_rejects_mutation``, which compiles
-mutated scratch copies of ``infra/``. Warnings count as failures. Tests marked
-``azure`` need an active ``az login`` session. They run by default and fail,
-rather than skip, when there is none.
+is present, otherwise ``az bicep``) and check the compiled ARM JSON. Every security
+property is asserted on the WHOLE compiled tree that main.bicep deploys (main plus
+every nested module template, ``TREE_CHECKS``), never on a module file compiled or
+read in isolation: main.bicep could point at a weakened copy of a module and leave
+the original as a decoy. That is structural: ``_build`` compiles main.bicep trees
+only, and the compile-only test uses ``_diagnostics``, which never returns a template.
+``test_no_module_file_assertions_outside_the_tree`` is a guard against mistakes on top
+of that, not a proof. Properties that live only in the sources (silenced warnings,
+region literals, credential text) are ``SOURCE_CHECKS`` over main's source closure.
+Each check is shown to bite by ``test_tree_contract_rejects_mutation`` (compiled
+mutated scratch copies of ``infra/``, including decoy modules) or, where Bicep cannot
+emit the shape, ``test_tree_contract_rejects_synthetic_mutation``. Warnings count as
+failures. Tests marked ``azure`` need an active ``az login`` session. They run by
+default and fail, rather than skip, when there is none.
 """
 
 from __future__ import annotations
 
+import ast
 import copy
-import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -67,6 +75,39 @@ EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Insights/diagnosticSettings": 1,
 }
 EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 1}
+# apiVersion of every declaration (and `existing` reference) in the tree. A different version
+# is a different resource schema (new properties, changed defaults), so it is reviewed, not
+# inherited. `deployments` is the version Bicep emits for modules (a Bicep upgrade may move it).
+EXPECTED_API_VERSIONS = {
+    "Microsoft.Resources/resourceGroups": "2024-03-01",
+    "Microsoft.Resources/deployments": "2025-04-01",
+    "Microsoft.OperationalInsights/workspaces": "2023-09-01",
+    "Microsoft.Network/networkSecurityGroups": "2024-05-01",
+    "Microsoft.Network/virtualNetworks": "2024-05-01",
+    "Microsoft.ManagedIdentity/userAssignedIdentities": "2023-01-31",
+    "Microsoft.ContainerRegistry/registries": "2023-07-01",
+    "Microsoft.Authorization/roleAssignments": "2022-04-01",
+    "Microsoft.App/managedEnvironments": "2024-03-01",
+    "Microsoft.Insights/diagnosticSettings": "2021-05-01-preview",
+}
+# Top-level keys a resource may carry. Anything else (condition, identity, kind, zones,
+# extendedLocation, plan, managedBy, subscriptionId, ...) fails: a `condition` could switch
+# off the NSG or the diagnostic setting without removing it from the template.
+RESOURCE_KEYS = {"type", "apiVersion", "name", "location", "tags", "sku", "properties", "dependsOn",
+                 "copy", "existing", "scope", "resourceGroup"}
+# Main's deploy-time parameters and their defaults. The NSG rules are written against
+# infraSubnetPrefix, so its value is part of the contract (the live what-if resolves it).
+EXPECTED_MAIN_PARAMS = {"vnetAddressPrefix": "10.40.0.0/16", "infraSubnetPrefix": "10.40.0.0/24"}
+# Main's outputs: what a deployment hands back to the operator (ids, names, client ids; no secret).
+# A new output is a new disclosure surface, so the set is pinned.
+EXPECTED_MAIN_OUTPUTS = {
+    "resourceGroupName", "location", "containerAppsEnvironmentId", "containerAppsEnvironmentDefaultDomain",
+    "containerAppsEnvironmentStaticIp", "infraSubnetId", "nsgId", "acrName", "acrLoginServer",
+    "logAnalyticsWorkspaceId", "sandboxPullIdentityId", "sandboxPullClientId", "gatewayIdentityId", "gatewayClientId",
+}
+# The Bicep CLI these pins were taken with. EXPECTED_API_VERSIONS["Microsoft.Resources/deployments"]
+# (the version Bicep emits for modules) and MUTATION_WARNINGS (linter codes) depend on it.
+BICEP_VERSION = "0.38.5"
 # Only these declarations may be copy loops (a loop would multiply anything else).
 EXPECTED_COPY_LOOPS = {
     ("Microsoft.Authorization/roleAssignments", False),
@@ -120,6 +161,20 @@ SUBNET_KEYS = {"addressPrefix", "networkSecurityGroup", "delegations"}
 VNET_KEYS = {"addressSpace", "subnets"}
 
 SECRET_NAME = re.compile(r"key|secret|password|connection|token|credential", re.I)
+# Credential-shaped names, matched against every key anywhere in the compiled tree (resource
+# properties, parameter/variable/output names). No current key matches. No exception for ACA's
+# `passwordSecretRef`: it names a registry password, and the registry has no password (admin
+# user off), so WI#13 must pull with the managed identity instead.
+CREDENTIAL_KEY = re.compile(
+    r"key|secret|passw|pwd|token|credential|certificate|connectionstring|sas|customerid|"
+    r"instrumentation|thumbprint|signature", re.I)
+# Credential-shaped literal values (connection strings, PEM blocks), under any key.
+# Credential-shaped literal values under any key: connection strings (Application Insights,
+# storage, Service Bus/Event Hubs, SQL), SAS tokens and URLs, Functions keys in a URL, PEM blocks,
+# bearer tokens and JWTs. No value in today's tree matches.
+CREDENTIAL_VALUE = re.compile(
+    r"InstrumentationKey=|AccountKey=|SharedAccessKey|SharedAccessSignature=|AccessKey=|Password=|Pwd=|"
+    r"client_secret=|[?&]sig=|[?&]code=|-----BEGIN|Bearer\s+[\w.~+/-]{16,}|eyJ[\w-]{10,}\.[\w-]{10,}", re.I)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -156,29 +211,78 @@ def _bicep_cmd() -> list[str]:
     pytest.fail("no Bicep CLI found: install `bicep` or `az bicep install`")
 
 
+# Only the .NET extraction dir of the standalone bicep binary lives here; compiled templates
+# are never written to disk (`--stdout`), so there is nothing to read back.
 _BUILD_DIR = Path(tempfile.mkdtemp(prefix="lf-bicep-"))
 
 
-@cache
-def _build(template: Path) -> tuple[dict, str]:
-    """Compile one template; return (ARM JSON, diagnostics text)."""
-    tag = hashlib.sha256(str(template.resolve()).encode()).hexdigest()[:12]
-    out = _BUILD_DIR / f"{template.stem}-{tag}.json"
+def _bicep_env() -> dict[str, str]:
     env = dict(os.environ)
     # The standalone bicep binary is a .NET single-file bundle; give it a writable
     # extraction dir so it also runs where $HOME is read-only.
     env.setdefault("DOTNET_BUNDLE_EXTRACT_BASE_DIR", str(_BUILD_DIR / "dotnet"))
-    proc = subprocess.run(
-        [*_bicep_cmd(), str(template), "--outfile", str(out)],
-        capture_output=True, text=True, env=env, timeout=300,
-    )
-    diagnostics = "\n".join(
-        line for line in (proc.stdout + proc.stderr).splitlines()
-        if line.strip() and "new Bicep release" not in line
-    )
+    return env
+
+
+def _bicep_version() -> str:
+    cmd = _bicep_cmd()
+    argv = ["az", "bicep", "version"] if cmd[0] == "az" else [cmd[0], "--version"]
+    proc = subprocess.run(argv, capture_output=True, text=True, env=_bicep_env(), timeout=300)
+    m = re.search(r"Bicep CLI version (\d+\.\d+\.\d+)", proc.stdout + proc.stderr)
+    assert m, f"cannot read the Bicep CLI version: {proc.stdout}{proc.stderr}"
+    return m.group(1)
+
+
+def _compile(template: Path) -> tuple[str, str]:
+    """Compile one template to stdout; return (ARM JSON text, diagnostics text)."""
+    proc = subprocess.run([*_bicep_cmd(), str(template), "--stdout"],
+                          capture_output=True, text=True, env=_bicep_env(), timeout=300)
+    diagnostics = "\n".join(line for line in proc.stderr.splitlines()
+                            if line.strip() and "new Bicep release" not in line)
     if proc.returncode != 0:
         pytest.fail(f"bicep build failed for {template}:\n{diagnostics}")
-    return json.loads(out.read_text()), diagnostics
+    return proc.stdout, diagnostics
+
+
+@cache
+def _build(main: Path) -> tuple[dict, str]:
+    """Compile a main.bicep; return (its whole compiled tree, diagnostics text).
+
+    The only way a test gets a compiled template. It refuses anything that is not a
+    subscription-scope main.bicep, so a module file can never be compiled and asserted on
+    in isolation: properties are judged on the tree main.bicep deploys."""
+    if main.name != "main.bicep":
+        raise ValueError(f"_build compiles main.bicep trees only, not {main}")
+    text, diagnostics = _compile(main)
+    tpl = json.loads(text)
+    if "subscriptionDeploymentTemplate" not in tpl.get("$schema", ""):
+        raise ValueError(f"{main} is not a subscription-scope main template: {tpl.get('$schema')}")
+    return tpl, diagnostics
+
+
+def _diagnostics(template: Path) -> str:
+    """Compile-only: the diagnostics of one template. The compiled template is discarded."""
+    return _compile(template)[1]
+
+
+_LOCAL_REF = re.compile(r"\bmodule\s+\w+\s+'([^']+)'|\bimport\b[^']*?\bfrom\s+'([^']+)'", re.S)
+
+
+def _source_closure(main: Path) -> list[Path]:
+    """main.bicep plus every Bicep file it reaches through `module` and `import`, wherever it
+    lives (a module outside infra/ is included). Only local references are allowed."""
+    seen: list[Path] = []
+    todo = [main.resolve()]
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.append(path)
+        for m in _LOCAL_REF.finditer(_strip_comments(path.read_text())):
+            ref = m.group(1) or m.group(2)
+            assert not re.match(r"^(br|ts)[:/]", ref), f"{path.name}: non-local module reference {ref!r}"
+            todo.append((path.parent / ref).resolve())
+    return seen
 
 
 def _resources(template: dict) -> list[dict]:
@@ -255,13 +359,35 @@ def _check_nsg(rules: list[dict], subnet: str, acr_tag: str) -> None:
 
 # --------------------------------------------------------------------------- tree contract
 # Each check takes the compiled main.bicep (the whole nested tree) and raises
-# AssertionError on violation. test_tree_contract_rejects_mutation proves each bites.
+# AssertionError on violation. test_tree_contract_rejects_mutation (compiled scratch copies)
+# and test_tree_contract_rejects_synthetic_mutation (edits of the compiled tree) prove each bites.
+
+
+def _expr(value: str) -> str:
+    """An ARM template value as it appears inside an expression: `[x]` -> x, literal -> 'literal'."""
+    return value[1:-1] if value.startswith("[") and value.endswith("]") else f"'{value}'"
+
+
+def _module_output(main: dict, passed: str) -> tuple[dict, str]:
+    """(the deployment resource, output name) that a `[reference('<module>').outputs.<o>.value]`
+    parameter value is wired from, or AssertionError if it is not such a reference."""
+    m = re.fullmatch(r"\[reference\('(\w+)'\)\.outputs\.(\w+)\.value\]", passed)
+    assert m and isinstance(main.get("resources"), dict) and m.group(1) in main["resources"], (
+        f"not wired from a module output: {passed}")
+    return main["resources"][m.group(1)], m.group(2)
 
 
 def _check_deployments_inline(main: dict) -> None:
-    """Every module deployment carries its template inline (enforced while walking)."""
-    for _ in _tree(main):
-        pass
+    """Every module deployment carries its template inline (enforced while walking), evaluates
+    its expressions in its own (inner) scope, and deploys incrementally (Complete mode would
+    delete whatever else is in the resource group)."""
+    for r, _, _ in _tree(main):
+        if _nested(r) is None:
+            continue
+        p = r["properties"]
+        assert p.get("expressionEvaluationOptions") == {"scope": "inner"}, (
+            f"deployment {r.get('name')} does not evaluate in the inner scope: {p.get('expressionEvaluationOptions')}")
+        assert p.get("mode") == "Incremental", f"deployment {r.get('name')} mode drifted: {p.get('mode')}"
 
 
 def _check_no_child_security_rules(main: dict) -> None:
@@ -273,7 +399,8 @@ def _check_no_child_security_rules(main: dict) -> None:
 
 
 def _check_resource_inventory(main: dict) -> None:
-    """The set of resource types, and the count of each, equals the allowlist."""
+    """The set of resource types, the count of each, their apiVersions and top-level keys
+    equal the allowlist."""
     declared: dict[str, int] = {}
     existing: dict[str, int] = {}
     loops: set[tuple[str, bool]] = set()
@@ -288,11 +415,21 @@ def _check_resource_inventory(main: dict) -> None:
     assert declared == EXPECTED_TREE_DECLARATIONS, f"resource counts drifted: {declared}"
     assert existing == EXPECTED_TREE_EXISTING, f"existing references drifted: {existing}"
     assert loops == EXPECTED_COPY_LOOPS, f"copy loops drifted: {sorted(loops)}"
+    for r, _, deployment in _tree(main):
+        extra = sorted(set(r) - RESOURCE_KEYS)
+        assert not extra, f"resource keys drifted: {r.get('name')} sets {extra}"
+        assert "resourceGroup" not in r or (deployment is None and _nested(r) is not None), (
+            f"resource keys drifted: {r.get('name')} targets resource group {r['resourceGroup']}")
+        assert "scope" not in r or r["type"] in (
+            "Microsoft.Authorization/roleAssignments", "Microsoft.Insights/diagnosticSettings"), (
+            f"resource keys drifted: {r.get('name')} sets a scope")
+        assert r.get("apiVersion") == EXPECTED_API_VERSIONS.get(r["type"]), (
+            f"apiVersion drifted: {r['type']}@{r.get('apiVersion')}")
 
 
 def _check_role_assignments(main: dict) -> None:
     """Every role assignment in the tree is AcrPull, scoped to the registry, for exactly
-    the two pull identities."""
+    the two pull identities, looked up in the PoC resource group."""
     assignments = [t for t in _tree(main) if "roleassignments" in t[0].get("type", "").lower()]
     assert len(assignments) == 1, f"expected one role assignment declaration, got {len(assignments)}"
     ra, tpl, deployment = assignments[0]
@@ -315,12 +452,14 @@ def _check_role_assignments(main: dict) -> None:
         f"role assignment not scoped to the registry: {ra.get('scope')}")
 
     # Principals: one assignment per entry of pullIdentityNames, each the principal of
-    # the user-assigned identity of that name.
+    # the user-assigned identity of that name in this resource group (the lookup carries no
+    # scope, resourceGroup or subscriptionId that would point it at a same-named identity elsewhere).
     assert ra.get("copy", {}).get("count") == "[length(parameters('pullIdentityNames'))]", ra.get("copy")
     loop_name = ra["copy"]["name"]
     lookup = [r for r in _resources(tpl) if r.get("existing")]
     assert len(lookup) == 1, "expected one identity lookup"
     (ident,) = lookup
+    assert set(ident) == {"copy", "existing", "type", "apiVersion", "name"}, f"identity lookup drifted: {sorted(ident)}"
     assert ident["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities"
     assert ident["name"] == "[parameters('pullIdentityNames')[copyIndex()]]"
     assert ident["copy"]["count"] == "[length(parameters('pullIdentityNames'))]"
@@ -354,18 +493,23 @@ def _created_identity_names(main: dict) -> set[str]:
 
 
 def _check_network(main: dict) -> None:
-    """One VNet, one delegated subnet bound to the one NSG, and the exact rule set."""
-    nsg, nsg_tpl, _ = _tree_one(main, "Microsoft.Network/networkSecurityGroups")
+    """One VNet, one delegated subnet bound to the one NSG, and the exact rule set, with the
+    values the rule expressions depend on: the regional service tag and main's subnet prefix."""
+    nsg, nsg_tpl, network = _tree_one(main, "Microsoft.Network/networkSecurityGroups")
     _check_nsg(
         nsg["properties"]["securityRules"],
         subnet="[parameters('infraSubnetPrefix')]",
         acr_tag="[format('AzureContainerRegistry.{0}', variables('serviceTagRegion'))]",
     )
     assert set(nsg["properties"]) == {"securityRules"}, sorted(nsg["properties"])
+    region = nsg_tpl.get("variables", {}).get("serviceTagRegion")
+    assert region == _const("serviceTagRegion"), f"service tag region drifted: {region}"
 
     vnet, vnet_tpl, _ = _tree_one(main, "Microsoft.Network/virtualNetworks")
     assert vnet_tpl is nsg_tpl, "VNet and NSG must be declared together"
     assert set(vnet["properties"]) == VNET_KEYS, f"VNet properties drifted: {sorted(vnet['properties'])}"
+    assert vnet["properties"]["addressSpace"] == {"addressPrefixes": ["[parameters('vnetAddressPrefix')]"]}, (
+        f"VNet address space drifted: {vnet['properties']['addressSpace']}")
     subnets = vnet["properties"]["subnets"]
     assert len(subnets) == 1, f"expected one subnet, got {len(subnets)}"
     sp = subnets[0]["properties"]
@@ -373,16 +517,175 @@ def _check_network(main: dict) -> None:
     assert set(sp) == SUBNET_KEYS, f"subnet properties drifted: {sorted(sp)}"
     assert sp["addressPrefix"] == "[parameters('infraSubnetPrefix')]"
     assert sp["networkSecurityGroup"] == {
-        "id": f"[resourceId('Microsoft.Network/networkSecurityGroups', {nsg['name'][1:-1]})]"}
+        "id": f"[resourceId('Microsoft.Network/networkSecurityGroups', {_expr(nsg['name'])})]"}
     assert [d["properties"]["serviceName"] for d in sp["delegations"]] == ["Microsoft.App/environments"]
+
+    # The prefixes the rules and the subnet are written against come from main's parameters,
+    # whose defaults are pinned (the what-if checks the resolved values).
+    passed = {k: v.get("value") for k, v in network["properties"]["parameters"].items()}
+    for name in EXPECTED_MAIN_PARAMS:
+        assert passed.get(name) == f"[parameters('{name}')]", f"network {name} is not main's parameter: {passed.get(name)}"
+    defaults = {k: v.get("defaultValue") for k, v in main.get("parameters", {}).items()}
+    assert defaults == EXPECTED_MAIN_PARAMS, f"main parameters drifted: {defaults}"
+
+
+ENV_PROPERTY_KEYS = {"vnetConfiguration", "infrastructureResourceGroup", "workloadProfiles", "zoneRedundant",
+                     "appLogsConfiguration", "peerAuthentication"}
 
 
 def _check_environment(main: dict) -> None:
-    env, _, _ = _tree_one(main, "Microsoft.App/managedEnvironments")
+    """Internal, VNet-injected into exactly the pinned subnet, mTLS on, no zone redundancy,
+    Consumption only, logs via azure-monitor (no shared key), and no other property."""
+    env, _, deployment = _tree_one(main, "Microsoft.App/managedEnvironments")
     p = env["properties"]
     assert p["vnetConfiguration"]["internal"] is True, "environment is not internal"
-    assert p["vnetConfiguration"]["infrastructureSubnetId"] == "[parameters('infraSubnetId')]"
     assert p["peerAuthentication"]["mtls"]["enabled"] is True, "mTLS between apps is off"
+    assert set(p) == ENV_PROPERTY_KEYS, f"environment properties drifted: {sorted(p)}"
+    assert set(p["vnetConfiguration"]) == {"infrastructureSubnetId", "internal"}, (
+        f"environment vnetConfiguration drifted: {sorted(p['vnetConfiguration'])}")
+    assert p["peerAuthentication"] == {"mtls": {"enabled": True}}, (
+        f"environment peerAuthentication drifted: {p['peerAuthentication']}")
+    assert p.get("zoneRedundant") is False, f"environment zone redundancy drifted: {p.get('zoneRedundant')!r}"
+    profiles = [w.get("workloadProfileType") for w in p.get("workloadProfiles", [])]
+    assert profiles == ["Consumption"], f"workload profiles drifted: {profiles}"
+    assert p["workloadProfiles"] == [{"name": "Consumption", "workloadProfileType": "Consumption"}], (
+        f"workload profiles drifted: {p['workloadProfiles']}")
+    # azure-monitor + the diagnostic setting: the workspace shared key is never needed.
+    assert p.get("appLogsConfiguration") == {"destination": "azure-monitor"}, (
+        f"app logs configuration drifted: {p.get('appLogsConfiguration')}")
+
+    # Subnet wiring: the environment's subnet is the network module's output for the one
+    # subnet _check_network pins (that subnet carries the NSG), not any other subnet id.
+    assert p["vnetConfiguration"]["infrastructureSubnetId"] == "[parameters('infraSubnetId')]"
+    passed = deployment["properties"]["parameters"]["infraSubnetId"]["value"]
+    vnet, vnet_tpl, network = _tree_one(main, "Microsoft.Network/virtualNetworks")
+    try:
+        source, output = _module_output(main, passed)
+    except AssertionError:
+        raise AssertionError(f"environment subnet is not wired from the network module: {passed}") from None
+    assert source is network, f"environment subnet is not wired from the network module: {passed}"
+    subnet = vnet["properties"]["subnets"][0]["name"]
+    want = f"[resourceId('Microsoft.Network/virtualNetworks/subnets', {_expr(vnet['name'])}, {_expr(subnet)})]"
+    got = vnet_tpl.get("outputs", {}).get(output, {}).get("value")
+    assert got == want, f"environment subnet output is not the pinned subnet: {output} = {got}"
+
+    # The platform-managed infrastructure resource group: the PoC RG name + '-aca-infra'.
+    assert p["infrastructureResourceGroup"] == "[parameters('infrastructureResourceGroupName')]"
+    infra_rg = deployment["properties"]["parameters"]["infrastructureResourceGroupName"]["value"]
+    assert infra_rg == "[format('{0}-aca-infra', variables('resourceGroupName'))]", (
+        f"environment infrastructure resource group drifted: {infra_rg}")
+
+
+def _check_registry(main: dict) -> None:
+    """Basic SKU, admin user (the registry password) off, zone redundancy off, and exactly
+    these properties (no anonymous pull, network rules, public-access setting, ...)."""
+    acr, _, _ = _tree_one(main, "Microsoft.ContainerRegistry/registries")
+    assert acr.get("sku") == {"name": "Basic"}, f"registry SKU drifted: {acr.get('sku')}"
+    p = acr["properties"]
+    assert p.get("adminUserEnabled") is False, f"registry admin user is enabled: {p.get('adminUserEnabled')!r}"
+    assert set(p) == {"adminUserEnabled", "zoneRedundancy"}, f"registry properties drifted: {sorted(p)}"
+    assert p == {"adminUserEnabled": False, "zoneRedundancy": "Disabled"}, f"registry properties drifted: {p}"
+
+
+WORKSPACE_PROPERTY_KEYS = {"sku", "retentionInDays", "workspaceCapping", "features"}
+
+
+def _check_workspace(main: dict) -> None:
+    """Local (shared-key) auth off on the workspace; pay-as-you-go SKU; no other property, so
+    publicNetworkAccessForIngestion/Query stay unset (platform default)."""
+    law, law_tpl, logs = _tree_one(main, "Microsoft.OperationalInsights/workspaces")
+    p = law["properties"]
+    assert p.get("features", {}).get("disableLocalAuth") is True, (
+        f"workspace local auth is not disabled: features={p.get('features')}")
+    assert p["features"] == {"disableLocalAuth": True}, f"workspace features drifted: {p['features']}"
+    assert p.get("sku") == {"name": "PerGB2018"}, f"workspace SKU drifted: {p.get('sku')}"
+    assert set(p) == WORKSPACE_PROPERTY_KEYS, f"workspace properties drifted: {sorted(p)}"
+    # Log retention is audit evidence: the module parameter, at least 30 days, not overridden by main.
+    retention = law_tpl["parameters"].get("retentionInDays", {})
+    assert p["retentionInDays"] == "[parameters('retentionInDays')]" and retention.get("defaultValue", 0) >= 30 \
+        and retention.get("minValue", 0) >= 30 and "retentionInDays" not in logs["properties"]["parameters"], (
+        f"workspace retention drifted: {p['retentionInDays']} {retention} "
+        f"{logs['properties']['parameters'].get('retentionInDays')}")
+
+
+def _check_identities(main: dict) -> None:
+    """The only identities are the two user-assigned managed identities, declared together in
+    one module that declares nothing else (no federated credential), carrying no properties;
+    no resource carries an `identity` block (system-assigned or attached)."""
+    for r, _, _ in _tree(main):
+        assert "identity" not in r, f"resource carries a managed identity block: {r.get('name')}: {r['identity']}"
+    created = [(r, tpl) for r, tpl, _ in _tree(main)
+               if r["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities" and not r.get("existing")]
+    assert len({id(t) for _, t in created}) == 1, "identities declared in more than one module"
+    others = sorted({r["type"] for r in _resources(created[0][1])} - {"Microsoft.ManagedIdentity/userAssignedIdentities"})
+    assert not others, f"identities module declares more than identities: {others}"
+    for r, _ in created:
+        assert set(r) == {"type", "apiVersion", "name", "location", "tags"}, f"identity drifted: {r['name']}: {sorted(r)}"
+    assert _created_identity_names(main) == PULL_IDENTITY_NAMES, f"identities drifted: {_created_identity_names(main)}"
+
+
+def _json_keys(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _json_keys(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _json_keys(value)
+
+
+def _check_credentials(main: dict) -> None:
+    """No list*() key/secret call, secure parameter or output, credential-named output,
+    credential-shaped key (property, parameter, variable or output name) or credential-shaped
+    literal value anywhere in the tree."""
+    blob = json.dumps(main)
+    assert not re.search(r"\blist[A-Za-z]*\(", blob), "compiled template calls list*()"
+    m = CREDENTIAL_VALUE.search(blob)
+    assert not m, f"credential-shaped value: {m.group(0) if m else ''}"
+    outputs = set(main.get("outputs", {}))
+    assert outputs == EXPECTED_MAIN_OUTPUTS, (
+        f"main outputs drifted: added {sorted(outputs - EXPECTED_MAIN_OUTPUTS)}, "
+        f"removed {sorted(EXPECTED_MAIN_OUTPUTS - outputs)}")
+    for t in _walk_templates(main):
+        for section in ("parameters", "outputs"):
+            for name, decl in t.get(section, {}).items():
+                assert decl.get("type", "").lower() not in ("securestring", "secureobject"), (
+                    f"secure {section[:-1]}: {name}")
+                assert not decl.get("metadata", {}).get("__bicep_secure"), f"secure {section[:-1]}: {name}"
+        for name in t.get("outputs", {}):
+            assert not SECRET_NAME.search(name), f"output {name!r} looks like a credential"
+        for r in _resources(t):
+            for key in _json_keys(r):
+                assert not CREDENTIAL_KEY.search(key), f"credential-shaped property: {key} on {r.get('name')}"
+        for section in ("parameters", "variables", "outputs"):
+            for key in _json_keys(t.get(section, {})):
+                assert not CREDENTIAL_KEY.search(key), f"credential-shaped {section[:-1]}: {key}"
+
+
+def _check_placement(main: dict) -> None:
+    """Data residency on the deployed tree: the one resource group, every module deployed into
+    it and nowhere else, no deeper nesting, and every located resource in the PoC region taken
+    from the single-sourced constants."""
+    location = _const("location")
+    assert main.get("variables", {}).get("resourceGroupName") == _const("resourceGroupName"), (
+        f"resource group drifted: {main.get('variables', {}).get('resourceGroupName')}")
+    for r in _resources(main):
+        if r["type"] == "Microsoft.Resources/deployments":
+            assert r.get("resourceGroup") == "[variables('resourceGroupName')]", (
+                f"module deployed outside the PoC resource group: {r['name']} -> {r.get('resourceGroup')}")
+        else:
+            assert r["type"] == "Microsoft.Resources/resourceGroups", f"subscription-scope resource: {r['type']}"
+            assert r["name"] == "[variables('resourceGroupName')]", f"resource group drifted: {r['name']}"
+    for r, _, deployment in _tree(main):
+        if deployment is not None:
+            assert r["type"] != "Microsoft.Resources/deployments", f"nested deployment {r['name']}"
+    for t in _walk_templates(main):
+        for r in _resources(t):
+            if "location" not in r:
+                continue
+            declared = t.get("variables", {}).get("location")
+            assert r["location"] == "[variables('location')]" and declared == location, (
+                f"resource placed outside {location}: {r.get('name')} location={r['location']} ({declared})")
 
 
 EXPECTED_LOG_CATEGORIES = ("ContainerAppConsoleLogs", "ContainerAppSystemLogs")
@@ -407,7 +710,7 @@ def _check_diagnostics(main: dict) -> None:
     expected categories enabled, and no other sink (storage, event hub, partner, metrics)."""
     diag, tpl, deployment = _tree_one(main, "Microsoft.Insights/diagnosticSettings")
     env = _one(tpl, "Microsoft.App/managedEnvironments")
-    assert diag.get("scope") == f"[format('Microsoft.App/managedEnvironments/{{0}}', {env['name'][1:-1]})]", (
+    assert diag.get("scope") == f"[format('Microsoft.App/managedEnvironments/{{0}}', {_expr(env['name'])})]", (
         f"diagnostic setting is not on the environment: {diag.get('scope')}")
     p = diag["properties"]
     assert set(p) == {"workspaceId", "logs"}, f"diagnostic setting sinks drifted: {sorted(p)}"
@@ -416,14 +719,15 @@ def _check_diagnostics(main: dict) -> None:
     # workspaceId is the parameter main wires from the logs module's workspace id output.
     assert p["workspaceId"] == "[parameters('logAnalyticsWorkspaceId')]", p["workspaceId"]
     passed = deployment["properties"]["parameters"]["logAnalyticsWorkspaceId"]["value"]
-    m = re.fullmatch(r"\[reference\('(\w+)'\)\.outputs\.(\w+)\.value\]", passed)
-    assert m, f"diagnostic workspace is not wired from a module output: {passed}"
-    assert isinstance(main["resources"], dict), "expected symbolic-name resources (languageVersion 2.0)"
-    law_tpl = _nested(main["resources"][m.group(1)])
+    try:
+        source, output = _module_output(main, passed)
+    except AssertionError:
+        raise AssertionError(f"diagnostic workspace is not wired from a module output: {passed}") from None
+    law_tpl = _nested(source)
     law = _one(law_tpl, "Microsoft.OperationalInsights/workspaces")
-    assert law_tpl["outputs"][m.group(2)]["value"] == (
-        f"[resourceId('Microsoft.OperationalInsights/workspaces', {law['name'][1:-1]})]"), (
-        f"diagnostic workspace output is not the workspace id: {law_tpl['outputs'][m.group(2)]}")
+    assert law_tpl["outputs"][output]["value"] == (
+        f"[resourceId('Microsoft.OperationalInsights/workspaces', {_expr(law['name'])})]"), (
+        f"diagnostic workspace output is not the workspace id: {law_tpl['outputs'][output]}")
 
 
 TREE_CHECKS = {
@@ -434,6 +738,64 @@ TREE_CHECKS = {
     "role_assignments": _check_role_assignments,
     "network": _check_network,
     "environment": _check_environment,
+    "registry": _check_registry,
+    "workspace": _check_workspace,
+    "identities": _check_identities,
+    "credentials": _check_credentials,
+    "placement": _check_placement,
+}
+
+
+# --------------------------------------------------------------------------- source contract
+# Properties that live in the Bicep sources, not in the compiled JSON. Each check takes a
+# main.bicep path and reads main's source closure (every file it reaches through `module` and
+# `import`, wherever it lives) plus every .bicep file beside it.
+
+
+def _bicep_sources(main: Path) -> list[Path]:
+    return sorted(set(_source_closure(main)) | {p.resolve() for p in main.parent.rglob("*.bicep")})
+
+
+def _check_no_suppression(main: Path) -> None:
+    """Warnings fail the build, so nothing may silence them: no `#disable-next-line` or
+    `#disable-diagnostics` directive in any source, and no bicepconfig.json in any directory
+    Bicep searches for one (each source's directory and all of its parents)."""
+    for path in _bicep_sources(main):
+        m = re.search(r"#disable-(?:next-line|diagnostics)\b", path.read_text())
+        assert not m, f"suppresses diagnostics: {path.name}: {m.group(0) if m else ''}"
+        for directory in (path.parent, *path.parent.parents):
+            assert not (directory / "bicepconfig.json").exists(), (
+                f"bicepconfig.json can silence diagnostics: {directory / 'bicepconfig.json'}")
+
+
+def _check_region_literals(main: Path) -> None:
+    """Mini region guard: placement literals live in main's constants.bicep only."""
+    literals = [_const("location"), _const("serviceTagRegion"), _const("resourceGroupName")]
+    for path in _bicep_sources(main):
+        if path == (main.parent / "constants.bicep").resolve():
+            continue
+        code = _strip_comments(path.read_text())
+        for lit in literals:
+            assert lit.lower() not in code.lower(), f"{path.name}: hardcodes {lit!r}"
+        assert not re.search(r"\b(resourceGroup|deployment)\(\)\.location", code), f"{path.name}: defaults location"
+        assert not re.search(r"\blocation:\s*'", code), f"{path.name}: literal location"
+        assert not re.search(r"^\s*param\s+location\b", code, re.M), f"{path.name}: location must not be a param"
+
+
+def _check_source_credentials(main: Path) -> None:
+    """No list*() call, secure parameter or credential-shaped property in any source."""
+    for path in _bicep_sources(main):
+        code = _strip_comments(path.read_text())
+        assert not re.search(r"\blist[A-Za-z]*\(", code), f"{path.name}: calls a list*() key/secret function"
+        assert "@secure" not in code, f"{path.name}: declares a secure (secret) parameter"
+        assert not re.search(r"sharedKey|connectionString|password|accountKey|clientSecret|customerId|"
+                             r"instrumentationKey", code, re.I), f"{path.name}: credential-shaped property"
+
+
+SOURCE_CHECKS = {
+    "no_suppression": _check_no_suppression,
+    "region_literals": _check_region_literals,
+    "source_credentials": _check_source_credentials,
 }
 
 
@@ -449,8 +811,36 @@ def test_templates_exist():
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda t: t.relative_to(INFRA).as_posix())
 def test_bicep_build_is_clean(template):
-    _, diagnostics = _build(template)
+    """Compile-only: every template compiles without a warning. The compiled template is not
+    returned (_diagnostics), so nothing can be asserted on a module compiled on its own."""
+    diagnostics = _diagnostics(template)
     assert not re.search(r"\b(Warning|Error)\b", diagnostics), diagnostics
+
+
+def test_bicep_cli_is_the_pinned_version():
+    """The deployments apiVersion Bicep emits and the linter codes in MUTATION_WARNINGS depend on
+    the Bicep version, so the suite pins it; an upgrade is a deliberate re-pin, not drift."""
+    got = _bicep_version()
+    assert got == BICEP_VERSION, (
+        f"Bicep CLI {got} is not the pinned {BICEP_VERSION}. Re-pin deliberately: compile infra/main.bicep "
+        f"with both versions and review the diff, then update BICEP_VERSION, "
+        f"EXPECTED_API_VERSIONS['Microsoft.Resources/deployments'] and MUTATION_WARNINGS together.")
+
+
+def test_diagnostics_are_not_suppressed():
+    _check_no_suppression(MAIN)
+
+
+def test_build_refuses_a_module_file(tmp_path):
+    """_build compiles main.bicep trees only: a module file, even one copied to a file named
+    main.bicep, is refused, so no property can be read off a module compiled in isolation."""
+    scratch = tmp_path / "infra"
+    shutil.copytree(INFRA, scratch)
+    with pytest.raises(ValueError, match=r"compiles main\.bicep trees only"):
+        _build(scratch / "modules" / "acr.bicep")
+    shutil.copyfile(scratch / "modules" / "acr.bicep", scratch / "modules" / "main.bicep")
+    with pytest.raises(ValueError, match=r"is not a subscription-scope main template"):
+        _build(scratch / "modules" / "main.bicep")
 
 
 # --------------------------------------------------------------------------- placement
@@ -459,36 +849,14 @@ def test_bicep_build_is_clean(template):
 def test_main_is_subscription_scope_and_creates_the_one_rg():
     tpl, _ = _build(MAIN)
     assert "subscriptionDeploymentTemplate" in tpl["$schema"]
-    rg = _one(tpl, "Microsoft.Resources/resourceGroups")
-    assert rg["name"] == "[variables('resourceGroupName')]"
     assert tpl["variables"]["resourceGroupName"] == "rg-lf-agent-poc"
     assert tpl["variables"]["location"] == "swedencentral"
-    # Every module deploys into that RG, and nothing else is created at subscription scope.
-    for r in _resources(tpl):
-        if r["type"] == "Microsoft.Resources/deployments":
-            assert r["resourceGroup"] == "[variables('resourceGroupName')]", r["name"]
-            assert "subscriptionId" not in r, r["name"]
-        else:
-            assert r["type"] == "Microsoft.Resources/resourceGroups", r["type"]
-    # Modules do not nest further deployments.
-    for r, _, deployment in _tree(tpl):
-        if deployment is not None:
-            assert r["type"] != "Microsoft.Resources/deployments", f"nested deployment {r['name']}"
+    _check_placement(tpl)
 
 
 def test_region_is_single_sourced():
-    """Mini region guard: placement literals live in constants.bicep only."""
-    literals = [_const("location"), _const("serviceTagRegion"), _const("resourceGroupName")]
-    for t in TEMPLATES:
-        if t == CONSTANTS:
-            continue
-        code = _strip_comments(t.read_text())
-        rel = t.relative_to(ROOT)
-        for lit in literals:
-            assert lit.lower() not in code.lower(), f"{rel}: hardcodes {lit!r}"
-        assert not re.search(r"\b(resourceGroup|deployment)\(\)\.location", code), f"{rel}: defaults location"
-        assert not re.search(r"\blocation:\s*'", code), f"{rel}: literal location"
-        assert not re.search(r"^\s*param\s+location\b", code, re.M), f"{rel}: location must not be a param"
+    """A source lint (authoring discipline); the deployed placement is _check_placement."""
+    _check_region_literals(MAIN)
     assert _const("serviceTagRegion").lower() == _const("location").lower()
 
 
@@ -528,16 +896,26 @@ def test_diagnostic_setting_is_pinned_to_the_workspace_only():
 
 
 def test_aca_environment_is_internal_vnet_injected_with_mtls():
+    """Also: no zone redundancy, Consumption profile only, logs via azure-monitor (no shared key).
+    The diagnostic setting's workspace wiring is _check_diagnostics."""
     tpl, _ = _build(MAIN)
     _check_environment(tpl)
-    env_tpl, _ = _build(INFRA / "modules" / "containerAppsEnv.bicep")
-    env = _one(env_tpl, "Microsoft.App/managedEnvironments")["properties"]
-    assert env["zoneRedundant"] is False
-    assert [p["workloadProfileType"] for p in env["workloadProfiles"]] == ["Consumption"]
-    # azure-monitor + diagnostic setting: the workspace shared key is never needed.
-    assert env["appLogsConfiguration"] == {"destination": "azure-monitor"}
-    diag = _one(env_tpl, "Microsoft.Insights/diagnosticSettings")["properties"]
-    assert diag["workspaceId"] == "[parameters('logAnalyticsWorkspaceId')]"
+
+
+def test_registry_and_workspace_have_local_auth_disabled():
+    tpl, _ = _build(MAIN)
+    _check_registry(tpl)
+    _check_workspace(tpl)
+
+
+def test_identities_are_user_assigned_managed_identities_only():
+    tpl, _ = _build(MAIN)
+    _check_identities(tpl)
+
+
+def test_resources_are_placed_in_the_poc_region():
+    tpl, _ = _build(MAIN)
+    _check_placement(tpl)
 
 
 # Mutations of a scratch copy of infra/ (never the workspace); see MUTATIONS below.
@@ -585,9 +963,64 @@ resource nsg2 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   location: location
 }
 """
+_LIST_KEYS_OUTPUT = """
+output primarySharedKey string = workspace.listKeys().primarySharedKey
+"""
+_FEDERATED_CREDENTIAL = """
+resource externalTrust 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2023-01-31' = {
+  parent: gateway
+  name: 'external-trust'
+  properties: {
+    issuer: 'https://token.actions.githubusercontent.com'
+    subject: 'repo:someone/else:ref:refs/heads/main'
+    audiences: [
+      'api://AzureADTokenExchange'
+    ]
+  }
+}
+"""
 _APPEND = "<append>"
+
+
+_CREDENTIAL_VALUE_OUTPUT = """
+output note string = 'InstrumentationKey=00000000-0000-0000-0000-000000000000'
+"""
+_OTHER_SUBNET_OUTPUT = """
+output otherSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'snet-other')
+"""
+_SILENCING_BICEPCONFIG = """{
+  "analyzers": {
+    "core": {
+      "rules": {
+        "no-unused-params": {
+          "level": "off"
+        }
+      }
+    }
+  }
+}
+"""
+
+
+@dataclass(frozen=True)
+class _Decoy:
+    """Mutation target: a weakened COPY of `module` that main.bicep is repointed at, with the
+    original module file left untouched as a decoy. A check that reads the module file in
+    isolation passes on such a tree; a check on the tree main.bicep deploys must not.
+    `outside`: the copy lives outside infra/ (main reaches it through a ../ path)."""
+    module: str
+    outside: bool = False
+
+
+@dataclass(frozen=True)
+class _Edits:
+    """Several edits in one mutation: (file, anchor or _APPEND, replacement) each."""
+    edits: tuple[tuple[str, str, str], ...]
+
+
 MUTATIONS = {
-    # name: (file, anchor or _APPEND, replacement, check that must fail, regex its message must match)
+    # name: (file, _Decoy or _Edits; anchor or _APPEND; replacement; check (TREE_CHECKS or
+    #        SOURCE_CHECKS) that must fail; regex its message must match)
     # (a) a child rule resource adding Internet egress, next to the pinned inline rules.
     "a-child-securityRule-internet-egress": (
         "modules/network.bicep", _APPEND, _NSG_CHILD_RULE,
@@ -652,38 +1085,224 @@ MUTATIONS = {
         "modules/containerAppsEnv.bicep", "        category: 'ContainerAppConsoleLogs'\n        enabled: true",
         "        category: 'ContainerAppConsoleLogs'\n        enabled: false",
         "diagnostics", r"diagnostic log categories drifted: .*'ContainerAppConsoleLogs': False"),
+    # Decoy modules: main.bicep deploys a weakened copy, the original module file is unchanged.
+    "decoy-acr-admin-user-enabled": (
+        _Decoy("modules/acr.bicep"), "    adminUserEnabled: false", "    adminUserEnabled: true",
+        "registry", r"registry admin user is enabled: True"),
+    "decoy-acr-sku-standard": (
+        _Decoy("modules/acr.bicep"), "    name: 'Basic'", "    name: 'Standard'",
+        "registry", r"registry SKU drifted: \{'name': 'Standard'\}"),
+    "decoy-acr-public-network-access": (
+        _Decoy("modules/acr.bicep"), "    adminUserEnabled: false",
+        "    adminUserEnabled: false\n    publicNetworkAccess: 'Enabled'",
+        "registry", r"registry properties drifted: .*'publicNetworkAccess'"),
+    "decoy-acr-identity-lookup-in-other-rg": (
+        _Decoy("modules/acr.bicep"), "    name: identityName\n",
+        "    name: identityName\n    scope: resourceGroup('rg-other')\n",
+        "role_assignments", r"identity lookup drifted: .*'resourceGroup'"),
+    "decoy-law-local-auth-enabled": (
+        _Decoy("modules/logAnalytics.bicep"), "      disableLocalAuth: true", "      disableLocalAuth: false",
+        "workspace", r"workspace local auth is not disabled: features=\{'disableLocalAuth': False\}"),
+    "decoy-law-sku-changed": (
+        _Decoy("modules/logAnalytics.bicep"), "      name: 'PerGB2018'", "      name: 'Standalone'",
+        "workspace", r"workspace SKU drifted: \{'name': 'Standalone'\}"),
+    "decoy-law-short-retention": (
+        _Decoy("modules/logAnalytics.bicep"), "@minValue(30)\nparam retentionInDays int = 30", "param retentionInDays int = 7",
+        "workspace", r"workspace retention drifted: .*'defaultValue': 7"),
+    "decoy-law-public-query-access": (
+        _Decoy("modules/logAnalytics.bicep"), "    features: {",
+        "    publicNetworkAccessForQuery: 'Enabled'\n    features: {",
+        "workspace", r"workspace properties drifted: .*'publicNetworkAccessForQuery'"),
+    "decoy-law-region-elsewhere": (
+        _Decoy("modules/logAnalytics.bicep"), "  location: location\n", "  location: 'westeurope'\n",
+        "placement", r"resource placed outside swedencentral: .*location=westeurope"),
+    "decoy-law-list-keys-output": (
+        _Decoy("modules/logAnalytics.bicep"), _APPEND, _LIST_KEYS_OUTPUT,
+        "credentials", r"compiled template calls list\*\(\)"),
+    "decoy-law-credential-value": (
+        _Decoy("modules/logAnalytics.bicep"), _APPEND, _CREDENTIAL_VALUE_OUTPUT,
+        "credentials", r"credential-shaped value: InstrumentationKey="),
+    "decoy-env-zone-redundant": (
+        _Decoy("modules/containerAppsEnv.bicep"), "    zoneRedundant: false", "    zoneRedundant: true",
+        "environment", r"environment zone redundancy drifted: True"),
+    "decoy-env-dedicated-workload-profile": (
+        _Decoy("modules/containerAppsEnv.bicep"), "        workloadProfileType: 'Consumption'\n      }\n",
+        "        workloadProfileType: 'Consumption'\n      }\n      {\n        name: 'big'\n"
+        "        workloadProfileType: 'D32'\n        minimumCount: 1\n        maximumCount: 3\n      }\n",
+        "environment", r"workload profiles drifted: \['Consumption', 'D32'\]"),
+    "decoy-env-log-analytics-destination": (
+        _Decoy("modules/containerAppsEnv.bicep"), "      destination: 'azure-monitor'",
+        "      destination: 'log-analytics'",
+        "environment", r"app logs configuration drifted: \{'destination': 'log-analytics'\}"),
+    "decoy-env-custom-domain": (
+        _Decoy("modules/containerAppsEnv.bicep"), "    zoneRedundant: false",
+        "    zoneRedundant: false\n    customDomainConfiguration: {\n      dnsSuffix: 'example.invalid'\n    }",
+        "environment", r"environment properties drifted: .*'customDomainConfiguration'"),
+    "decoy-env-shared-key-property": (
+        _Decoy("modules/containerAppsEnv.bicep"), "      destination: 'azure-monitor'\n",
+        "      destination: 'azure-monitor'\n      logAnalyticsConfiguration: {\n"
+        "        customerId: 'not-a-real-id'\n      }\n",
+        "credentials", r"credential-shaped property: customerId"),
+    "decoy-env-dapr-instrumentation-key": (
+        _Decoy("modules/containerAppsEnv.bicep"), "    zoneRedundant: false",
+        "    zoneRedundant: false\n    daprAIInstrumentationKey: 'not-a-real-key'",
+        "credentials", r"credential-shaped property: daprAIInstrumentationKey"),
+    "decoy-env-system-assigned-identity": (
+        _Decoy("modules/containerAppsEnv.bicep"), "  tags: tags\n  properties: {\n    vnetConfiguration",
+        "  tags: tags\n  identity: {\n    type: 'SystemAssigned'\n  }\n  properties: {\n    vnetConfiguration",
+        "identities", r"resource carries a managed identity block: .*SystemAssigned"),
+    "decoy-env-newer-api-version": (
+        _Decoy("modules/containerAppsEnv.bicep"), "Microsoft.App/managedEnvironments@2024-03-01",
+        "Microsoft.App/managedEnvironments@2025-01-01",
+        "resource_inventory", r"apiVersion drifted: Microsoft.App/managedEnvironments@2025-01-01"),
+    "decoy-env-diagnostics-switched-off": (
+        _Decoy("modules/containerAppsEnv.bicep"), "@2021-05-01-preview' = {", "@2021-05-01-preview' = if (false) {",
+        "resource_inventory", r"resource keys drifted: .* sets \['condition'\]"),
+    "decoy-identities-federated-credential": (
+        _Decoy("modules/identities.bicep"), _APPEND, _FEDERATED_CREDENTIAL,
+        "identities", r"identities module declares more than identities: .*federatedIdentityCredentials"),
+    "decoy-network-second-address-prefix": (
+        _Decoy("modules/network.bicep"), "      addressPrefixes: [\n        vnetAddressPrefix\n      ]",
+        "      addressPrefixes: [\n        vnetAddressPrefix\n        '10.99.0.0/16'\n      ]",
+        "network", r"VNet address space drifted: .*'10\.99\.0\.0/16'"),
+    "decoy-env-platform-reserved-cidr": (
+        _Decoy("modules/containerAppsEnv.bicep"), "      internal: true\n",
+        "      internal: true\n      platformReservedCidr: '10.41.0.0/16'\n      platformReservedDnsIP: '10.41.0.10'\n",
+        "environment", r"environment vnetConfiguration drifted: .*'platformReservedCidr'"),
+    "decoy-network-service-tag-region": (
+        _Decoy("modules/network.bicep"), "import { serviceTagRegion, location, tags } from '../constants.bicep'",
+        "import { location, tags } from '../constants.bicep'\n\nvar serviceTagRegion = 'NorthEurope'",
+        "network", r"service tag region drifted: NorthEurope"),
+    # Cross-module wiring in main.bicep.
+    "wiring-env-foreign-subnet": (
+        "main.bicep", "    infraSubnetId: network.outputs.infraSubnetId\n",
+        "    infraSubnetId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/"
+        "providers/Microsoft.Network/virtualNetworks/vnet-other/subnets/snet-open'\n",
+        "environment", r"environment subnet is not wired from the network module: /subscriptions/"),
+    "wiring-env-second-subnet-output": (
+        _Edits((("modules/network.bicep", _APPEND, _OTHER_SUBNET_OUTPUT),
+                ("main.bicep", "    infraSubnetId: network.outputs.infraSubnetId\n",
+                 "    infraSubnetId: network.outputs.otherSubnetId\n"))), None, None,
+        "environment", r"environment subnet output is not the pinned subnet: otherSubnetId"),
+    "wiring-env-shared-infrastructure-rg": (
+        "main.bicep", "    infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'\n",
+        "    infrastructureResourceGroupName: 'rg-shared-platform'\n",
+        "environment", r"environment infrastructure resource group drifted: rg-shared-platform"),
+    "wiring-network-prefix-not-main-param": (
+        "main.bicep", "    infraSubnetPrefix: infraSubnetPrefix\n", "    infraSubnetPrefix: '10.40.0.0/16'\n",
+        "network", r"network infraSubnetPrefix is not main's parameter: 10\.40\.0\.0/16"),
+    "wiring-main-subnet-prefix-default": (
+        "main.bicep", "param infraSubnetPrefix string = '10.40.0.0/24'", "param infraSubnetPrefix string = '10.40.0.0/16'",
+        "network", r"main parameters drifted: .*'infraSubnetPrefix': '10\.40\.0\.0/16'"),
+    "wiring-module-in-other-rg": (
+        "main.bicep", "  name: 'lf-poc-logs'\n  scope: rg\n", "  name: 'lf-poc-logs'\n  scope: resourceGroup('rg-other')\n",
+        "placement", r"module deployed outside the PoC resource group: lf-poc-logs"),
+    "main-output-sas-url": (
+        "main.bicep", _APPEND,
+        "\noutput storageEndpoint string = 'https://lfstore.blob.${az.environment().suffixes.storage}/c?"
+        "sv=2022-11-02&ss=b&srt=co&sp=rl&sig=bm90LWEtcmVhbC1zaWduYXR1cmU%3D'\n",
+        "credentials", r"credential-shaped value: &sig="),
+    "main-output-added": (
+        "main.bicep", _APPEND, "\noutput debugInfo string = rg.id\n",
+        "credentials", r"main outputs drifted: added \['debugInfo'\]"),
+    # Source contract: silenced warnings, and modules outside infra/.
+    "source-warning-suppressed-inline": (
+        "modules/network.bicep", "param subnetName string\n",
+        "param subnetName string\n\n#disable-next-line no-unused-params\nparam unusedSuppressed string = 'x'\n",
+        "no_suppression", r"suppresses diagnostics: network.bicep: #disable-next-line"),
+    "source-warning-suppressed-by-bicepconfig": (
+        _Edits((("modules/network.bicep", "param subnetName string\n",
+                 "param subnetName string\n\nparam unusedSuppressed string = 'x'\n"),
+                ("bicepconfig.json", _APPEND, _SILENCING_BICEPCONFIG))), None, None,
+        "no_suppression", r"bicepconfig.json can silence diagnostics: .*/infra/bicepconfig.json"),
+    "source-outside-infra-region-literal": (
+        _Decoy("modules/logAnalytics.bicep", outside=True), "  location: location\n", "  location: 'swedencentral'\n",
+        "region_literals", r"logAnalyticsDecoy.bicep: hardcodes 'swedencentral'"),
+    "source-outside-infra-credential": (
+        _Decoy("modules/containerAppsEnv.bicep", outside=True), "      destination: 'azure-monitor'\n",
+        "      destination: 'azure-monitor'\n      logAnalyticsConfiguration: {\n"
+        "        customerId: 'not-a-real-id'\n      }\n",
+        "source_credentials", r"containerAppsEnvDecoy.bicep: credential-shaped property"),
 }
+
+# Warning codes a mutation is expected to produce (the mutated tree must otherwise compile
+# clean, so the contract check, not the build-clean test, is what rejects it).
+MUTATION_WARNINGS: dict[str, set[str]] = {
+    "decoy-env-dapr-instrumentation-key": {"use-secure-value-for-secure-inputs"},
+    "decoy-env-system-assigned-identity": {"BCP187"},  # the 2024-03-01 type omits `identity`; ARM accepts it
+    "decoy-law-list-keys-output": {"outputs-should-not-contain-secrets"},
+    "decoy-law-region-elsewhere": {"no-unused-imports"},
+    "source-outside-infra-region-literal": {"no-unused-imports"},
+    "wiring-network-prefix-not-main-param": {"no-unused-params"},
+}
+
+
+def _edit(path: Path, old: str, new: str) -> None:
+    src = path.read_text() if path.exists() else ""
+    if old == _APPEND:
+        src += new
+    else:
+        assert src.count(old) == 1, f"mutation anchor not unique in {path.name}: {old!r}"
+        src = src.replace(old, new)
+    path.write_text(src)
+
+
+def _mutate_infra(scratch: Path, target, old: str | None, new: str | None) -> None:
+    """Apply one MUTATIONS entry to a scratch copy of infra/."""
+    if isinstance(target, _Edits):
+        for rel, anchor, replacement in target.edits:
+            _edit(scratch / rel, anchor, replacement)
+        return
+    if not isinstance(target, _Decoy):
+        _edit(scratch / target, old, new)
+        return
+    original = scratch / target.module
+    if target.outside:
+        decoy = scratch.parent / "elsewhere" / original.with_stem(original.stem + "Decoy").name
+        decoy.parent.mkdir(exist_ok=True)
+        decoy.write_text(original.read_text().replace(
+            "'../constants.bicep'", f"'../{scratch.name}/constants.bicep'"))
+        ref = f"../elsewhere/{decoy.name}"
+    else:
+        decoy = original.with_stem(original.stem + "Decoy")
+        shutil.copyfile(original, decoy)
+        ref = decoy.relative_to(scratch).as_posix()
+    _edit(scratch / "main.bicep", f"'{target.module}'", f"'{ref}'")
+    _edit(decoy, old, new)
+    assert original.read_bytes() == (INFRA / target.module).read_bytes(), "the decoy original was modified"
 
 
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))
 def test_tree_contract_rejects_mutation(mutation, tmp_path):
     """Each contract check bites: compile a mutated scratch copy of infra/ and expect the
-    intended check to fail with the intended message. The mutation must still compile, so
-    the check (not Bicep) rejects it."""
-    rel, old, new, check, message = MUTATIONS[mutation]
+    intended check to fail with the intended message. The mutation must still compile, with
+    exactly its expected warnings, so the check (not Bicep) rejects it. A _Decoy mutation edits
+    a copy of the module and repoints main.bicep at it, leaving the original as a decoy."""
+    target, old, new, check, message = MUTATIONS[mutation]
     scratch = tmp_path / "infra"
     shutil.copytree(INFRA, scratch)
-    target = scratch / rel
-    src = target.read_text()
-    if old == _APPEND:
-        src += new
-    else:
-        assert src.count(old) == 1, f"mutation anchor not unique in {rel}"
-        src = src.replace(old, new)
-    target.write_text(src)
+    _mutate_infra(scratch, target, old, new)
 
-    tpl, _ = _build(scratch / "main.bicep")
+    tpl, diagnostics = _build(scratch / "main.bicep")
+    codes = set(re.findall(r"\b(?:Warning|Error) ([\w-]+):", diagnostics))
+    assert codes == MUTATION_WARNINGS.get(mutation, set()), f"unexpected diagnostics:\n{diagnostics}"
     with pytest.raises(AssertionError, match=message):
-        TREE_CHECKS[check](tpl)
+        if check in SOURCE_CHECKS:
+            SOURCE_CHECKS[check](scratch / "main.bicep")
+        else:
+            TREE_CHECKS[check](tpl)
 
 
 def test_tree_contract_accepts_unmutated_scratch_copy(tmp_path):
     """Control for the mutation test: the copy mechanism alone does not trip any check."""
     scratch = tmp_path / "infra"
     shutil.copytree(INFRA, scratch)
-    tpl, _ = _build(scratch / "main.bicep")
+    tpl, diagnostics = _build(scratch / "main.bicep")
+    assert not diagnostics, diagnostics
     for check in TREE_CHECKS.values():
         check(tpl)
+    for source_check in SOURCE_CHECKS.values():
+        source_check(scratch / "main.bicep")
 
 
 def _link_module(tpl: dict, symbol: str, *, lower_type: bool = False) -> None:
@@ -694,65 +1313,374 @@ def _link_module(tpl: dict, symbol: str, *, lower_type: bool = False) -> None:
         dep["type"] = dep["type"].lower()
 
 
-@pytest.mark.parametrize("case", ["templateLink", "templateLink-lowercase-type", "template-missing"])
-def test_tree_contract_rejects_linked_or_missing_module_template(case):
-    """Bicep only emits inline module templates for local modules, so this is synthetic: a
-    deployment whose content is not in the compiled tree must fail the walk."""
+def _syn_template_missing(tpl: dict) -> None:
+    del tpl["resources"]["network"]["properties"]["template"]
+
+
+def _syn_outer_scope(tpl: dict) -> None:
+    tpl["resources"]["network"]["properties"]["expressionEvaluationOptions"] = {"scope": "outer"}
+
+
+def _syn_complete_mode(tpl: dict) -> None:
+    tpl["resources"]["network"]["properties"]["mode"] = "Complete"
+
+
+# Edits of the compiled tree, for shapes Bicep cannot emit from local modules: it always inlines
+# a local module's template, evaluates it in the inner scope and deploys it incrementally (a
+# templateLink comes only from a template-spec or registry module, which needs a network restore).
+SYNTHETIC_TREE_MUTATIONS = {
+    "templateLink": (lambda t: _link_module(t, "network"), "deployments_inline",
+                     r"deployment lf-poc-network uses templateLink"),
+    "templateLink-lowercase-type": (lambda t: _link_module(t, "network", lower_type=True), "deployments_inline",
+                                    r"deployment lf-poc-network uses templateLink"),
+    "template-missing": (_syn_template_missing, "deployments_inline", r"deployment lf-poc-network has no inline template"),
+    "outer-scope": (_syn_outer_scope, "deployments_inline",
+                    r"deployment lf-poc-network does not evaluate in the inner scope: \{'scope': 'outer'\}"),
+    "complete-mode": (_syn_complete_mode, "deployments_inline", r"deployment lf-poc-network mode drifted: Complete"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SYNTHETIC_TREE_MUTATIONS))
+def test_tree_contract_rejects_synthetic_mutation(case):
+    mutate, check, message = SYNTHETIC_TREE_MUTATIONS[case]
     tpl = copy.deepcopy(_build(MAIN)[0])
-    if case == "template-missing":
-        del tpl["resources"]["network"]["properties"]["template"]
-        message = r"deployment lf-poc-network has no inline template"
-    else:
-        _link_module(tpl, "network", lower_type=case.endswith("lowercase-type"))
-        message = r"deployment lf-poc-network uses templateLink"
+    mutate(tpl)
     with pytest.raises(AssertionError, match=message):
-        TREE_CHECKS["deployments_inline"](tpl)
+        TREE_CHECKS[check](tpl)
+
+
+def test_every_contract_check_is_shown_to_bite():
+    """Coverage is derived from the mutation tables: every tree and source check has a case.
+    Only deployments_inline rests on synthetic edits alone (see SYNTHETIC_TREE_MUTATIONS)."""
+    compiled = {m[3] for m in MUTATIONS.values()}
+    synthetic = {m[1] for m in SYNTHETIC_TREE_MUTATIONS.values()}
+    checks = set(TREE_CHECKS) | set(SOURCE_CHECKS)
+    assert compiled | synthetic == checks, f"checks without a mutation: {sorted(checks - compiled - synthetic)}"
+    assert not (compiled | synthetic) - checks, f"mutations of unknown checks: {sorted((compiled | synthetic) - checks)}"
+    assert synthetic - compiled == {"deployments_inline"}, f"checks shown only synthetically: {sorted(synthetic - compiled)}"
+    assert set(MUTATION_WARNINGS) <= set(MUTATIONS), sorted(set(MUTATION_WARNINGS) - set(MUTATIONS))
+
+
+# --------------------------------------------------------------------------- tree-only guard
+# What makes a module-file assertion impossible is structural: _build compiles main.bicep trees
+# only (it refuses any other file, and a module renamed main.bicep is not subscription-scope), and
+# the compile-only helper _diagnostics returns diagnostics, never a template. This guard is a
+# backstop against MISTAKES, not a proof: it scans every test source under tests/ (all subfolders)
+# for the ways around that structure that a test could plausibly take, and anything it cannot
+# see (arbitrary string building, a test that hand-builds a fake main.bicep) stays a review item.
+
+# Names that reach template files, the build helpers or the source readers. Only the pinned
+# TEMPLATE_ACCESS scopes may use them; nothing anywhere may rebind them (or MAIN, _build, ROOT).
+PROTECTED = frozenset({"INFRA", "TEMPLATES", "CONSTANTS", "_BUILD_DIR", "_compile", "_bicep_cmd", "_diagnostics",
+                       "_source_closure", "_bicep_sources", "_strip_comments"})
+NO_REBIND = PROTECTED | {"MAIN", "_build", "ROOT"}
+# (file relative to tests/, top-level scope) allowed to touch templates directly. Pinned again in
+# test_no_module_file_assertions_outside_the_tree: widening it takes two deliberate edits.
+TEMPLATE_ACCESS = frozenset({
+    ("test_infra.py", scope) for scope in (
+        # definitions and the helpers that compile or read templates
+        "INFRA", "CONSTANTS", "MAIN", "DEPLOY_SH", "TEMPLATES", "_BUILD_DIR", "_const", "_bicep_cmd", "_bicep_env",
+        "_bicep_version", "_compile", "_build", "_diagnostics", "_source_closure", "_bicep_sources",
+        # source checks (they read the source closure of a main.bicep they are given)
+        "_check_no_suppression", "_check_region_literals", "_check_source_credentials",
+        # template existence, compile-only, the refusal test and the Bicep version pin
+        "test_templates_exist", "test_bicep_build_is_clean", "test_build_refuses_a_module_file",
+        "test_bicep_cli_is_the_pinned_version",
+        # mutation machinery: scratch copies, judged on the mutated tree
+        "_NSG_CHILD_RULE", "_OWNER_ASSIGNMENT", "_PUBLIC_IP", "_SECOND_NSG", "_LIST_KEYS_OUTPUT",
+        "_FEDERATED_CREDENTIAL", "_CREDENTIAL_VALUE_OUTPUT", "_OTHER_SUBNET_OUTPUT", "MUTATIONS", "_mutate_infra",
+        "test_tree_contract_rejects_mutation", "test_tree_contract_accepts_unmutated_scratch_copy",
+        # the gate's protected path, and this guard with its planted examples
+        "test_gate_protects_infra", "PROTECTED", "NO_REBIND", "TEMPLATE_ACCESS", "_TEMPLATE_LITERAL",
+        "_LISTING_CALLS", "_guard_findings", "test_no_module_file_assertions_outside_the_tree", "_PLANTED",
+    )
+})
+# Every name the guard exempts is itself protected against rebinding (`X = Y = ...`, a second
+# definition, `global X`), so an exemption cannot be borrowed by another binding.
+REBIND_GUARDED = NO_REBIND | {scope for _, scope in TEMPLATE_ACCESS}
+# Directory listings (glob/rglob/iterdir/os.walk/os.scandir/os.listdir) find template files by
+# shape rather than by name, so they are allowed only in TEMPLATE_ACCESS scopes and here.
+LISTING_ACCESS = frozenset({("test_egress.py", "test_runner_without_evidence_writes_nothing")})
+_LISTING_CALLS = frozenset({"glob", "iglob", "rglob", "iterdir", "walk", "scandir", "listdir"})
+_TEMPLATE_LITERAL = re.compile(r"(?<!\w)bicep|(?:^|[/\\])(?:infra|modules)(?:[/\\]|$)", re.I)
+_BICEP_SOURCE_LITERAL = re.compile(r"\b[a-z][A-Za-z]*:\s+(?:true|false|'[^'\n]*')")
+_NAMES_PROTECTED = re.compile(r"\b(?:" + "|".join(sorted(NO_REBIND)) + r")\b")
+
+
+def _fold(node: ast.AST) -> str | None:
+    """The string value of a literal, a `+` of literals, an f-string ({} for each field), a
+    `sep.join([...])`, `fmt.format(...)` or `fmt % (...)` of literals; None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fold(node.left), _fold(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        fmt = _fold(node.left)
+        items = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        parts = [_fold(e) for e in items]
+        if fmt is None or None in parts:
+            return None
+        try:
+            return fmt % tuple(parts)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("join", "format"):
+        base = _fold(node.func.value)
+        if base is None or node.keywords:
+            return None
+        if node.func.attr == "join":
+            if len(node.args) != 1 or not isinstance(node.args[0], (ast.List, ast.Tuple)):
+                return None
+            parts = [_fold(e) for e in node.args[0].elts]
+            return None if None in parts else base.join(parts)
+        parts = [_fold(a) for a in node.args]
+        if None in parts:
+            return None
+        try:
+            return base.format(*parts)
+        except (IndexError, KeyError, ValueError):
+            return None
+    return None
+
+
+def _guard_findings(tests_root: Path) -> list[str]:
+    """Every place under `tests_root` that reaches a template other than through a main.bicep tree."""
+    findings: list[str] = []
+    for path in sorted(tests_root.rglob("*.py")):
+        rel = path.relative_to(tests_root).as_posix()
+        tree = ast.parse(path.read_text())
+        docstrings = {id(n.body[0].value) for n in ast.walk(tree)
+                      if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                      and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+        called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+        # A _build inside `with pytest.raises(ValueError)` is a refusal test: it can only pass if
+        # _build refuses, so no template ever comes back from it.
+        refusals = {id(inner) for w in ast.walk(tree) if isinstance(w, ast.With)
+                    and any(ast.unparse(i.context_expr).startswith("pytest.raises(ValueError") for i in w.items)
+                    for inner in ast.walk(w)}
+        bound: dict[str, int] = {}
+        for stmt in tree.body:
+            # A top-level def or a plain `NAME = ...` is its own scope. A chained or multi-target
+            # assignment (`A = B = ...`) is pinned only if EVERY target is.
+            top_targets = stmt.targets if isinstance(stmt, ast.Assign) else (
+                [stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names = [stmt.name]
+                if stmt.name in REBIND_GUARDED:
+                    bound[stmt.name] = bound.get(stmt.name, 0) + 1
+            elif top_targets and all(isinstance(t, ast.Name) for t in top_targets):
+                names = [t.id for t in top_targets]
+            else:
+                names = ["<module>"]
+            scope = "=".join(names)
+            pinned = all((rel, n) in TEMPLATE_ACCESS for n in names)
+            may_list = pinned or (rel, scope) in LISTING_ACCESS
+            seen: set[tuple[int, str]] = set()
+
+            def flag(node: ast.AST, why: str) -> None:
+                key = (getattr(node, "lineno", 0), why)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(f"{rel}: {scope}:{key[0]}: {why}")
+
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_build":
+                    arg = node.args[0] if node.args else None
+                    if id(node) not in refusals and not ((isinstance(arg, ast.Name) and arg.id == "MAIN") or (
+                            isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Div)
+                            and _fold(arg.right) == "main.bicep")):
+                        flag(node, f"_build({ast.unparse(arg) if arg else ''}) is not a main.bicep tree")
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
+                        "globals", "vars", "locals", "__import__") and not pinned:
+                    flag(node, f"calls {node.func.id}()")
+                elif isinstance(node, ast.Call) and not may_list and (
+                        (isinstance(node.func, ast.Attribute) and node.func.attr in _LISTING_CALLS)
+                        or (isinstance(node.func, ast.Name) and node.func.id in _LISTING_CALLS)):
+                    flag(node, f"lists files with {ast.unparse(node.func)}()")
+                elif isinstance(node, ast.Name):
+                    if isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in REBIND_GUARDED:
+                        if any(node is target for target in top_targets):
+                            bound[node.id] = bound.get(node.id, 0) + 1
+                        else:
+                            flag(node, f"rebinds {node.id}")
+                    elif node.id in PROTECTED and not pinned:
+                        flag(node, f"uses {node.id} outside the pinned template-access scopes")
+                    elif node.id == "_build" and id(node) not in called:
+                        flag(node, "indirect use of _build")
+                elif isinstance(node, (ast.Global, ast.Nonlocal)) and set(node.names) & REBIND_GUARDED:
+                    flag(node, f"rebinds {sorted(set(node.names) & REBIND_GUARDED)}")
+                elif isinstance(node, ast.arg) and node.arg in REBIND_GUARDED:
+                    flag(node, f"shadows {node.arg}")
+                elif isinstance(node, ast.Attribute) and node.attr in NO_REBIND and not pinned:
+                    flag(node, f"reaches .{node.attr} by attribute")
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                    names = {a.name for a in node.names} if isinstance(node, ast.ImportFrom) else set()
+                    if any(m.split(".")[-1] == "test_infra" for m in modules) or names & NO_REBIND:
+                        flag(node, "imports from test_infra")
+                if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call)) and id(node) not in docstrings:
+                    text = _fold(node)
+                    if text is None or pinned:
+                        continue
+                    if _TEMPLATE_LITERAL.search(text) and text != "main.bicep":
+                        flag(node, f"names a template path {text!r}")
+                    if _BICEP_SOURCE_LITERAL.search(text):
+                        flag(node, f"asserts on Bicep source text {text!r}")
+                    if _NAMES_PROTECTED.search(text):
+                        flag(node, f"names a protected helper {text!r}")
+        for name, count in bound.items():
+            if rel != "test_infra.py":
+                findings.append(f"{rel}: <module>: defines {name} outside test_infra.py")
+            elif count > 1:
+                findings.append(f"{rel}: <module>: rebinds {name} ({count} definitions)")
+    return findings
+
+
+def test_no_module_file_assertions_outside_the_tree():
+    """Meta-test (a guard against mistakes, not a proof): no test reaches a template other than
+    through the tree a main.bicep deploys. The pinned exceptions are reviewed one by one."""
+    expected = {
+        "INFRA", "CONSTANTS", "MAIN", "DEPLOY_SH", "TEMPLATES", "_BUILD_DIR", "_const", "_bicep_cmd", "_bicep_env",
+        "_bicep_version", "_compile", "_build", "_diagnostics", "_source_closure", "_bicep_sources",
+        "_check_no_suppression", "_check_region_literals", "_check_source_credentials", "test_templates_exist",
+        "test_bicep_build_is_clean", "test_build_refuses_a_module_file", "test_bicep_cli_is_the_pinned_version", "_NSG_CHILD_RULE", "_OWNER_ASSIGNMENT", "_PUBLIC_IP", "_SECOND_NSG",
+        "_LIST_KEYS_OUTPUT", "_FEDERATED_CREDENTIAL", "_CREDENTIAL_VALUE_OUTPUT", "_OTHER_SUBNET_OUTPUT",
+        "MUTATIONS", "_mutate_infra", "test_tree_contract_rejects_mutation",
+        "test_tree_contract_accepts_unmutated_scratch_copy", "test_gate_protects_infra", "PROTECTED", "NO_REBIND",
+        "TEMPLATE_ACCESS", "_TEMPLATE_LITERAL", "_LISTING_CALLS", "_guard_findings",
+        "test_no_module_file_assertions_outside_the_tree", "_PLANTED",
+    }
+    assert TEMPLATE_ACCESS == {("test_infra.py", s) for s in expected}, (
+        f"template-access exceptions changed: {sorted(TEMPLATE_ACCESS ^ {('test_infra.py', s) for s in expected})}")
+    assert LISTING_ACCESS == {("test_egress.py", "test_runner_without_evidence_writes_nothing")}, (
+        f"listing exceptions changed: {sorted(LISTING_ACCESS)}")
+    findings = _guard_findings(Path(__file__).parent)
+    assert not findings, "template access outside the deployed tree:\n" + "\n".join(findings)
+
+
+# One planted way around the structure per entry: {file under tests/: source}, finding regex.
+_PLANTED = {
+    "build-module-file": (
+        {"test_infra.py": 'def test_p():\n    tpl, _ = _build(INFRA / "modules" / "acr.bicep")\n'},
+        r"test_p:2: _build\(INFRA / 'modules' / 'acr.bicep'\) is not a main.bicep tree"),
+    "subfolder-test-reads-module": (
+        {"sub/test_planted.py": "from pathlib import Path\n\n\ndef test_p():\n"
+                                "    src = (Path(__file__).parents[2] / 'infra' / 'modules' / 'acr.bicep').read_text()\n"
+                                "    assert 'adminUserEnabled: false' in src\n"},
+        r"^sub/test_planted.py: test_p:5: names a template path 'infra'"),
+    "templates-loop-read-text": (
+        {"test_infra.py": "def test_p():\n    for t in TEMPLATES:\n        assert t.read_text()\n"},
+        r"test_p:2: uses TEMPLATES outside the pinned template-access scopes"),
+    "underscore-reuse-in-compile-only-test": (
+        {"test_infra.py": "def test_bicep_build_is_clean(template):\n    _, d = _build(template)\n"
+                          "    assert _resources(_)\n"},
+        r"test_bicep_build_is_clean:2: _build\(template\) is not a main.bicep tree"),
+    "build-dir-glob": (
+        {"test_infra.py": "def test_p():\n    for f in _BUILD_DIR.glob('*.json'):\n        assert json.loads(f.read_text())\n"},
+        r"test_p:2: uses _BUILD_DIR outside"),
+    "subprocess-split-path": (
+        {"test_infra.py": "def test_p(p):\n    exe = str(Path.home() / '.azure' / 'bin' / ('bi' + 'cep'))\n"
+                          "    subprocess.run([exe, 'build', str(p), '--stdout'])\n"},
+        r"test_p:2: names a template path 'bicep'"),
+    "globals-indirection": (
+        {"test_infra.py": "def test_p(p):\n    build = globals()['_build']\n    tpl, _ = build(p)\n"},
+        r"test_p:2: calls globals\(\)"),
+    "getattr-split-name": (
+        {"test_infra.py": "import sys\n\n\ndef test_p(p):\n    build = getattr(sys.modules[__name__], '_bu' + 'ild')\n"},
+        r"test_p:5: names a protected helper '_build'"),
+    "copy-module-to-main-bicep": (
+        {"test_infra.py": "def test_p(tmp_path):\n    shutil.copy(INFRA / 'modules' / 'acr.bicep', tmp_path / 'main.bicep')\n"
+                          "    tpl, _ = _build(tmp_path / 'main.bicep')\n"},
+        r"test_p:2: uses INFRA outside"),
+    "templates-rebinding": (
+        {"test_infra.py": "TEMPLATES = sorted(INFRA.rglob('*.bicep'))\nTEMPLATES = [INFRA / 'modules' / 'acr.bicep']\n"},
+        r"<module>: rebinds TEMPLATES \(2 definitions\)"),
+    "main-rebinding-in-function": (
+        {"test_infra.py": "def test_p():\n    global MAIN\n    MAIN = ROOT / 'x'\n"},
+        r"test_p:2: rebinds \['MAIN'\]"),
+    "rglob-template-glob": (
+        {"test_infra.py": "def test_p():\n    assert all(p.read_text() for p in ROOT.rglob('*.bicep'))\n"},
+        r"test_p:2: names a template path '\*\.bicep'"),
+    "os-walk-suffix-filter": (
+        {"test_infra.py": "def test_p():\n    for d, _, fs in os.walk(ROOT):\n        for f in fs:\n"
+                          "            if f.endswith('.bi' 'cep'):\n                assert open(os.path.join(d, f)).read()\n"},
+        r"test_p:4: names a template path '\.bicep'"),
+    "own-build-helper-in-other-file": (
+        {"sub/test_z.py": "def _build(p):\n    return p\n"},
+        r"^sub/test_z.py: <module>: defines _build outside test_infra.py"),
+    "glob-by-shape-in-subfolder": (
+        {"sub/test_g.py": "import re\nfrom pathlib import Path\n\n\ndef test_p():\n"
+                          "    for p in Path(__file__).parents[1].glob('*/*/acr.*'):\n"
+                          "        assert re.search('adminUserEnabled', p.read_text())\n"},
+        r"^sub/test_g.py: test_p:6: lists files with Path\(__file__\).parents\[1\].glob\(\)"),
+    "walk-imported-by-name": (
+        {"sub/test_w.py": "from os import walk\n\n\ndef test_p():\n    assert list(walk('.'))\n"},
+        r"^sub/test_w.py: test_p:5: lists files with walk\(\)"),
+    "join-split-bicep": (
+        {"test_infra.py": "def test_p(p):\n    subprocess.run([''.join(['bi', 'cep']), 'build', str(p), '--stdout'])\n"},
+        r"test_p:2: names a template path 'bicep'"),
+    "format-split-bicep": (
+        {"test_infra.py": "def test_p(p):\n    subprocess.run(['{}{}'.format('bi', 'cep'), 'build', str(p)])\n"},
+        r"test_p:2: names a template path 'bicep'"),
+    "percent-split-bicep": (
+        {"test_infra.py": "def test_p(p):\n    subprocess.run(['%s%s' % ('bi', 'cep'), 'build', str(p)])\n"},
+        r"test_p:2: names a template path 'bicep'"),
+    "chained-assignment-borrows-exemption": (
+        {"test_infra.py": "MUTATIONS = ACR_SRC = INFRA / 'modules' / 'acr.bicep'\n"},
+        r"MUTATIONS=ACR_SRC:1: uses INFRA outside"),
+    "pinned-name-rebinding": (
+        {"test_infra.py": "_PUBLIC_IP = ''\n\n\ndef test_p():\n    global _PUBLIC_IP\n    _PUBLIC_IP = ''\n"},
+        r"test_p:5: rebinds \['_PUBLIC_IP'\]"),
+    "pinned-name-second-definition": (
+        {"test_infra.py": "MUTATIONS = {}\nMUTATIONS = {}\n"},
+        r"<module>: rebinds MUTATIONS \(2 definitions\)"),
+    "import-from-other-file": (
+        {"sub/test_x.py": "from test_infra import _build\n\n\ndef test_p(p):\n    _build(p)\n"},
+        r"^sub/test_x.py: <module>:1: imports from test_infra"),
+    "module-attribute-access": (
+        {"sub/test_y.py": "import test_infra\n\n\ndef test_p():\n    test_infra._build(test_infra.MAIN)\n"},
+        r"^sub/test_y.py: test_p:5: reaches \._build by attribute"),
+    "monkeypatch-main": (
+        {"test_infra.py": "def test_p(monkeypatch):\n    monkeypatch.setattr(sys.modules[__name__], 'MAIN', ROOT / 'x')\n"},
+        r"test_p:2: names a protected helper 'MAIN'"),
+    "strip-comments-source-lint": (
+        {"test_infra.py": "def test_p(p):\n    assert _strip_comments(p.read_text())\n"},
+        r"test_p:2: uses _strip_comments outside"),
+    "direct-bicep-run": (
+        {"test_infra.py": "def test_p(p):\n    subprocess.run([*_bicep_cmd(), str(p)])\n"},
+        r"test_p:2: uses _bicep_cmd outside"),
+    "bicep-source-text-from-anywhere": (
+        {"test_infra.py": "def test_p(text):\n    assert 'disableLocalAuth: true' in text\n"},
+        r"test_p:2: asserts on Bicep source text"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_PLANTED))
+def test_tree_only_guard_flags_planted_module_assertion(case, tmp_path):
+    """The meta-test bites: each planted way around the structure is reported."""
+    files, message = _PLANTED[case]
+    for rel, source in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(source)
+    findings = _guard_findings(tmp_path)
+    assert any(re.search(message, f) for f in findings), findings
 
 
 # --------------------------------------------------------------------------- credentials
 
 
 def test_no_stored_credentials_in_sources():
-    for t in TEMPLATES:
-        code = _strip_comments(t.read_text())
-        rel = t.relative_to(ROOT)
-        assert not re.search(r"\blist[A-Za-z]*\(", code), f"{rel}: calls a list*() key/secret function"
-        assert "@secure" not in code, f"{rel}: declares a secure (secret) parameter"
-        assert not re.search(r"sharedKey|connectionString|password|accountKey|clientSecret|customerId",
-                             code, re.I), f"{rel}: credential-shaped property"
+    """A source lint over main's source closure (defense in depth); the deployed tree's
+    credential contract is _check_credentials."""
+    _check_source_credentials(MAIN)
 
 
 def test_no_stored_credentials_in_compiled_templates():
     tpl, _ = _build(MAIN)
-    blob = json.dumps(tpl)
-    assert not re.search(r"\blist[A-Za-z]*\(", blob), "compiled template calls list*()"
-    for t in _walk_templates(tpl):
-        for section in ("parameters", "outputs"):
-            for name, decl in t.get(section, {}).items():
-                assert decl.get("type", "").lower() not in ("securestring", "secureobject"), f"{section}.{name}"
-                assert not decl.get("metadata", {}).get("__bicep_secure"), f"{section}.{name}"
-        for name in t.get("outputs", {}):
-            assert not SECRET_NAME.search(name), f"output {name!r} looks like a credential"
-
-
-# DEFERRED: WI#18 — these (and the zoneRedundant check above) read the module files
-# in isolation, not the tree main.bicep deploys; a decoy module bypasses them.
-def test_registry_and_workspace_have_local_auth_disabled():
-    acr_tpl, _ = _build(INFRA / "modules" / "acr.bicep")
-    acr = _one(acr_tpl, "Microsoft.ContainerRegistry/registries")
-    assert acr["sku"]["name"] == "Basic"
-    assert acr["properties"]["adminUserEnabled"] is False
-
-    law_tpl, _ = _build(INFRA / "modules" / "logAnalytics.bicep")
-    law = _one(law_tpl, "Microsoft.OperationalInsights/workspaces")["properties"]
-    assert law["features"]["disableLocalAuth"] is True
-    assert law["sku"]["name"] == "PerGB2018"
-
-
-def test_identities_are_user_assigned_managed_identities_only():
-    tpl, _ = _build(INFRA / "modules" / "identities.bicep")
-    types = {r["type"] for r in _resources(tpl)}
-    assert types == {"Microsoft.ManagedIdentity/userAssignedIdentities"}
+    _check_credentials(tpl)
 
 
 # --------------------------------------------------------------------------- operator script + gate
@@ -882,6 +1810,9 @@ def _check_what_if(result: dict, sub_id: str) -> None:
         assert after, f"{ct} without an `after` payload: {rid}"
         if "location" in after:
             assert after["location"] == location, rid
+        # Mirrors _check_identities. A read-back may report an explicit `None` identity.
+        assert (after.get("identity") or {}).get("type", "None") == "None", (
+            f"resource carries a managed identity block: {rid}: {after['identity']}")
         by_type.setdefault(after["type"], []).append(after)
 
     counts = {t: len(v) for t, v in by_type.items()}
@@ -894,14 +1825,35 @@ def _check_what_if(result: dict, sub_id: str) -> None:
     _check_nsg(nsg["properties"]["securityRules"], subnet=subnet["properties"]["addressPrefix"],
                acr_tag=f"AzureContainerRegistry.{_const('serviceTagRegion')}")
 
+    # Resolved environment: mirrors _check_environment.
     (env,) = by_type["Microsoft.App/managedEnvironments"]
-    assert env["properties"]["vnetConfiguration"]["internal"] is True, "environment is not internal"
-    assert env["properties"]["peerAuthentication"]["mtls"]["enabled"] is True, "mTLS between apps is off"
-    assert env["properties"]["zoneRedundant"] is False
-    assert "logAnalyticsConfiguration" not in env["properties"].get("appLogsConfiguration", {})
+    ep = env["properties"]
+    assert ep["vnetConfiguration"]["internal"] is True, "environment is not internal"
+    assert ep["peerAuthentication"]["mtls"]["enabled"] is True, "mTLS between apps is off"
+    assert ep.get("zoneRedundant") is False, f"environment zone redundancy drifted: {ep.get('zoneRedundant')!r}"
+    profiles = [w.get("workloadProfileType") for w in ep.get("workloadProfiles") or []]
+    assert profiles == ["Consumption"], f"workload profiles drifted: {profiles}"
+    logs_cfg = ep.get("appLogsConfiguration") or {}
+    assert logs_cfg.get("destination") == "azure-monitor" and not logs_cfg.get("logAnalyticsConfiguration"), (
+        f"app logs configuration drifted: {logs_cfg}")
+    # Mirrors the subnet wiring in _check_environment: exactly the one pinned subnet of the VNet.
+    subnet_id = f"{vnet['id']}/subnets/{subnet['name']}"
+    assert (ep["vnetConfiguration"].get("infrastructureSubnetId") or "").lower() == subnet_id.lower(), (
+        f"environment subnet is not the pinned subnet: {ep['vnetConfiguration'].get('infrastructureSubnetId')}")
+    assert ep.get("infrastructureResourceGroup") == f"{rg_name}-aca-infra", (
+        f"environment infrastructure resource group drifted: {ep.get('infrastructureResourceGroup')}")
+
+    # Resolved workspace: mirrors _check_workspace as far as what-if shows it. The live what-if
+    # payload omits `features`, so it carries no disableLocalAuth (checked when present, e.g. in
+    # a deployed read-back). Live evidence for it is post-deploy (WI#16/#17); until then it rests
+    # on the tree check.
+    (law,) = by_type["Microsoft.OperationalInsights/workspaces"]
+    lp = law["properties"]
+    assert (lp.get("sku") or {}).get("name") == "PerGB2018", f"workspace SKU drifted: {lp.get('sku')}"
+    if "disableLocalAuth" in (lp.get("features") or {}):
+        assert lp["features"]["disableLocalAuth"] is True, f"workspace local auth is not disabled: {lp['features']}"
 
     # Resolved diagnostic setting: on the environment, to the PoC workspace, nothing else.
-    (law,) = by_type["Microsoft.OperationalInsights/workspaces"]
     (diag,) = by_type["Microsoft.Insights/diagnosticSettings"]
     assert diag["id"].lower().startswith(
         env["id"].lower() + "/providers/microsoft.insights/diagnosticsettings/"), diag["id"]
@@ -912,8 +1864,12 @@ def _check_what_if(result: dict, sub_id: str) -> None:
         assert key in ("workspaceId", "logs") or not value, f"diagnostic setting has an extra sink: {key}={value!r}"
     _check_diag_logs(dp.get("logs", []), resolved=True)
 
+    # Resolved registry: mirrors _check_registry (a read-back carries many more properties,
+    # so the property set is not pinned here).
     (acr,) = by_type["Microsoft.ContainerRegistry/registries"]
-    assert acr["sku"]["name"] == "Basic" and acr["properties"]["adminUserEnabled"] is False
+    assert (acr.get("sku") or {}).get("name") == "Basic", f"registry SKU drifted: {acr.get('sku')}"
+    assert acr["properties"].get("adminUserEnabled") is False, (
+        f"registry admin user is enabled: {acr['properties'].get('adminUserEnabled')!r}")
 
     # Resolved role assignments: AcrPull on the registry, one per pull identity.
     identities = {i["id"].lower(): i for i in by_type["Microsoft.ManagedIdentity/userAssignedIdentities"]}
@@ -951,6 +1907,9 @@ def _as_deployed(result: dict, change_type: str = "NoChange") -> dict:
             ref = c["after"]["properties"]["principalId"].lower()
             (pid,) = [p for iid, p in principals.items() if iid in ref]
             c["after"]["properties"]["principalId"] = pid
+        if c["after"]["type"] == "Microsoft.OperationalInsights/workspaces":
+            # Read-back shape of a deployed workspace SKU (extra fields besides the name).
+            c["after"]["properties"]["sku"]["lastSkuUpdate"] = "2026-01-01T00:00:00Z"
         if c["after"]["type"] == "Microsoft.Insights/diagnosticSettings":
             # Read-back shape of a deployed diagnostic setting: empty sinks, retention policy.
             c["after"]["properties"].update(
@@ -994,7 +1953,8 @@ def _synthetic_what_if() -> dict:
         {"apiVersion": "synthetic", "id": rg_id, "name": rg, "type": "Microsoft.Resources/resourceGroups",
          "location": loc},
         res("Microsoft.OperationalInsights/workspaces", law_id, location=loc,
-            properties={"retentionInDays": 30, "sku": {"name": "PerGB2018"}}),
+            properties={"retentionInDays": 30, "sku": {"name": "PerGB2018"},
+                        "workspaceCapping": {"dailyQuotaGb": 1}}),
         res("Microsoft.Network/networkSecurityGroups", nsg_id, location=loc, properties={"securityRules": rules}),
         res("Microsoft.Network/virtualNetworks", vnet_id, location=loc, properties={
             "addressSpace": {"addressPrefixes": ["10.40.0.0/16"]},
@@ -1013,8 +1973,10 @@ def _synthetic_what_if() -> dict:
           for n, iid in enumerate(ids.values())],
         res("Microsoft.App/managedEnvironments", env_id, location=loc, properties={
             "appLogsConfiguration": {"destination": "azure-monitor"},
+            "infrastructureResourceGroup": f"{rg}-aca-infra",
             "peerAuthentication": {"mtls": {"enabled": True}},
             "vnetConfiguration": {"infrastructureSubnetId": vnet_id + "/subnets/snet-aca-infra", "internal": True},
+            "workloadProfiles": [{"name": "Consumption", "workloadProfileType": "Consumption"}],
             "zoneRedundant": False}),
         res("Microsoft.Insights/diagnosticSettings",
             env_id + "/providers/Microsoft.Insights/diagnosticSettings/to-log-analytics", properties={
@@ -1088,6 +2050,56 @@ def _wi_mtls_off(r):
     _after_of(r, "Microsoft.App/managedEnvironments")["properties"]["peerAuthentication"]["mtls"]["enabled"] = False
 
 
+def _wi_env(r) -> dict:
+    return _after_of(r, "Microsoft.App/managedEnvironments")["properties"]
+
+
+def _wi_zone_redundant(r):
+    _wi_env(r)["zoneRedundant"] = True
+
+
+def _wi_dedicated_profile(r):
+    _wi_env(r)["workloadProfiles"].append({"name": "big", "workloadProfileType": "D32"})
+
+
+def _wi_log_analytics_destination(r):
+    _wi_env(r)["appLogsConfiguration"] = {"destination": "log-analytics",
+                                          "logAnalyticsConfiguration": {"customerId": "x"}}
+
+
+def _wi_acr_admin_user(r):
+    _after_of(r, "Microsoft.ContainerRegistry/registries")["properties"]["adminUserEnabled"] = True
+
+
+def _wi_acr_sku(r):
+    _after_of(r, "Microsoft.ContainerRegistry/registries")["sku"] = {"name": "Premium"}
+
+
+def _wi_law_local_auth(r):
+    # The live what-if omits `features`; a deployed read-back carries it.
+    _after_of(r, "Microsoft.OperationalInsights/workspaces")["properties"]["features"] = {"disableLocalAuth": False}
+
+
+def _wi_system_assigned_identity(r):
+    _after_of(r, "Microsoft.App/managedEnvironments")["identity"] = {"type": "SystemAssigned"}
+
+
+def _wi_foreign_subnet(r):
+    _wi_env(r)["vnetConfiguration"]["infrastructureSubnetId"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.Network/virtualNetworks/"
+        "vnet-other/subnets/snet-open")
+
+
+def _wi_shared_infrastructure_rg(r):
+    _wi_env(r)["infrastructureResourceGroup"] = "rg-shared-platform"
+
+
+def _wi_law_sku_read_back(r):
+    # A deployed read-back carries extra SKU fields; only the name is compared.
+    sku = _after_of(r, "Microsoft.OperationalInsights/workspaces")["properties"]["sku"]
+    sku.update(name="Standalone", lastSkuUpdate="2026-01-01T00:00:00Z")
+
+
 WHAT_IF_NEGATIVES = {
     "extra-create-public-ip": (_wi_extra_public_ip, r"what-if inventory drifted"),
     "delete": (_wi_delete, r"^Delete: "),
@@ -1100,6 +2112,17 @@ WHAT_IF_NEGATIVES = {
     "diag-console-logs-disabled": (_wi_diag_console_disabled,
                                    r"diagnostic log categories drifted: .*'ContainerAppConsoleLogs': False"),
     "mtls-off": (_wi_mtls_off, r"mTLS between apps is off"),
+    "env-zone-redundant": (_wi_zone_redundant, r"environment zone redundancy drifted: True"),
+    "env-dedicated-workload-profile": (_wi_dedicated_profile, r"workload profiles drifted: \['Consumption', 'D32'\]"),
+    "env-log-analytics-destination": (_wi_log_analytics_destination, r"app logs configuration drifted"),
+    "acr-admin-user-enabled": (_wi_acr_admin_user, r"registry admin user is enabled: True"),
+    "acr-sku-changed": (_wi_acr_sku, r"registry SKU drifted: \{'name': 'Premium'\}"),
+    "law-local-auth-enabled": (_wi_law_local_auth, r"workspace local auth is not disabled"),
+    "system-assigned-identity": (_wi_system_assigned_identity, r"resource carries a managed identity block"),
+    "env-foreign-subnet": (_wi_foreign_subnet, r"environment subnet is not the pinned subnet: .*vnet-other"),
+    "env-shared-infrastructure-rg": (_wi_shared_infrastructure_rg,
+                                     r"environment infrastructure resource group drifted: rg-shared-platform"),
+    "law-sku-changed": (_wi_law_sku_read_back, r"workspace SKU drifted: .*'Standalone'"),
 }
 
 

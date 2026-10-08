@@ -464,31 +464,144 @@ az group delete -n rg-lf-agent-poc --subscription development-platfrom-st
 ```
 
 **Validation.** `tests/test_infra.py` compiles every template, treating warnings as
-failures, and checks the compiled JSON. The security contract is checked over the whole
-compiled tree (`main.bicep` plus every nested module template), not module by module:
+failures, and checks the compiled JSON. Every security property is asserted on the
+compiled tree that `main.bicep` deploys (`main.bicep` plus every nested module template),
+never on a module file compiled or read on its own. A module-file check can be bypassed:
+`main.bicep` can point at a weakened copy of a module while the original file stays
+unchanged as a decoy. The build helper enforces this structurally. It compiles
+`main.bicep` trees only, refuses any other file, and refuses a module renamed to
+`main.bicep` because the result is not a subscription-scope template. The compile-only
+test (every template compiles without a warning) uses a separate helper that returns
+diagnostics, never the compiled template. The tree checks are:
 
-- the resource types, and the number of declarations of each, equal an explicit
-  allowlist, so a public IP, NAT gateway, route table, peering, child subnet, second NSG
-  and so on fails;
-- NSG rules exist only inline in the one NSG, pinned exactly (above); the one subnet's
-  properties are pinned, so it cannot attach a route table or NAT gateway by id;
+- the resource types, the number of declarations of each, their API versions and the
+  top-level keys each resource may carry equal an explicit allowlist. So a public IP,
+  NAT gateway, route table, peering, child subnet or second NSG fails, and so do a newer
+  API version, a `condition` that could switch a resource off, and a `kind`, `zones` or
+  `identity` key;
+- every module deployment carries its template inline (no `templateLink`), evaluates its
+  expressions in its own (inner) scope, and deploys in `Incremental` mode, so nothing is
+  deployed that the tree check did not see;
+- NSG rules exist only inline in the one NSG, pinned exactly (above). The values the
+  rule expressions depend on are pinned too: the regional service tag (`serviceTagRegion`
+  in the network module, equal to `constants.bicep`), and the subnet prefix, which is
+  main's `infraSubnetPrefix` parameter with its pinned default. The one subnet's properties
+  are pinned, so it cannot attach a route table or NAT gateway by id, and the VNet's
+  address space and keys are pinned, so it cannot set custom DNS servers;
 - every role assignment is AcrPull, scoped to the registry, for exactly the two
-  identities;
-- the environment is internal, VNet-injected, with mTLS between apps on;
+  identities. The identity lookup is pinned to the PoC resource group, so it cannot
+  resolve a same-named identity in another group;
+- the environment has exactly the expected properties: internal, injected into the one
+  pinned subnet, mTLS between apps on, no zone redundancy, the Consumption workload
+  profile only, app logs sent with the `azure-monitor` destination (no workspace shared
+  key), and the platform resource group `rg-lf-agent-poc-aca-infra`. Its subnet must be
+  wired from the network module's output for the pinned subnet (the one carrying the
+  NSG), not from a literal id or another output;
 - the one diagnostic setting is on the environment and sends to the PoC workspace
   only: exactly `ContainerAppConsoleLogs` and `ContainerAppSystemLogs`, both enabled,
   and no storage account, event hub, partner or other sink;
-- every module deployment carries its template inline (no `templateLink`), so nothing
-  is deployed that the tree check did not see;
-- no credential-shaped parameters or outputs; Basic ACR with the admin user off; the
-  workspace with local auth off.
+- the registry is Basic and has exactly two properties: the admin user off and zone
+  redundancy `Disabled`. Anything else fails, for example anonymous pull, network rules
+  or `publicNetworkAccess`;
+- the workspace has local (shared-key) auth off, the `PerGB2018` SKU, a retention of at
+  least 30 days, and no other property, so `publicNetworkAccessForIngestion`/`Query`
+  stay unset;
+- the only identities are the two user-assigned managed identities, declared in one
+  module that declares nothing else (no federated credential), and no resource
+  carries an `identity` block;
+- no `list*()` call, secure parameter or output, or credential-named output anywhere in
+  the tree. No key anywhere in it is credential-shaped (it must not contain `key`,
+  `secret`, `password`, `token`, `credential`, `certificate`, `connectionString`, `sas`,
+  `customerId`, `instrumentation` and so on), and no value is. Credential-shaped values
+  are connection strings (`InstrumentationKey=`, `AccountKey=`, `SharedAccessKey`,
+  `SharedAccessSignature=`, `AccessKey=`, `Password=`, `Pwd=`, `client_secret=`), SAS
+  tokens and Functions keys in URLs (`?sig=`/`&sig=`, `?code=`/`&code=`), PEM blocks,
+  bearer tokens and JWTs. No key or value in today's tree matches. Main's output names
+  are pinned exactly, so a new output (a new disclosure surface) fails;
+- the one resource group, every module deployed into it, no deeper nesting, and every
+  resource with a location in the PoC region, taken from `constants.bicep`.
+
+Three source checks read the Bicep sources that `main.bicep` reaches through `module` and
+`import`, wherever they live (a module outside `infra/` included), plus every `.bicep`
+file in `infra/`:
+
+- no `#disable-next-line` or `#disable-diagnostics` directive, and no `bicepconfig.json`
+  in any directory Bicep searches for one, so no warning can be silenced;
+- the region guard: placement literals appear only in `constants.bicep`;
+- the stored-credentials scan: no `list*()` call, secure parameter or credential-shaped
+  property in the source.
 
 `test_tree_contract_rejects_mutation` proves each of these checks bites: it compiles
-mutated scratch copies of `infra/` (a child Internet-egress rule, an Owner assignment in
-another module, a third AcrPull identity, a public IP, mTLS off, an extra storage sink on
-the diagnostic setting, and so on) and expects the intended check to fail with the
-intended message. Bicep cannot emit a linked module from local files, so the
-`templateLink` case is a synthetic edit of the compiled tree.
+mutated scratch copies of `infra/` and expects the intended check to fail with the
+intended message. Examples are a child Internet-egress rule, an Owner assignment in
+another module, a third AcrPull identity, a public IP, mTLS off, or an extra storage sink
+on the diagnostic setting. Every mutation must still compile, with exactly the warnings
+recorded for it, so the check (not Bicep) is what rejects it. Decoy cases copy a module,
+weaken the copy and point `main.bicep` at it. The original module file is left unchanged,
+so a check that read it on its own would still pass. Decoys cover:
+
+- the registry: admin user on, SKU changed, `publicNetworkAccess`, identity lookup in
+  another resource group;
+- the workspace: local auth on, SKU changed, short retention, public query access,
+  another region, a `listKeys()` output, a connection-string value;
+- the environment: zone-redundant, a dedicated workload profile, the `log-analytics`
+  destination, a custom domain, a `customerId` or `daprAIInstrumentationKey` property, a
+  system-assigned identity, a newer API version, the diagnostic setting behind
+  `if (false)`;
+- a federated credential on an identity;
+- a local `serviceTagRegion` of `NorthEurope`.
+
+Wiring cases change `main.bicep`: a foreign subnet id literal, a second subnet output
+wired instead, a shared platform resource group, a subnet prefix that is not main's
+parameter, a changed prefix default, a module in another resource group. Source cases
+cover a `#disable-next-line` directive, a `bicepconfig.json` that silences a warning, and
+modules placed outside `infra/`. Bicep only ever emits an inline template, inner scope
+and `Incremental` mode for a local module, so `templateLink`, outer scope and `Complete`
+mode are synthetic edits of the compiled tree. The coverage test derives from these
+tables that every check has a case, and that only the inline-deployment check rests on
+synthetic edits alone.
+
+A meta-test, `test_no_module_file_assertions_outside_the_tree`, scans every test source
+under `tests/`, including subfolders. It is a guard against mistakes, not a proof: the
+structural restriction on the build helper is what makes module-file assertions
+impossible through it. It flags:
+
+- a `_build` of anything other than a `main.bicep` tree (outside a
+  `pytest.raises(ValueError)` refusal test);
+- use of the template paths, the build directory, Bicep or the source readers outside a
+  pinned set of functions (the set is pinned again in the test, so widening it takes two
+  deliberate edits);
+- rebinding or shadowing of those names or of any name it exempts, or defining them in
+  another test file. A chained or multi-target assignment (`A = B = ...`) is exempt only
+  if every target is;
+- directory listings (`glob`, `rglob`, `iterdir`, `os.walk`, `os.scandir`,
+  `os.listdir`) outside the pinned scopes and one pinned listing exception (a test in
+  `test_egress.py` that checks a temporary directory stays empty), since a listing finds
+  template files by shape rather than by name;
+- `globals()`/`vars()`/`locals()`, attribute access to or imports of the protected names;
+- template-path, Bicep-source-shaped or helper-naming string literals, including ones
+  assembled from literal pieces with `+`, adjacent literals, `''.join([...])`,
+  `.format(...)` or `%`.
+
+Planted examples show it catches each of these: a test in a subfolder, a `TEMPLATES`
+loop with `read_text`, reuse of `_` in the compile-only test, a glob of the build
+directory, a subprocess with a split Bicep path, `globals()["_build"]`, `getattr` with a
+split name, a module copied to `main.bicep`, rebinding `TEMPLATES` or `MAIN`, `rglob`
+and `os.walk` searches, imports from another test file, a build helper of the same name
+defined in another test file, and `monkeypatch` of `MAIN`. What
+it cannot see, such as arbitrary string building or a test that hand-writes a fake
+`main.bicep`, is left to review.
+
+Three more planted cases come from the security review: a `glob('*/*/acr.*')` from a
+test's own path, `''.join(['bi', 'cep'])`, and a chained assignment that borrows an
+exempt name. The `format`, `%`, imported-`walk` and rebinding variants are planted as well.
+
+**Bicep version pin.** The suite is pinned to Bicep CLI 0.38.5. Two pins depend on the
+Bicep version: the `Microsoft.Resources/deployments` API version that Bicep emits for
+modules, and the linter codes each mutation is expected to produce.
+`test_bicep_cli_is_the_pinned_version` fails on any other version with a "re-pin
+deliberately" message. To re-pin, compile `infra/main.bicep` with both versions, review
+the diff, then update `BICEP_VERSION`, that API version and `MUTATION_WARNINGS` together.
 
 `deploy.sh` is run against a stub `az` on `PATH` that records its arguments. With no
 arguments the only deployment call is the what-if; `--apply` adds `deployment sub create
@@ -500,9 +613,18 @@ The what-if contract is accepted both before the first deploy (every change is
 `Create`) and on an already-deployed resource group (`NoChange`/`Modify`, plus `Ignore`
 for resources that are not in the template). Every change must fall inside
 `rg-lf-agent-poc`. A `Delete` or `Unsupported` change fails, and so does a created or
-managed resource type outside the allowlist. The NSG contract, the diagnostic setting
-and the AcrPull assignments are re-checked against the resolved values. These
-positive and negative cases run without a login against a synthetic what-if payload.
+managed resource type outside the allowlist. The NSG contract, the diagnostic setting,
+the AcrPull assignments, the environment (internal, mTLS, zone redundancy, workload
+profile, logs destination, its subnet equal to the VNet's one pinned subnet, its platform
+resource group), the registry SKU name and admin user, the workspace SKU name, and the
+absence of `identity` blocks are re-checked against the resolved values. SKUs are
+compared by name only, because a deployed read-back carries extra fields such as
+`lastSkuUpdate`. The live
+what-if payload does not include the workspace's `features`, so it cannot show
+`disableLocalAuth`. The what-if check tests that setting only when the payload includes
+it. Until then the tree check is the only evidence for it, and live evidence comes after
+deployment (WI#16/WI#17). These positive and negative cases run without a login against
+a synthetic what-if payload.
 The `azure`-marked test applies the same contract to the live read-only subscription
 what-if.
 
@@ -541,6 +663,32 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   pin that lifecycle with a test.
 - Showing NSG-level egress denial (the ACA acceptance criterion) needs VNet flow logs.
   They are not provisioned here.
+- **Pins that WI#13 and WI#17 must update in the same PR** (the tree contract fails
+  otherwise, and it must be updated deliberately rather than loosened):
+  - WI#17 (Premium registry, private endpoint, public access disabled): `_check_registry`
+    (SKU `Basic`, the exact property set), the registry SKU check in `_check_what_if`,
+    the resource-type and apiVersion allowlists (private endpoint, private DNS zone), and
+    the role-assignment check if the assignment moves. `_check_network` allows exactly
+    one subnet and `_check_environment` reads `subnets[0]`, so a private-endpoint subnet
+    must update both (and the what-if subnet check). `_check_placement` requires every
+    `location` to be `variables('location')`, but private DNS zones are `global`.
+    `EXPECTED_MAIN_PARAMS` and `EXPECTED_MAIN_OUTPUTS` reject any new main parameter or
+    output.
+  - WI#13 (gateway app and sandbox jobs): `_check_identities` forbids any `identity` block
+    today. Replace that with the precise rule: `UserAssigned` only, the gateway app with
+    exactly `id-lf-gateway`, the sandbox jobs with exactly `id-lf-sandbox-pull` (image
+    pull only, `identitySettings` lifecycle `None`), and never `SystemAssigned`. The
+    credential check has no exception for ACA's `passwordSecretRef`: it names a registry
+    password, and this registry has none (admin user off). WI#13 pulls with the managed
+    identity and must not add one. `RESOURCE_KEYS` forbids a top-level `identity` key
+    on any resource, so it changes with the identity rule. `CREDENTIAL_KEY` also matches
+    `secrets`, `secretRef` and `keyVaultUrl`, so ACA secrets of any kind (including Key
+    Vault references) fail until a deliberate, reviewed exception is added. The
+    resource-type, apiVersion and environment property allowlists, `EXPECTED_MAIN_PARAMS`
+    and `EXPECTED_MAIN_OUTPUTS` also need the new app and job types.
+- The workspace's 1 GB daily ingestion cap (cost) means logs above the cap are dropped
+  for the rest of the day. That is a pre-existing design choice, not pinned as a security
+  property here.
 
 ## Technology choices
 
