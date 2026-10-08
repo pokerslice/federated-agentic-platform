@@ -7,8 +7,8 @@
 var location = 'swedencentral'
 
 @export()
-@description('Region suffix for regional NSG service tags (e.g. AzureContainerRegistry.SwedenCentral). Must name the same region as `location`.')
-var serviceTagRegion = 'SwedenCentral'
+@description('Location ARM requires for global resources. Only private DNS zones and their VNet links use it (tests/test_infra.py::_check_placement); it is not a region and holds no data.')
+var globalLocation = 'global'
 
 @export()
 @description('The one resource group that holds every PoC resource.')

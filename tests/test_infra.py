@@ -6,10 +6,12 @@ are read-only. ``infra/deploy.sh`` is run only against a stub ``az`` on PATH tha
 records its arguments; the real deployment is the operator's.
 
 Hosts (does not itself satisfy) R-SANDBOX-* / R-EGRESS-GATEWAY on the ACA
-substrate. The NSG asserted here limits egress to the in-environment gateway path
-PLUS the documented ACA platform service tags. Those tags are tenant-wide, so on
-ACA this NSG alone does NOT give the gateway-only property (docs/poc-design.md,
-"Azure runtime", residual risks; the operator chose Azure Firewall, WI#16).
+substrate. The NSG asserted here limits egress to the in-environment gateway path,
+the registry's private endpoint on 443 (WI#17: Premium registry, public network
+access disabled, no ACR or Storage service tag), PLUS the documented ACA platform
+service tags. Those tags are tenant-wide, so on ACA this NSG alone does NOT give the
+gateway-only property (docs/poc-design.md, "Azure runtime", residual risks; the
+operator chose Azure Firewall, WI#16).
 
 Plain tests compile every template with Bicep (the standalone ``bicep`` CLI if it
 is present, otherwise ``az bicep``) and check the compiled ARM JSON. Every security
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -59,9 +62,9 @@ PULL_IDENTITY_NAMES = {"id-lf-sandbox-pull", "id-lf-gateway"}
 
 # Every resource declaration in the compiled tree (main + nested modules), by type:
 # type -> number of declarations. A type that is not listed (public IP, NAT
-# gateway, route table, peering, child subnet or security rule, private endpoint,
-# role definition, ...) fails, and so does a second declaration of a listed type
-# (a second NSG, VNet, registry, ...). `existing` references are pinned separately.
+# gateway, route table, peering, child subnet or security rule, role definition, ...)
+# fails, and so does a second declaration of a listed type (a second NSG, VNet,
+# registry, private endpoint, DNS zone, ...). `existing` references are pinned separately.
 EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Resources/resourceGroups": 1,
     "Microsoft.Resources/deployments": 5,
@@ -73,6 +76,11 @@ EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Authorization/roleAssignments": 1,  # one copy loop over the two pull identities
     "Microsoft.App/managedEnvironments": 1,
     "Microsoft.Insights/diagnosticSettings": 1,
+    # The registry's private link (WI#17), declared with the registry in acr.bicep.
+    "Microsoft.Network/privateEndpoints": 1,
+    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups": 1,
+    "Microsoft.Network/privateDnsZones": 1,
+    "Microsoft.Network/privateDnsZones/virtualNetworkLinks": 1,
 }
 EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 1}
 # apiVersion of every declaration (and `existing` reference) in the tree. A different version
@@ -89,6 +97,10 @@ EXPECTED_API_VERSIONS = {
     "Microsoft.Authorization/roleAssignments": "2022-04-01",
     "Microsoft.App/managedEnvironments": "2024-03-01",
     "Microsoft.Insights/diagnosticSettings": "2021-05-01-preview",
+    "Microsoft.Network/privateEndpoints": "2024-05-01",
+    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups": "2024-05-01",
+    "Microsoft.Network/privateDnsZones": "2024-06-01",
+    "Microsoft.Network/privateDnsZones/virtualNetworkLinks": "2024-06-01",
 }
 # Top-level keys a resource may carry. Anything else (condition, identity, kind, zones,
 # extendedLocation, plan, managedBy, subscriptionId, ...) fails: a `condition` could switch
@@ -96,8 +108,10 @@ EXPECTED_API_VERSIONS = {
 RESOURCE_KEYS = {"type", "apiVersion", "name", "location", "tags", "sku", "properties", "dependsOn",
                  "copy", "existing", "scope", "resourceGroup"}
 # Main's deploy-time parameters and their defaults. The NSG rules are written against
-# infraSubnetPrefix, so its value is part of the contract (the live what-if resolves it).
-EXPECTED_MAIN_PARAMS = {"vnetAddressPrefix": "10.40.0.0/16", "infraSubnetPrefix": "10.40.0.0/24"}
+# infraSubnetPrefix and privateEndpointSubnetPrefix, so their values are part of the
+# contract (the live what-if resolves them).
+EXPECTED_MAIN_PARAMS = {"vnetAddressPrefix": "10.40.0.0/16", "infraSubnetPrefix": "10.40.0.0/24",
+                        "privateEndpointSubnetPrefix": "10.40.1.0/27"}
 # Main's outputs: what a deployment hands back to the operator (ids, names, client ids; no secret).
 # A new output is a new disclosure surface, so the set is pinned.
 EXPECTED_MAIN_OUTPUTS = {
@@ -125,30 +139,44 @@ EXPECTED_WHAT_IF_RESOURCES = {
     "Microsoft.Authorization/roleAssignments": 2,
     "Microsoft.App/managedEnvironments": 1,
     "Microsoft.Insights/diagnosticSettings": 1,
+    "Microsoft.Network/privateEndpoints": 1,
+    "Microsoft.Network/privateEndpoints/privateDnsZoneGroups": 1,
+    "Microsoft.Network/privateDnsZones": 1,
+    "Microsoft.Network/privateDnsZones/virtualNetworkLinks": 1,
 }
 
 # The complete NSG rule set, per direction:
 #   name -> (access, priority, protocol, source, source port, destination, destination port).
-# "<subnet>" is the ACA infrastructure subnet prefix and "<acr-tag>" the regional
-# ACR service tag. Any rule that is added, removed, widened, narrowed, reordered
-# or renamed fails the tests. Every Allow besides the gateway path is an ACA
-# platform dependency on a tenant-wide service tag; see docs/poc-design.md for
-# why that is a residual exfiltration channel.
+# "<subnet>" is the ACA infrastructure subnet prefix; "<registry-ip>" and "<data-ip>" the
+# registry private endpoint's two static IPs (EXPECTED_ENDPOINT_IP_VARS). Any rule that is
+# added, removed, widened, narrowed, reordered or renamed fails the tests. Image pulls reach
+# the registry only through its private endpoint, on 443, to exactly those two addresses
+# (both directions), not the whole private-endpoint subnet: a private endpoint created
+# there outside the template stays unreachable. There is no AzureContainerRegistry or
+# Storage service tag rule, since either opens every tenant's registries or storage
+# accounts in the region. Every other Allow besides the gateway path is an ACA platform dependency
+# on a tenant-wide service tag; see docs/poc-design.md for why that is a residual
+# exfiltration channel.
 EXPECTED_OUTBOUND = {
     # The gateway path: sandbox job -> internal gateway app, same subnet.
     "AllowGatewayPathIntraSubnet": ("Allow", 100, "*", "<subnet>", "*", "<subnet>", "*"),
+    # Image pulls: ACA subnet -> the registry private endpoint's two IPs, 443 only (WI#17).
+    "AllowAcrRegistryEndpointOutbound": ("Allow", 150, "Tcp", "<subnet>", "*", "<registry-ip>", "443"),
+    "AllowAcrDataEndpointOutbound": ("Allow", 151, "Tcp", "<subnet>", "*", "<data-ip>", "443"),
     # ACA platform dependencies (tenant-wide tags; not gateway-only).
     "AllowAzureDnsOutbound": ("Allow", 200, "*", "<subnet>", "*", "168.63.129.16", "53"),
     "AllowPlatformMcrOutbound": ("Allow", 210, "Tcp", "<subnet>", "*", "MicrosoftContainerRegistry", "443"),
     "AllowPlatformMcrFrontDoorOutbound": ("Allow", 211, "Tcp", "<subnet>", "*", "AzureFrontDoor.FirstParty", "443"),
     "AllowPlatformEntraIdOutbound": ("Allow", 220, "Tcp", "<subnet>", "*", "AzureActiveDirectory", "443"),
     "AllowPlatformAzureMonitorOutbound": ("Allow", 230, "Tcp", "<subnet>", "*", "AzureMonitor", "443"),
-    "AllowPlatformAcrPullOutbound": ("Allow", 240, "Tcp", "<subnet>", "*", "<acr-tag>", "443"),
     "DenyAllOutbound": ("Deny", 4096, "*", "*", "*", "*", "*"),
 }
 EXPECTED_INBOUND = {
     "AllowIntraSubnetInbound": ("Allow", 100, "*", "<subnet>", "*", "<subnet>", "*"),
     "AllowAzureLoadBalancerInbound": ("Allow", 110, "*", "AzureLoadBalancer", "*", "<subnet>", "*"),
+    # Image pulls arriving at the private endpoint's two IPs (the subnet's NSG policies are Enabled).
+    "AllowAcrRegistryEndpointInbound": ("Allow", 120, "Tcp", "<subnet>", "*", "<registry-ip>", "443"),
+    "AllowAcrDataEndpointInbound": ("Allow", 121, "Tcp", "<subnet>", "*", "<data-ip>", "443"),
     "DenyAllInbound": ("Deny", 4096, "*", "*", "*", "*", "*"),
 }
 RULE_FIELDS = ("access", "priority", "protocol", "sourceAddressPrefix", "sourcePortRange",
@@ -157,8 +185,44 @@ RULE_FIELDS = ("access", "priority", "protocol", "sourceAddressPrefix", "sourceP
 # could quietly widen it, so it must be absent or empty. Read-only state is tolerated.
 RULE_TOLERATED_KEYS = {"description", "direction", "provisioningState", *RULE_FIELDS}
 
+# The VNet's subnets, by the names main passes, in declaration order. The ACA subnet is
+# selected BY NAME wherever it is used (never subnets[0]).
+ACA_SUBNET_NAME = "snet-aca-infra"
+PE_SUBNET_NAME = "snet-private-endpoints"
+EXPECTED_SUBNET_NAMES = [ACA_SUBNET_NAME, PE_SUBNET_NAME]
 SUBNET_KEYS = {"addressPrefix", "networkSecurityGroup", "delegations"}
 VNET_KEYS = {"addressSpace", "subnets"}
+
+# The registry: Premium (private link needs it) and exactly these properties. No public
+# network access and no trusted-service bypass, so its only path is the private endpoint;
+# no admin user (password); no dedicated data endpoints (the private endpoint already
+# serves the regional data endpoint); no zone redundancy (cost).
+EXPECTED_REGISTRY_SKU = {"name": "Premium"}
+# The export policy is disabled, so no export pipeline can copy artifacts out of the registry.
+EXPECTED_EXPORT_POLICY = {"exportPolicy": {"status": "disabled"}}
+EXPECTED_REGISTRY_PROPERTIES = {"adminUserEnabled": False, "dataEndpointEnabled": False,
+                                "publicNetworkAccess": "Disabled", "networkRuleBypassOptions": "None",
+                                "zoneRedundancy": "Disabled", "policies": EXPECTED_EXPORT_POLICY}
+# The private endpoint's two static IPs: main variables derived from the private-endpoint
+# prefix in one place (so they lie inside it), passed unchanged to the network module (NSG
+# rules) and the registry module (ipConfigurations). EXPECTED_ENDPOINT_IPS are their values
+# at main's default prefix (the what-if resolves and compares them).
+EXPECTED_ENDPOINT_IP_VARS = {"registryEndpointIp": "[cidrHost(parameters('privateEndpointSubnetPrefix'), 3)]",
+                             "registryDataEndpointIp": "[cidrHost(parameters('privateEndpointSubnetPrefix'), 4)]"}
+EXPECTED_ENDPOINT_IPS = {"registryEndpointIp": "10.40.1.4", "registryDataEndpointIp": "10.40.1.5"}
+# The private endpoint's members: login server and the regional data endpoint, each on its IP.
+EXPECTED_PE_IP_CONFIGS = [
+    {"name": "registry", "properties": {"groupId": "registry", "memberName": "registry",
+                                        "privateIPAddress": "[parameters('registryEndpointIp')]"}},
+    {"name": "registry-data", "properties": {"groupId": "registry",
+                                             "memberName": "[format('registry_data_{0}', variables('location'))]",
+                                             "privateIPAddress": "[parameters('registryDataEndpointIp')]"}},
+]
+# The private DNS zone that resolves the registry's login server and data endpoint to the
+# private endpoint. Only these two types may carry the 'global' location (no region, no data).
+PRIVATE_DNS_ZONE = "privatelink.azurecr.io"
+GLOBAL_LOCATION_TYPES = frozenset({"Microsoft.Network/privateDnsZones",
+                                   "Microsoft.Network/privateDnsZones/virtualNetworkLinks"})
 
 SECRET_NAME = re.compile(r"key|secret|password|connection|token|credential", re.I)
 # Credential-shaped names, matched against every key anywhere in the compiled tree (resource
@@ -336,9 +400,9 @@ def _tree_one(main: dict, rtype: str) -> tuple[dict, dict, dict | None]:
     return matches[0]
 
 
-def _check_nsg(rules: list[dict], subnet: str, acr_tag: str) -> None:
+def _check_nsg(rules: list[dict], subnet: str, registry_ip: str, data_ip: str) -> None:
     """The NSG contract, applied to compiled rules (expressions) or resolved ones."""
-    subst = {"<subnet>": subnet, "<acr-tag>": acr_tag}
+    subst = {"<subnet>": subnet, "<registry-ip>": registry_ip, "<data-ip>": data_ip}
     by_dir: dict[str, dict[str, tuple]] = {"Inbound": {}, "Outbound": {}}
     for rule in rules:
         p = rule["properties"]
@@ -492,33 +556,88 @@ def _created_identity_names(main: dict) -> set[str]:
     return names
 
 
+def _passed_literal(deployment: dict, value: str) -> str:
+    """A module template value resolved to the literal main passes for it: `[parameters('p')]`
+    -> the value main gives `p` (which must be a literal); a literal stays as it is."""
+    m = re.fullmatch(r"\[parameters\('(\w+)'\)\]", value)
+    if not m:
+        return value
+    passed = deployment["properties"]["parameters"].get(m.group(1), {}).get("value")
+    assert isinstance(passed, str) and not passed.startswith("["), f"not a literal from main: {value} = {passed!r}"
+    return passed
+
+
+def _subnets_by_name(main: dict) -> tuple[dict, dict, dict, dict[str, dict]]:
+    """(VNet, its template, the network deployment, {resolved subnet name: subnet})."""
+    vnet, vnet_tpl, network = _tree_one(main, "Microsoft.Network/virtualNetworks")
+    subnets = vnet["properties"]["subnets"]
+    by_name = {_passed_literal(network, s["name"]): s for s in subnets}
+    assert len(by_name) == len(subnets), f"duplicate subnet names: {[s['name'] for s in subnets]}"
+    return vnet, vnet_tpl, network, by_name
+
+
+def _check_subnet_wiring(main: dict, passed: str, subnet_name: str, what: str) -> None:
+    """`passed` (a module parameter value in main) is the network module's output for the
+    subnet NAMED `subnet_name`, not a literal id, another module's output or another subnet."""
+    vnet, vnet_tpl, network, by_name = _subnets_by_name(main)
+    try:
+        source, output = _module_output(main, passed)
+    except AssertionError:
+        raise AssertionError(f"{what} subnet is not wired from the network module: {passed}") from None
+    assert source is network, f"{what} subnet is not wired from the network module: {passed}"
+    assert subnet_name in by_name, f"{what} subnet {subnet_name} is not in the VNet: {sorted(by_name)}"
+    want = (f"[resourceId('Microsoft.Network/virtualNetworks/subnets', {_expr(vnet['name'])}, "
+            f"{_expr(by_name[subnet_name]['name'])})]")
+    got = vnet_tpl.get("outputs", {}).get(output, {}).get("value")
+    assert got == want, f"{what} subnet output is not the pinned subnet: {output} = {got}"
+
+
+def _check_endpoint_ips(main: dict, deployment: dict, what: str) -> None:
+    """Main's two endpoint-IP variables are exactly the pinned derivations from the
+    private-endpoint prefix, and `deployment` receives them unchanged (no literal, no other
+    expression), so the NSG rules and the endpoint's ipConfigurations use the same addresses."""
+    got = {k: main.get("variables", {}).get(k) for k in EXPECTED_ENDPOINT_IP_VARS}
+    assert got == EXPECTED_ENDPOINT_IP_VARS, f"registry endpoint IPs drifted: {got}"
+    for name in EXPECTED_ENDPOINT_IP_VARS:
+        passed = deployment["properties"]["parameters"].get(name, {}).get("value")
+        assert passed == f"[variables('{name}')]", f"{what} {name} is not main's endpoint IP: {passed}"
+
+
 def _check_network(main: dict) -> None:
-    """One VNet, one delegated subnet bound to the one NSG, and the exact rule set, with the
-    values the rule expressions depend on: the regional service tag and main's subnet prefix."""
+    """One VNet with exactly two subnets (the delegated ACA subnet, then the private-endpoint
+    subnet), both bound to the one NSG, and the exact rule set, with the values the rule
+    expressions depend on: main's subnet prefixes and its two endpoint IPs."""
     nsg, nsg_tpl, network = _tree_one(main, "Microsoft.Network/networkSecurityGroups")
     _check_nsg(
         nsg["properties"]["securityRules"],
         subnet="[parameters('infraSubnetPrefix')]",
-        acr_tag="[format('AzureContainerRegistry.{0}', variables('serviceTagRegion'))]",
+        registry_ip="[parameters('registryEndpointIp')]",
+        data_ip="[parameters('registryDataEndpointIp')]",
     )
     assert set(nsg["properties"]) == {"securityRules"}, sorted(nsg["properties"])
-    region = nsg_tpl.get("variables", {}).get("serviceTagRegion")
-    assert region == _const("serviceTagRegion"), f"service tag region drifted: {region}"
+    _check_endpoint_ips(main, network, "network")
 
-    vnet, vnet_tpl, _ = _tree_one(main, "Microsoft.Network/virtualNetworks")
+    vnet, vnet_tpl, _, by_name = _subnets_by_name(main)
     assert vnet_tpl is nsg_tpl, "VNet and NSG must be declared together"
     assert set(vnet["properties"]) == VNET_KEYS, f"VNet properties drifted: {sorted(vnet['properties'])}"
     assert vnet["properties"]["addressSpace"] == {"addressPrefixes": ["[parameters('vnetAddressPrefix')]"]}, (
         f"VNet address space drifted: {vnet['properties']['addressSpace']}")
-    subnets = vnet["properties"]["subnets"]
-    assert len(subnets) == 1, f"expected one subnet, got {len(subnets)}"
-    sp = subnets[0]["properties"]
+    # Exactly these subnets, in this order (names resolved from what main passes).
+    assert list(by_name) == EXPECTED_SUBNET_NAMES, f"subnets drifted: {list(by_name)}"
+    nsg_ref = {"id": f"[resourceId('Microsoft.Network/networkSecurityGroups', {_expr(nsg['name'])})]"}
+
+    sp = by_name[ACA_SUBNET_NAME]["properties"]
     # Pinned keys: no route table, NAT gateway, service endpoints or private-endpoint policy.
     assert set(sp) == SUBNET_KEYS, f"subnet properties drifted: {sorted(sp)}"
     assert sp["addressPrefix"] == "[parameters('infraSubnetPrefix')]"
-    assert sp["networkSecurityGroup"] == {
-        "id": f"[resourceId('Microsoft.Network/networkSecurityGroups', {_expr(nsg['name'])})]"}
+    assert sp["networkSecurityGroup"] == nsg_ref, f"ACA subnet NSG drifted: {sp['networkSecurityGroup']}"
     assert [d["properties"]["serviceName"] for d in sp["delegations"]] == ["Microsoft.App/environments"]
+
+    # The private-endpoint subnet: no delegation, the same NSG, and NSG enforcement on the
+    # private endpoints in it (privateEndpointNetworkPolicies 'Enabled'), nothing else.
+    pe = by_name[PE_SUBNET_NAME]["properties"]
+    assert pe == {"addressPrefix": "[parameters('privateEndpointSubnetPrefix')]", "networkSecurityGroup": nsg_ref,
+                  "privateEndpointNetworkPolicies": "Enabled"}, f"private-endpoint subnet drifted: {pe}"
 
     # The prefixes the rules and the subnet are written against come from main's parameters,
     # whose defaults are pinned (the what-if checks the resolved values).
@@ -554,20 +673,11 @@ def _check_environment(main: dict) -> None:
     assert p.get("appLogsConfiguration") == {"destination": "azure-monitor"}, (
         f"app logs configuration drifted: {p.get('appLogsConfiguration')}")
 
-    # Subnet wiring: the environment's subnet is the network module's output for the one
-    # subnet _check_network pins (that subnet carries the NSG), not any other subnet id.
+    # Subnet wiring: the environment's subnet is the network module's output for the ACA
+    # subnet _check_network pins, selected by name (not by position), not any other subnet id.
     assert p["vnetConfiguration"]["infrastructureSubnetId"] == "[parameters('infraSubnetId')]"
     passed = deployment["properties"]["parameters"]["infraSubnetId"]["value"]
-    vnet, vnet_tpl, network = _tree_one(main, "Microsoft.Network/virtualNetworks")
-    try:
-        source, output = _module_output(main, passed)
-    except AssertionError:
-        raise AssertionError(f"environment subnet is not wired from the network module: {passed}") from None
-    assert source is network, f"environment subnet is not wired from the network module: {passed}"
-    subnet = vnet["properties"]["subnets"][0]["name"]
-    want = f"[resourceId('Microsoft.Network/virtualNetworks/subnets', {_expr(vnet['name'])}, {_expr(subnet)})]"
-    got = vnet_tpl.get("outputs", {}).get(output, {}).get("value")
-    assert got == want, f"environment subnet output is not the pinned subnet: {output} = {got}"
+    _check_subnet_wiring(main, passed, ACA_SUBNET_NAME, "environment")
 
     # The platform-managed infrastructure resource group: the PoC RG name + '-aca-infra'.
     assert p["infrastructureResourceGroup"] == "[parameters('infrastructureResourceGroupName')]"
@@ -577,14 +687,81 @@ def _check_environment(main: dict) -> None:
 
 
 def _check_registry(main: dict) -> None:
-    """Basic SKU, admin user (the registry password) off, zone redundancy off, and exactly
-    these properties (no anonymous pull, network rules, public-access setting, ...)."""
+    """Premium SKU, public network access disabled, no trusted-service bypass, export policy
+    disabled, admin user (the registry password) off, and exactly EXPECTED_REGISTRY_PROPERTIES
+    (no anonymous pull, network rule set, other policies, ...)."""
     acr, _, _ = _tree_one(main, "Microsoft.ContainerRegistry/registries")
-    assert acr.get("sku") == {"name": "Basic"}, f"registry SKU drifted: {acr.get('sku')}"
+    assert acr.get("sku") == EXPECTED_REGISTRY_SKU, f"registry SKU drifted: {acr.get('sku')}"
     p = acr["properties"]
     assert p.get("adminUserEnabled") is False, f"registry admin user is enabled: {p.get('adminUserEnabled')!r}"
-    assert set(p) == {"adminUserEnabled", "zoneRedundancy"}, f"registry properties drifted: {sorted(p)}"
-    assert p == {"adminUserEnabled": False, "zoneRedundancy": "Disabled"}, f"registry properties drifted: {p}"
+    assert p.get("publicNetworkAccess") == "Disabled", (
+        f"registry public network access is not disabled: {p.get('publicNetworkAccess')!r}")
+    assert p.get("networkRuleBypassOptions") == "None", (
+        f"registry trusted-service bypass is not None: {p.get('networkRuleBypassOptions')!r}")
+    assert p.get("policies") == EXPECTED_EXPORT_POLICY, f"registry export policy is not disabled: {p.get('policies')}"
+    assert set(p) == set(EXPECTED_REGISTRY_PROPERTIES), f"registry properties drifted: {sorted(p)}"
+    assert p == EXPECTED_REGISTRY_PROPERTIES, f"registry properties drifted: {p}"
+
+
+def _check_private_link(main: dict) -> None:
+    """The registry's only path: exactly one private endpoint, for exactly this registry
+    (groupId `registry`), in the private-endpoint subnet (wired by name from the network
+    module), on exactly the two pinned static IPs (the ones the NSG allows); the privatelink.azurecr.io zone, linked to exactly the PoC VNet without
+    auto-registration; and the endpoint's DNS zone group writing into that zone. All are
+    declared with the registry, so every reference is checked inside one template."""
+    acr, tpl, deployment = _tree_one(main, "Microsoft.ContainerRegistry/registries")
+    passed = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()}
+
+    pe, pe_tpl, _ = _tree_one(main, "Microsoft.Network/privateEndpoints")
+    assert pe_tpl is tpl, "private endpoint and registry must be declared together"
+    p = pe["properties"]
+    assert set(p) == {"subnet", "privateLinkServiceConnections", "ipConfigurations"}, (
+        f"private endpoint properties drifted: {sorted(p)}")
+    conns = p["privateLinkServiceConnections"]
+    assert len(conns) == 1 and set(conns[0]) == {"name", "properties"} and set(conns[0]["properties"]) == {
+        "privateLinkServiceId", "groupIds"}, f"private endpoint connections drifted: {conns}"
+    conn = conns[0]
+    target = conn["properties"]["privateLinkServiceId"]
+    assert target == f"[resourceId('Microsoft.ContainerRegistry/registries', {_expr(acr['name'])})]", (
+        f"private endpoint does not target the registry: {target}")
+    assert conn["properties"]["groupIds"] == ["registry"], (
+        f"private endpoint groupIds drifted: {conn['properties']['groupIds']}")
+    assert p["subnet"] == {"id": "[parameters('privateEndpointSubnetId')]"}, (
+        f"private endpoint subnet drifted: {p['subnet']}")
+    _check_subnet_wiring(main, passed.get("privateEndpointSubnetId", ""), PE_SUBNET_NAME, "private endpoint")
+    assert p["ipConfigurations"] == EXPECTED_PE_IP_CONFIGS, (
+        f"private endpoint IP configurations drifted: {p['ipConfigurations']}")
+    _check_endpoint_ips(main, deployment, "private endpoint")
+
+    zone, zone_tpl, _ = _tree_one(main, "Microsoft.Network/privateDnsZones")
+    assert zone_tpl is tpl, "private DNS zone and registry must be declared together"
+    assert zone["name"] == PRIVATE_DNS_ZONE, f"private DNS zone drifted: {zone['name']}"
+    assert set(zone) <= {"type", "apiVersion", "name", "location", "tags"}, f"private DNS zone drifted: {sorted(zone)}"
+    zone_id = f"[resourceId('Microsoft.Network/privateDnsZones', {_expr(zone['name'])})]"
+
+    link, link_tpl, _ = _tree_one(main, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+    assert link_tpl is tpl, "private DNS zone link and registry must be declared together"
+    assert link["name"] == f"[format('{{0}}/{{1}}', {_expr(zone['name'])}, 'vnet-link')]", (
+        f"private DNS zone link is not on the privatelink zone: {link['name']}")
+    assert link["properties"] == {"registrationEnabled": False, "virtualNetwork": {"id": "[parameters('vnetId')]"}}, (
+        f"private DNS zone link drifted: {link['properties']}")
+    # vnetId is the network module's output for exactly the one VNet.
+    vnet, vnet_tpl, network = _tree_one(main, "Microsoft.Network/virtualNetworks")
+    try:
+        source, output = _module_output(main, passed.get("vnetId", ""))
+    except AssertionError:
+        raise AssertionError(f"private DNS zone is not linked to the PoC VNet: {passed.get('vnetId')}") from None
+    got = vnet_tpl.get("outputs", {}).get(output, {}).get("value")
+    assert source is network and got == f"[resourceId('Microsoft.Network/virtualNetworks', {_expr(vnet['name'])})]", (
+        f"private DNS zone is not linked to the PoC VNet: {output} = {got}")
+
+    group, group_tpl, _ = _tree_one(main, "Microsoft.Network/privateEndpoints/privateDnsZoneGroups")
+    assert group_tpl is tpl, "private DNS zone group and registry must be declared together"
+    assert group["name"] == f"[format('{{0}}/{{1}}', {_expr(pe['name'])}, 'default')]", (
+        f"private DNS zone group is not on the private endpoint: {group['name']}")
+    assert group["properties"] == {"privateDnsZoneConfigs": [
+        {"name": "privatelink-azurecr-io", "properties": {"privateDnsZoneId": zone_id}}]}, (
+        f"private DNS zone group drifted: {group['properties']}")
 
 
 WORKSPACE_PROPERTY_KEYS = {"sku", "retentionInDays", "workspaceCapping", "features"}
@@ -679,9 +856,17 @@ def _check_placement(main: dict) -> None:
     for r, _, deployment in _tree(main):
         if deployment is not None:
             assert r["type"] != "Microsoft.Resources/deployments", f"nested deployment {r['name']}"
+    # Exactly the GLOBAL_LOCATION_TYPES (private DNS zones and their VNet links) must be
+    # 'global', from constants.bicep's globalLocation; every other located resource must be in
+    # the PoC region. The exception is by exact type: no other resource may borrow 'global'.
     for t in _walk_templates(main):
         for r in _resources(t):
             if "location" not in r:
+                continue
+            if r["type"] in GLOBAL_LOCATION_TYPES:
+                declared = t.get("variables", {}).get("globalLocation")
+                assert r["location"] == "[variables('globalLocation')]" and declared == _const("globalLocation") \
+                    == "global", f"resource placed outside global: {r.get('name')} location={r['location']} ({declared})"
                 continue
             declared = t.get("variables", {}).get("location")
             assert r["location"] == "[variables('location')]" and declared == location, (
@@ -739,6 +924,7 @@ TREE_CHECKS = {
     "network": _check_network,
     "environment": _check_environment,
     "registry": _check_registry,
+    "private_link": _check_private_link,
     "workspace": _check_workspace,
     "identities": _check_identities,
     "credentials": _check_credentials,
@@ -770,7 +956,7 @@ def _check_no_suppression(main: Path) -> None:
 
 def _check_region_literals(main: Path) -> None:
     """Mini region guard: placement literals live in main's constants.bicep only."""
-    literals = [_const("location"), _const("serviceTagRegion"), _const("resourceGroupName")]
+    literals = [_const("location"), _const("resourceGroupName")]
     for path in _bicep_sources(main):
         if path == (main.parent / "constants.bicep").resolve():
             continue
@@ -857,7 +1043,8 @@ def test_main_is_subscription_scope_and_creates_the_one_rg():
 def test_region_is_single_sourced():
     """A source lint (authoring discipline); the deployed placement is _check_placement."""
     _check_region_literals(MAIN)
-    assert _const("serviceTagRegion").lower() == _const("location").lower()
+    # The one non-region placement value: only private DNS zones and their links use it.
+    assert _const("globalLocation") == "global"
 
 
 # --------------------------------------------------------------------------- tree contract
@@ -874,8 +1061,9 @@ def test_nsg_rules_are_inline_only():
 
 
 def test_nsg_limits_egress_to_gateway_path_and_aca_platform_tags():
-    """Gateway path + the documented platform service tags, nothing else. Not gateway-only:
-    the platform tags are tenant-wide (docs/poc-design.md residual risks; WI#16 closes it)."""
+    """Gateway path + the registry's private endpoint (443) + the documented platform service
+    tags, nothing else (no ACR or Storage tag). Not gateway-only: the platform tags are
+    tenant-wide (docs/poc-design.md residual risks; WI#16 closes it)."""
     tpl, _ = _build(MAIN)
     _check_network(tpl)
 
@@ -906,6 +1094,15 @@ def test_registry_and_workspace_have_local_auth_disabled():
     tpl, _ = _build(MAIN)
     _check_registry(tpl)
     _check_workspace(tpl)
+
+
+def test_registry_is_reachable_only_through_its_private_endpoint():
+    """Premium, public network access disabled, no trusted-service bypass (_check_registry);
+    one private endpoint for exactly this registry in the private-endpoint subnet, resolved
+    through the privatelink.azurecr.io zone linked to the PoC VNet (_check_private_link)."""
+    tpl, _ = _build(MAIN)
+    _check_registry(tpl)
+    _check_private_link(tpl)
 
 
 def test_identities_are_user_assigned_managed_identities_only():
@@ -1090,12 +1287,102 @@ MUTATIONS = {
         _Decoy("modules/acr.bicep"), "    adminUserEnabled: false", "    adminUserEnabled: true",
         "registry", r"registry admin user is enabled: True"),
     "decoy-acr-sku-standard": (
-        _Decoy("modules/acr.bicep"), "    name: 'Basic'", "    name: 'Standard'",
+        _Decoy("modules/acr.bicep"), "    name: 'Premium'", "    name: 'Standard'",
         "registry", r"registry SKU drifted: \{'name': 'Standard'\}"),
+    # WI#17: the registry's only path is its private endpoint.
     "decoy-acr-public-network-access": (
-        _Decoy("modules/acr.bicep"), "    adminUserEnabled: false",
-        "    adminUserEnabled: false\n    publicNetworkAccess: 'Enabled'",
-        "registry", r"registry properties drifted: .*'publicNetworkAccess'"),
+        _Decoy("modules/acr.bicep"), "    publicNetworkAccess: 'Disabled'", "    publicNetworkAccess: 'Enabled'",
+        "registry", r"registry public network access is not disabled: 'Enabled'"),
+    "decoy-acr-trusted-service-bypass": (
+        _Decoy("modules/acr.bicep"), "    networkRuleBypassOptions: 'None'",
+        "    networkRuleBypassOptions: 'AzureServices'",
+        "registry", r"registry trusted-service bypass is not None: 'AzureServices'"),
+    "decoy-acr-network-rule-set": (
+        _Decoy("modules/acr.bicep"), "    zoneRedundancy: 'Disabled'\n",
+        "    zoneRedundancy: 'Disabled'\n    networkRuleSet: {\n      defaultAction: 'Allow'\n    }\n",
+        "registry", r"registry properties drifted: .*'networkRuleSet'"),
+    "decoy-acr-dedicated-data-endpoint": (
+        _Decoy("modules/acr.bicep"), "    dataEndpointEnabled: false", "    dataEndpointEnabled: true",
+        "registry", r"registry properties drifted: .*'dataEndpointEnabled': True"),
+    # Removals comment a block out (/* ... */), so they take two edits.
+    "acr-private-endpoint-removed": (
+        _Edits((("modules/acr.bicep", "resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {",
+                 "/* private endpoint and its DNS zone group removed\n"
+                 "resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {"),
+                ("modules/acr.bicep", "output id string = registry.id", "*/\noutput id string = registry.id"))),
+        None, None,
+        "private_link", r"expected exactly one Microsoft.Network/privateEndpoints in the tree, got 0"),
+    "decoy-acr-pe-targets-other-registry": (
+        _Decoy("modules/acr.bicep"), "          privateLinkServiceId: registry.id",
+        "          privateLinkServiceId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+        "rg-other/providers/Microsoft.ContainerRegistry/registries/acrother'",
+        "private_link", r"private endpoint does not target the registry: /subscriptions/.*/registries/acrother"),
+    "decoy-acr-pe-other-group-id": (
+        _Decoy("modules/acr.bicep"), "          groupIds: [\n            'registry'\n",
+        "          groupIds: [\n            'registry_data_westeurope'\n",
+        "private_link", r"private endpoint groupIds drifted: \['registry_data_westeurope'\]"),
+    "decoy-acr-export-enabled": (
+        _Decoy("modules/acr.bicep"), "        status: 'disabled'", "        status: 'enabled'",
+        "registry", r"registry export policy is not disabled: \{'exportPolicy': \{'status': 'enabled'\}\}"),
+    "decoy-acr-pe-ip-configs-removed": (
+        _Decoy("modules/acr.bicep"),
+        "    // Static IPs for both members of the `registry` group (the NSG allows exactly these).\n"
+        "    ipConfigurations: [\n      {\n        name: 'registry'\n        properties: {\n"
+        "          groupId: 'registry'\n          memberName: 'registry'\n          privateIPAddress: registryEndpointIp\n"
+        "        }\n      }\n      {\n        name: 'registry-data'\n        properties: {\n"
+        "          groupId: 'registry'\n          memberName: 'registry_data_${location}'\n"
+        "          privateIPAddress: registryDataEndpointIp\n        }\n      }\n    ]\n", "",
+        "private_link", r"private endpoint properties drifted: \['privateLinkServiceConnections', 'subnet'\]"),
+    "decoy-acr-pe-extra-ip-config": (
+        _Decoy("modules/acr.bicep"), "          privateIPAddress: registryDataEndpointIp\n        }\n      }\n",
+        "          privateIPAddress: registryDataEndpointIp\n        }\n      }\n      {\n        name: 'extra'\n"
+        "        properties: {\n          groupId: 'registry'\n          memberName: 'registry_data_westeurope'\n"
+        "          privateIPAddress: '10.40.1.6'\n        }\n      }\n",
+        "private_link", r"private endpoint IP configurations drifted: .*'10\.40\.1\.6'"),
+    "decoy-acr-pe-member-name-changed": (
+        _Decoy("modules/acr.bicep"), "          memberName: 'registry_data_${location}'",
+        "          memberName: 'registry_data_westeurope'",
+        "private_link", r"private endpoint IP configurations drifted: .*'registry_data_westeurope'"),
+    "acr-pe-ips-swapped": (
+        _Edits((("modules/acr.bicep", "privateIPAddress: registryEndpointIp\n", "privateIPAddress: registryDataEndpointIpSWAP\n"),
+                ("modules/acr.bicep", "privateIPAddress: registryDataEndpointIp\n", "privateIPAddress: registryEndpointIp\n"),
+                ("modules/acr.bicep", "registryDataEndpointIpSWAP", "registryDataEndpointIp"))), None, None,
+        "private_link", r"private endpoint IP configurations drifted: .*'memberName': 'registry', 'privateIPAddress': "
+                        r"\"\[parameters\('registryDataEndpointIp'\)\]\""),
+    "decoy-acr-pe-manual-connection": (
+        _Decoy("modules/acr.bicep"), "    privateLinkServiceConnections: [",
+        "    manualPrivateLinkServiceConnections: []\n    privateLinkServiceConnections: [",
+        "private_link", r"private endpoint properties drifted: .*'manualPrivateLinkServiceConnections'"),
+    "acr-dns-zone-unlinked": (
+        _Edits((("modules/acr.bicep", "resource vnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01'",
+                 "/* VNet link removed\nresource vnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01'"),
+                ("modules/acr.bicep", "resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01'",
+                 "*/\nresource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01'"))),
+        None, None,
+        "private_link", r"expected exactly one Microsoft.Network/privateDnsZones/virtualNetworkLinks in the tree, got 0"),
+    "decoy-acr-dns-auto-registration": (
+        _Decoy("modules/acr.bicep"), "    registrationEnabled: false", "    registrationEnabled: true",
+        "private_link", r"private DNS zone link drifted: .*'registrationEnabled': True"),
+    "decoy-acr-dns-zone-renamed": (
+        _Decoy("modules/acr.bicep"), "  name: 'privatelink.azurecr.io'", "  name: 'privatelink.example.com'",
+        "private_link", r"private DNS zone drifted: privatelink\.example\.com"),
+    "decoy-acr-dns-zone-group-other-zone": (
+        _Decoy("modules/acr.bicep"), "          privateDnsZoneId: privateDnsZone.id",
+        "          privateDnsZoneId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/"
+        "rg-other/providers/Microsoft.Network/privateDnsZones/privatelink.azurecr.io'",
+        "private_link", r"private DNS zone group drifted: .*rg-other"),
+    "decoy-acr-registry-global-location": (
+        _Decoy("modules/acr.bicep"), "  name: name\n  location: location\n", "  name: name\n  location: globalLocation\n",
+        "placement", r"resource placed outside swedencentral: \[parameters\('name'\)\] "
+                     r"location=\[variables\('globalLocation'\)\]"),
+    "decoy-acr-pe-literal-global-location": (
+        _Decoy("modules/acr.bicep"), "  name: 'pe-${name}'\n  location: location\n",
+        "  name: 'pe-${name}'\n  location: 'global'\n",
+        "placement", r"resource placed outside swedencentral: .*pe-.* location=global"),
+    "decoy-acr-dns-zone-in-region": (
+        _Decoy("modules/acr.bicep"), "  name: 'privatelink.azurecr.io'\n  location: globalLocation\n",
+        "  name: 'privatelink.azurecr.io'\n  location: location\n",
+        "placement", r"resource placed outside global: privatelink\.azurecr\.io location=\[variables\('location'\)\]"),
     "decoy-acr-identity-lookup-in-other-rg": (
         _Decoy("modules/acr.bicep"), "    name: identityName\n",
         "    name: identityName\n    scope: resourceGroup('rg-other')\n",
@@ -1169,10 +1456,99 @@ MUTATIONS = {
         _Decoy("modules/containerAppsEnv.bicep"), "      internal: true\n",
         "      internal: true\n      platformReservedCidr: '10.41.0.0/16'\n      platformReservedDnsIP: '10.41.0.10'\n",
         "environment", r"environment vnetConfiguration drifted: .*'platformReservedCidr'"),
-    "decoy-network-service-tag-region": (
-        _Decoy("modules/network.bicep"), "import { serviceTagRegion, location, tags } from '../constants.bicep'",
-        "import { location, tags } from '../constants.bicep'\n\nvar serviceTagRegion = 'NorthEurope'",
-        "network", r"service tag region drifted: NorthEurope"),
+    # WI#17: image pulls go to the private endpoint only; no registry or storage service tag.
+    "decoy-network-acr-service-tag-readded": (
+        _Decoy("modules/network.bicep"), "      // ---- Outbound: default deny",
+        "      {\n        name: 'AllowPlatformAcrPullOutbound'\n        properties: {\n"
+        "          direction: 'Outbound'\n          access: 'Allow'\n          priority: 240\n"
+        "          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n          sourcePortRange: '*'\n"
+        "          destinationAddressPrefix: 'AzureContainerRegistry.SwedenCentral'\n"
+        "          destinationPortRange: '443'\n        }\n      }\n      // ---- Outbound: default deny",
+        "network", r"Outbound rules drifted: .*'AllowPlatformAcrPullOutbound'"),
+    "decoy-network-storage-service-tag-added": (
+        _Decoy("modules/network.bicep"), "      // ---- Outbound: default deny",
+        "      {\n        name: 'AllowStorageOutbound'\n        properties: {\n"
+        "          direction: 'Outbound'\n          access: 'Allow'\n          priority: 250\n"
+        "          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n          sourcePortRange: '*'\n"
+        "          destinationAddressPrefix: 'Storage.SwedenCentral'\n"
+        "          destinationPortRange: '443'\n        }\n      }\n      // ---- Outbound: default deny",
+        "network", r"Outbound rules drifted: .*'AllowStorageOutbound'"),
+    "decoy-network-pe-rule-any-port": (
+        _Decoy("modules/network.bicep"),
+        "          priority: 150\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: registryEndpointIp\n"
+        "          destinationPortRange: '443'",
+        "          priority: 150\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: registryEndpointIp\n"
+        "          destinationPortRange: '*'",
+        "network", r"Outbound AllowAcrRegistryEndpointOutbound: \(.*'\*'\) != "),
+    "decoy-network-pe-rule-whole-vnet": (
+        _Decoy("modules/network.bicep"),
+        "          priority: 150\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: registryEndpointIp\n",
+        "          priority: 150\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: vnetAddressPrefix\n",
+        "network", r"Outbound AllowAcrRegistryEndpointOutbound: .*vnetAddressPrefix.* != "),
+    "decoy-network-pe-inbound-any-source": (
+        _Decoy("modules/network.bicep"),
+        "          priority: 120\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n",
+        "          priority: 120\n          protocol: 'Tcp'\n          sourceAddressPrefix: '*'\n",
+        "network", r"Inbound AllowAcrRegistryEndpointInbound: \('Allow', 120, 'Tcp', '\*'"),
+    # Subnet order is pinned and the ACA subnet is selected by name: a pure order swap (the
+    # private-endpoint subnet block moved first) and a name swap (each subnet carrying the
+    # other's name) both fail.
+    "network-subnet-order-swapped": (
+        _Edits((("modules/network.bicep",
+                 "      {\n        // No delegation; NSG and route policies apply to the private endpoints in it.\n"
+                 "        name: privateEndpointSubnetName\n        properties: {\n"
+                 "          addressPrefix: privateEndpointSubnetPrefix\n          networkSecurityGroup: {\n"
+                 "            id: nsg.id\n          }\n          privateEndpointNetworkPolicies: 'Enabled'\n"
+                 "        }\n      }\n", ""),
+                ("modules/network.bicep", "    subnets: [\n",
+                 "    subnets: [\n      {\n        name: privateEndpointSubnetName\n        properties: {\n"
+                 "          addressPrefix: privateEndpointSubnetPrefix\n          networkSecurityGroup: {\n"
+                 "            id: nsg.id\n          }\n          privateEndpointNetworkPolicies: 'Enabled'\n"
+                 "        }\n      }\n"))), None, None,
+        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra'\]"),
+    "network-subnet-names-swapped": (
+        _Edits((("modules/network.bicep", "        name: subnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n",
+                 "        name: privateEndpointSubnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n"),
+                ("modules/network.bicep", "        name: privateEndpointSubnetName\n        properties: {\n"
+                 "          addressPrefix: privateEndpointSubnetPrefix\n",
+                 "        name: subnetName\n        properties: {\n          addressPrefix: privateEndpointSubnetPrefix\n"),
+                )), None, None,
+        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra'\]"),
+    # Static endpoint IPs (security LOW-1): the rules target exactly the endpoint's two /32s.
+    "decoy-network-pe-rule-whole-pe-subnet": (
+        _Decoy("modules/network.bicep"),
+        "          priority: 151\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: registryDataEndpointIp\n",
+        "          priority: 151\n          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: privateEndpointSubnetPrefix\n",
+        "network", r"Outbound AllowAcrDataEndpointOutbound: .*privateEndpointSubnetPrefix.* != "),
+    "decoy-network-extra-endpoint-ip-rule": (
+        _Decoy("modules/network.bicep"), "      // ---- Outbound: ACA platform dependencies",
+        "      {\n        name: 'AllowAcrExtraEndpointOutbound'\n        properties: {\n"
+        "          direction: 'Outbound'\n          access: 'Allow'\n          priority: 152\n"
+        "          protocol: 'Tcp'\n          sourceAddressPrefix: infraSubnetPrefix\n          sourcePortRange: '*'\n"
+        "          destinationAddressPrefix: '10.40.1.6'\n"
+        "          destinationPortRange: '443'\n        }\n      }\n      // ---- Outbound: ACA platform dependencies",
+        "network", r"Outbound rules drifted: .*'AllowAcrExtraEndpointOutbound'"),
+    "decoy-network-third-subnet": (
+        _Decoy("modules/network.bicep"), "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n",
+        "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n      {\n        name: 'snet-other'\n"
+        "        properties: {\n          addressPrefix: '10.40.2.0/27'\n        }\n      }\n",
+        "network", r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-other'\]"),
+    "decoy-network-pe-subnet-policies-disabled": (
+        _Decoy("modules/network.bicep"), "          privateEndpointNetworkPolicies: 'Enabled'",
+        "          privateEndpointNetworkPolicies: 'Disabled'",
+        "network", r"private-endpoint subnet drifted: .*'privateEndpointNetworkPolicies': 'Disabled'"),
+    "decoy-network-pe-subnet-nsg-detached": (
+        _Decoy("modules/network.bicep"),
+        "          addressPrefix: privateEndpointSubnetPrefix\n          networkSecurityGroup: {\n            id: nsg.id\n"
+        "          }\n",
+        "          addressPrefix: privateEndpointSubnetPrefix\n",
+        "network", r"private-endpoint subnet drifted: \{'addressPrefix': \S+, 'privateEndpointNetworkPolicies'"),
     # Cross-module wiring in main.bicep.
     "wiring-env-foreign-subnet": (
         "main.bicep", "    infraSubnetId: network.outputs.infraSubnetId\n",
@@ -1184,6 +1560,40 @@ MUTATIONS = {
                 ("main.bicep", "    infraSubnetId: network.outputs.infraSubnetId\n",
                  "    infraSubnetId: network.outputs.otherSubnetId\n"))), None, None,
         "environment", r"environment subnet output is not the pinned subnet: otherSubnetId"),
+    "wiring-env-on-private-endpoint-subnet": (
+        "main.bicep", "    infraSubnetId: network.outputs.infraSubnetId\n",
+        "    infraSubnetId: network.outputs.privateEndpointSubnetId\n",
+        "environment", r"environment subnet output is not the pinned subnet: privateEndpointSubnetId"),
+    "wiring-pe-in-aca-subnet": (
+        "main.bicep", "    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId\n",
+        "    privateEndpointSubnetId: network.outputs.infraSubnetId\n",
+        "private_link", r"private endpoint subnet output is not the pinned subnet: infraSubnetId"),
+    "wiring-pe-foreign-subnet": (
+        "main.bicep", "    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId\n",
+        "    privateEndpointSubnetId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/"
+        "providers/Microsoft.Network/virtualNetworks/vnet-other/subnets/snet-open'\n",
+        "private_link", r"private endpoint subnet is not wired from the network module: /subscriptions/"),
+    "wiring-dns-zone-linked-to-other-vnet": (
+        "main.bicep", "    vnetId: network.outputs.vnetId\n",
+        "    vnetId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/"
+        "providers/Microsoft.Network/virtualNetworks/vnet-other'\n",
+        "private_link", r"private DNS zone is not linked to the PoC VNet: /subscriptions/.*vnet-other"),
+    "wiring-dns-zone-linked-to-nsg-output": (
+        "main.bicep", "    vnetId: network.outputs.vnetId\n", "    vnetId: network.outputs.nsgId\n",
+        "private_link", r"private DNS zone is not linked to the PoC VNet: nsgId = "),
+    "wiring-endpoint-ip-outside-pe-prefix": (
+        "main.bicep", "var registryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 3)",
+        "var registryEndpointIp = cidrHost(infraSubnetPrefix, 3)",
+        "network", r"registry endpoint IPs drifted: .*cidrHost\(parameters\('infraSubnetPrefix'\), 3\)"),
+    "wiring-endpoint-ip-literal-to-pe": (
+        "main.bicep", "    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId\n"
+        "    registryEndpointIp: registryEndpointIp\n",
+        "    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId\n    registryEndpointIp: '10.40.0.4'\n",
+        "private_link", r"private endpoint registryEndpointIp is not main's endpoint IP: 10\.40\.0\.4"),
+    "wiring-main-pe-subnet-prefix-default": (
+        "main.bicep", "param privateEndpointSubnetPrefix string = '10.40.1.0/27'",
+        "param privateEndpointSubnetPrefix string = '10.40.0.0/16'",
+        "network", r"main parameters drifted: .*'privateEndpointSubnetPrefix': '10\.40\.0\.0/16'"),
     "wiring-env-shared-infrastructure-rg": (
         "main.bicep", "    infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'\n",
         "    infrastructureResourceGroupName: 'rg-shared-platform'\n",
@@ -1228,6 +1638,9 @@ MUTATIONS = {
 # Warning codes a mutation is expected to produce (the mutated tree must otherwise compile
 # clean, so the contract check, not the build-clean test, is what rejects it).
 MUTATION_WARNINGS: dict[str, set[str]] = {
+    "acr-dns-zone-unlinked": {"no-unused-params"},  # vnetId has no consumer once the link is gone
+    "acr-private-endpoint-removed": {"no-unused-params"},  # likewise privateEndpointSubnetId
+    "decoy-acr-pe-ip-configs-removed": {"no-unused-params"},  # the two endpoint-IP params lose their consumer
     "decoy-env-dapr-instrumentation-key": {"use-secure-value-for-secure-inputs"},
     "decoy-env-system-assigned-identity": {"BCP187"},  # the 2024-03-01 type omits `identity`; ARM accepts it
     "decoy-law-list-keys-output": {"outputs-should-not-contain-secrets"},
@@ -1809,7 +2222,9 @@ def _check_what_if(result: dict, sub_id: str) -> None:
         after = c.get("after")
         assert after, f"{ct} without an `after` payload: {rid}"
         if "location" in after:
-            assert after["location"] == location, rid
+            # Mirrors _check_placement: only the GLOBAL_LOCATION_TYPES are 'global'.
+            want = "global" if after.get("type") in GLOBAL_LOCATION_TYPES else location
+            assert after["location"] == want, f"resource placed outside {want}: {rid} location={after['location']}"
         # Mirrors _check_identities. A read-back may report an explicit `None` identity.
         assert (after.get("identity") or {}).get("type", "None") == "None", (
             f"resource carries a managed identity block: {rid}: {after['identity']}")
@@ -1818,12 +2233,34 @@ def _check_what_if(result: dict, sub_id: str) -> None:
     counts = {t: len(v) for t, v in by_type.items()}
     assert counts == EXPECTED_WHAT_IF_RESOURCES, f"what-if inventory drifted: {counts}"
 
-    # Resolved NSG: the same contract, now with real values.
+    # Resolved subnets, selected by name (a read-back need not keep the declaration order):
+    # exactly the two pinned subnets, at main's default prefixes, both bound to the one NSG.
     (vnet,) = by_type["Microsoft.Network/virtualNetworks"]
-    (subnet,) = vnet["properties"]["subnets"]
     (nsg,) = by_type["Microsoft.Network/networkSecurityGroups"]
-    _check_nsg(nsg["properties"]["securityRules"], subnet=subnet["properties"]["addressPrefix"],
-               acr_tag=f"AzureContainerRegistry.{_const('serviceTagRegion')}")
+    names = [s["name"] for s in vnet["properties"]["subnets"]]
+    assert sorted(names) == sorted(EXPECTED_SUBNET_NAMES), f"subnets drifted: {names}"
+    subnets = {s["name"]: s["properties"] for s in vnet["properties"]["subnets"]}
+    prefixes = {ACA_SUBNET_NAME: EXPECTED_MAIN_PARAMS["infraSubnetPrefix"],
+                PE_SUBNET_NAME: EXPECTED_MAIN_PARAMS["privateEndpointSubnetPrefix"]}
+    for name, prefix in prefixes.items():
+        assert subnets[name].get("addressPrefix") == prefix, f"subnet {name} prefix drifted: {subnets[name]}"
+        assert (subnets[name].get("networkSecurityGroup") or {}).get("id", "").lower() == nsg["id"].lower(), (
+            f"subnet {name} is not bound to the NSG: {subnets[name].get('networkSecurityGroup')}")
+    assert subnets[PE_SUBNET_NAME].get("privateEndpointNetworkPolicies") == "Enabled", (
+        f"private-endpoint subnet network policies drifted: {subnets[PE_SUBNET_NAME].get('privateEndpointNetworkPolicies')!r}")
+    assert not subnets[PE_SUBNET_NAME].get("delegations"), (
+        f"private-endpoint subnet is delegated: {subnets[PE_SUBNET_NAME]['delegations']}")
+    subnet_ids = {name: f"{vnet['id']}/subnets/{name}".lower() for name in subnets}
+
+    # Resolved endpoint IPs: the pinned values, inside the private-endpoint prefix.
+    pe_net = ipaddress.ip_network(prefixes[PE_SUBNET_NAME])
+    for name, ip in EXPECTED_ENDPOINT_IPS.items():
+        assert ipaddress.ip_address(ip) in pe_net, f"registry endpoint IP {name}={ip} is outside {pe_net}"
+
+    # Resolved NSG: the same contract, now with real values.
+    _check_nsg(nsg["properties"]["securityRules"], subnet=prefixes[ACA_SUBNET_NAME],
+               registry_ip=EXPECTED_ENDPOINT_IPS["registryEndpointIp"],
+               data_ip=EXPECTED_ENDPOINT_IPS["registryDataEndpointIp"])
 
     # Resolved environment: mirrors _check_environment.
     (env,) = by_type["Microsoft.App/managedEnvironments"]
@@ -1836,9 +2273,8 @@ def _check_what_if(result: dict, sub_id: str) -> None:
     logs_cfg = ep.get("appLogsConfiguration") or {}
     assert logs_cfg.get("destination") == "azure-monitor" and not logs_cfg.get("logAnalyticsConfiguration"), (
         f"app logs configuration drifted: {logs_cfg}")
-    # Mirrors the subnet wiring in _check_environment: exactly the one pinned subnet of the VNet.
-    subnet_id = f"{vnet['id']}/subnets/{subnet['name']}"
-    assert (ep["vnetConfiguration"].get("infrastructureSubnetId") or "").lower() == subnet_id.lower(), (
+    # Mirrors the subnet wiring in _check_environment: the VNet's ACA subnet, by name.
+    assert (ep["vnetConfiguration"].get("infrastructureSubnetId") or "").lower() == subnet_ids[ACA_SUBNET_NAME], (
         f"environment subnet is not the pinned subnet: {ep['vnetConfiguration'].get('infrastructureSubnetId')}")
     assert ep.get("infrastructureResourceGroup") == f"{rg_name}-aca-infra", (
         f"environment infrastructure resource group drifted: {ep.get('infrastructureResourceGroup')}")
@@ -1865,11 +2301,58 @@ def _check_what_if(result: dict, sub_id: str) -> None:
     _check_diag_logs(dp.get("logs", []), resolved=True)
 
     # Resolved registry: mirrors _check_registry (a read-back carries many more properties,
-    # so the property set is not pinned here).
+    # so the property set is not pinned here; every pinned property is).
     (acr,) = by_type["Microsoft.ContainerRegistry/registries"]
-    assert (acr.get("sku") or {}).get("name") == "Basic", f"registry SKU drifted: {acr.get('sku')}"
-    assert acr["properties"].get("adminUserEnabled") is False, (
-        f"registry admin user is enabled: {acr['properties'].get('adminUserEnabled')!r}")
+    ap = acr["properties"]
+    assert (acr.get("sku") or {}).get("name") == EXPECTED_REGISTRY_SKU["name"], f"registry SKU drifted: {acr.get('sku')}"
+    assert ap.get("adminUserEnabled") is False, f"registry admin user is enabled: {ap.get('adminUserEnabled')!r}"
+    assert ap.get("publicNetworkAccess") == "Disabled", (
+        f"registry public network access is not disabled: {ap.get('publicNetworkAccess')!r}")
+    assert ap.get("networkRuleBypassOptions") == "None", (
+        f"registry trusted-service bypass is not None: {ap.get('networkRuleBypassOptions')!r}")
+    # A read-back carries more policies (quarantine, retention, ...); the export policy is compared.
+    export = ((ap.get("policies") or {}).get("exportPolicy") or {}).get("status")
+    assert export == "disabled", f"registry export policy is not disabled: {export!r}"
+    for key, value in EXPECTED_REGISTRY_PROPERTIES.items():
+        if key != "policies":
+            assert ap.get(key) == value, f"registry properties drifted: {key}={ap.get(key)!r}"
+    assert not ap.get("anonymousPullEnabled"), "registry anonymous pull is enabled"
+
+    # Resolved private link: mirrors _check_private_link.
+    (pe,) = by_type["Microsoft.Network/privateEndpoints"]
+    pp = pe["properties"]
+    conns = pp.get("privateLinkServiceConnections") or []
+    assert len(conns) == 1 and not pp.get("manualPrivateLinkServiceConnections"), (
+        f"private endpoint connections drifted: {conns} {pp.get('manualPrivateLinkServiceConnections')}")
+    target = conns[0]["properties"].get("privateLinkServiceId") or ""
+    assert target.lower() == acr["id"].lower(), f"private endpoint does not target the registry: {target}"
+    assert conns[0]["properties"].get("groupIds") == ["registry"], (
+        f"private endpoint groupIds drifted: {conns[0]['properties'].get('groupIds')}")
+    pe_subnet = (pp.get("subnet") or {}).get("id") or ""
+    assert pe_subnet.lower() == subnet_ids[PE_SUBNET_NAME], (
+        f"private endpoint is not in the private-endpoint subnet: {pe_subnet}")
+    # Exactly the two members, each on its pinned static IP (the NSG allows exactly these).
+    ip_configs = sorted((c["properties"].get("groupId"), c["properties"].get("memberName"),
+                         c["properties"].get("privateIPAddress")) for c in pp.get("ipConfigurations") or [])
+    assert ip_configs == [("registry", "registry", EXPECTED_ENDPOINT_IPS["registryEndpointIp"]),
+                          ("registry", f"registry_data_{location}", EXPECTED_ENDPOINT_IPS["registryDataEndpointIp"])], (
+        f"private endpoint IP configurations drifted: {ip_configs}")
+    (zone,) = by_type["Microsoft.Network/privateDnsZones"]
+    assert zone["name"] == PRIVATE_DNS_ZONE, f"private DNS zone drifted: {zone['name']}"
+    (link,) = by_type["Microsoft.Network/privateDnsZones/virtualNetworkLinks"]
+    assert link["id"].lower().startswith(zone["id"].lower() + "/virtualnetworklinks/"), (
+        f"private DNS zone link is not on the privatelink zone: {link['id']}")
+    link_p = link["properties"]
+    linked = (link_p.get("virtualNetwork") or {}).get("id") or ""
+    assert linked.lower() == vnet["id"].lower(), f"private DNS zone is not linked to the PoC VNet: {linked}"
+    assert link_p.get("registrationEnabled") is False, (
+        f"private DNS zone link drifted: registrationEnabled={link_p.get('registrationEnabled')!r}")
+    (group,) = by_type["Microsoft.Network/privateEndpoints/privateDnsZoneGroups"]
+    assert group["id"].lower().startswith(pe["id"].lower() + "/privatednszonegroups/"), (
+        f"private DNS zone group is not on the private endpoint: {group['id']}")
+    zones = [(z.get("properties") or {}).get("privateDnsZoneId") or "" for z in
+             group["properties"].get("privateDnsZoneConfigs") or []]
+    assert [z.lower() for z in zones] == [zone["id"].lower()], f"private DNS zone group drifted: {zones}"
 
     # Resolved role assignments: AcrPull on the registry, one per pull identity.
     identities = {i["id"].lower(): i for i in by_type["Microsoft.ManagedIdentity/userAssignedIdentities"]}
@@ -1907,6 +2390,21 @@ def _as_deployed(result: dict, change_type: str = "NoChange") -> dict:
             ref = c["after"]["properties"]["principalId"].lower()
             (pid,) = [p for iid, p in principals.items() if iid in ref]
             c["after"]["properties"]["principalId"] = pid
+        if c["after"]["type"] == "Microsoft.Network/privateEndpoints":
+            # Read-back shape of a deployed private endpoint: connection state, NIC, DNS configs.
+            pp = c["after"]["properties"]
+            pp.update(manualPrivateLinkServiceConnections=[], provisioningState="Succeeded",
+                      networkInterfaces=[{"id": c["after"]["id"] + ".nic"}],
+                      customDnsConfigs=[{"fqdn": "registry.privatelink.azurecr.io", "ipAddresses": ["10.40.1.4"]}])
+            pp["privateLinkServiceConnections"][0]["properties"]["privateLinkServiceConnectionState"] = {
+                "status": "Approved", "description": "Auto-Approved"}
+        if c["after"]["type"] == "Microsoft.ContainerRegistry/registries":
+            # Read-back shape of a deployed registry: many more properties than the template sets.
+            c["after"]["properties"].update(loginServer=c["after"]["name"] + ".azurecr.io", anonymousPullEnabled=False,
+                                            provisioningState="Succeeded")
+            c["after"]["properties"]["policies"].update(
+                quarantinePolicy={"status": "disabled"}, retentionPolicy={"days": 7, "status": "disabled"},
+                trustPolicy={"type": "Notary", "status": "disabled"})
         if c["after"]["type"] == "Microsoft.OperationalInsights/workspaces":
             # Read-back shape of a deployed workspace SKU (extra fields besides the name).
             c["after"]["properties"]["sku"]["lastSkuUpdate"] = "2026-01-01T00:00:00Z"
@@ -1932,14 +2430,18 @@ def _synthetic_what_if() -> dict:
     loc, rg = _const("location"), _const("resourceGroupName")
     rg_id = f"/subscriptions/{_FAKE_SUB}/resourceGroups/{rg}"
     prov = rg_id + "/providers/"
-    prefix = "10.40.0.0/24"
+    prefix = EXPECTED_MAIN_PARAMS["infraSubnetPrefix"]
+    pe_prefix = EXPECTED_MAIN_PARAMS["privateEndpointSubnetPrefix"]
     law_id = prov + "Microsoft.OperationalInsights/workspaces/log-lf-agent-poc"
     nsg_id = prov + "Microsoft.Network/networkSecurityGroups/nsg-lf-aca-infra"
     vnet_id = prov + "Microsoft.Network/virtualNetworks/vnet-lf-agent-poc"
     env_id = prov + "Microsoft.App/managedEnvironments/cae-lf-agent-poc"
     acr_id = prov + "Microsoft.ContainerRegistry/registries/acrlfagentpocsynthetic"
+    pe_id = prov + "Microsoft.Network/privateEndpoints/pe-acrlfagentpocsynthetic"
+    zone_id = prov + "Microsoft.Network/privateDnsZones/" + PRIVATE_DNS_ZONE
     ids = {n: prov + "Microsoft.ManagedIdentity/userAssignedIdentities/" + n for n in sorted(PULL_IDENTITY_NAMES)}
-    subst = {"<subnet>": prefix, "<acr-tag>": f"AzureContainerRegistry.{_const('serviceTagRegion')}"}
+    subst = {"<subnet>": prefix, "<registry-ip>": EXPECTED_ENDPOINT_IPS["registryEndpointIp"],
+             "<data-ip>": EXPECTED_ENDPOINT_IPS["registryDataEndpointIp"]}
     rules = [{"name": name, "properties": {"direction": direction, "description": name,
                                            **dict(zip(RULE_FIELDS, (subst.get(v, v) for v in spec)))}}
              for direction, expected in (("Inbound", EXPECTED_INBOUND), ("Outbound", EXPECTED_OUTBOUND))
@@ -1958,13 +2460,32 @@ def _synthetic_what_if() -> dict:
         res("Microsoft.Network/networkSecurityGroups", nsg_id, location=loc, properties={"securityRules": rules}),
         res("Microsoft.Network/virtualNetworks", vnet_id, location=loc, properties={
             "addressSpace": {"addressPrefixes": ["10.40.0.0/16"]},
-            "subnets": [{"name": "snet-aca-infra", "properties": {
+            "subnets": [{"name": ACA_SUBNET_NAME, "properties": {
                 "addressPrefix": prefix, "networkSecurityGroup": {"id": nsg_id},
                 "delegations": [{"name": "Microsoft.App.environments",
-                                 "properties": {"serviceName": "Microsoft.App/environments"}}]}}]}),
+                                 "properties": {"serviceName": "Microsoft.App/environments"}}]}},
+                        {"name": PE_SUBNET_NAME, "properties": {
+                            "addressPrefix": pe_prefix, "networkSecurityGroup": {"id": nsg_id},
+                            "privateEndpointNetworkPolicies": "Enabled"}}]}),
         *[res("Microsoft.ManagedIdentity/userAssignedIdentities", iid, location=loc) for iid in ids.values()],
-        res("Microsoft.ContainerRegistry/registries", acr_id, location=loc, sku={"name": "Basic"},
-            properties={"adminUserEnabled": False, "zoneRedundancy": "Disabled"}),
+        res("Microsoft.ContainerRegistry/registries", acr_id, location=loc, sku=dict(EXPECTED_REGISTRY_SKU),
+            properties=copy.deepcopy(EXPECTED_REGISTRY_PROPERTIES)),
+        res("Microsoft.Network/privateEndpoints", pe_id, location=loc, properties={
+            "privateLinkServiceConnections": [{"name": "registry", "properties": {
+                "groupIds": ["registry"], "privateLinkServiceId": acr_id}}],
+            "subnet": {"id": f"{vnet_id}/subnets/{PE_SUBNET_NAME}"},
+            "ipConfigurations": [
+                {"name": "registry", "properties": {"groupId": "registry", "memberName": "registry",
+                                                    "privateIPAddress": EXPECTED_ENDPOINT_IPS["registryEndpointIp"]}},
+                {"name": "registry-data", "properties": {
+                    "groupId": "registry", "memberName": f"registry_data_{loc}",
+                    "privateIPAddress": EXPECTED_ENDPOINT_IPS["registryDataEndpointIp"]}}]}),
+        res("Microsoft.Network/privateDnsZones", zone_id, location="global"),
+        res("Microsoft.Network/privateDnsZones/virtualNetworkLinks", zone_id + "/virtualNetworkLinks/vnet-link",
+            location="global", properties={"registrationEnabled": False, "virtualNetwork": {"id": vnet_id}}),
+        res("Microsoft.Network/privateEndpoints/privateDnsZoneGroups", pe_id + "/privateDnsZoneGroups/default",
+            properties={"privateDnsZoneConfigs": [{"name": "privatelink-azurecr-io",
+                                                   "properties": {"privateDnsZoneId": zone_id}}]}),
         *[res("Microsoft.Authorization/roleAssignments",
               f"{acr_id}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-00000000000{n}",
               properties={"principalId": f"[reference('{iid}', '2023-01-31').principalId]",
@@ -1975,7 +2496,7 @@ def _synthetic_what_if() -> dict:
             "appLogsConfiguration": {"destination": "azure-monitor"},
             "infrastructureResourceGroup": f"{rg}-aca-infra",
             "peerAuthentication": {"mtls": {"enabled": True}},
-            "vnetConfiguration": {"infrastructureSubnetId": vnet_id + "/subnets/snet-aca-infra", "internal": True},
+            "vnetConfiguration": {"infrastructureSubnetId": f"{vnet_id}/subnets/{ACA_SUBNET_NAME}", "internal": True},
             "workloadProfiles": [{"name": "Consumption", "workloadProfileType": "Consumption"}],
             "zoneRedundant": False}),
         res("Microsoft.Insights/diagnosticSettings",
@@ -2072,7 +2593,137 @@ def _wi_acr_admin_user(r):
 
 
 def _wi_acr_sku(r):
-    _after_of(r, "Microsoft.ContainerRegistry/registries")["sku"] = {"name": "Premium"}
+    _after_of(r, "Microsoft.ContainerRegistry/registries")["sku"] = {"name": "Basic"}
+
+
+def _wi_acr(r) -> dict:
+    return _after_of(r, "Microsoft.ContainerRegistry/registries")["properties"]
+
+
+def _wi_acr_public_access(r):
+    _wi_acr(r)["publicNetworkAccess"] = "Enabled"
+
+
+def _wi_acr_public_access_unset(r):
+    del _wi_acr(r)["publicNetworkAccess"]
+
+
+def _wi_acr_bypass(r):
+    _wi_acr(r)["networkRuleBypassOptions"] = "AzureServices"
+
+
+def _wi_acr_anonymous_pull(r):
+    _wi_acr(r)["anonymousPullEnabled"] = True
+
+
+def _wi_drop_type(r, rtype: str) -> None:
+    r["changes"] = [c for c in r["changes"] if (c.get("after") or {}).get("type") != rtype]
+
+
+def _wi_pe_removed(r):
+    _wi_drop_type(r, "Microsoft.Network/privateEndpoints")
+    _wi_drop_type(r, "Microsoft.Network/privateEndpoints/privateDnsZoneGroups")
+
+
+def _wi_pe(r) -> dict:
+    return _after_of(r, "Microsoft.Network/privateEndpoints")["properties"]
+
+
+def _wi_pe_other_target(r):
+    _wi_pe(r)["privateLinkServiceConnections"][0]["properties"]["privateLinkServiceId"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.ContainerRegistry/registries/acrother")
+
+
+def _wi_pe_other_group(r):
+    _wi_pe(r)["privateLinkServiceConnections"][0]["properties"]["groupIds"] = ["registry_data_westeurope"]
+
+
+def _wi_pe_manual_connection(r):
+    _wi_pe(r)["manualPrivateLinkServiceConnections"] = copy.deepcopy(_wi_pe(r)["privateLinkServiceConnections"])
+
+
+def _wi_pe_in_aca_subnet(r):
+    _wi_pe(r)["subnet"]["id"] = _wi_pe(r)["subnet"]["id"].replace(PE_SUBNET_NAME, ACA_SUBNET_NAME)
+
+
+def _wi_dns_unlinked(r):
+    _wi_drop_type(r, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+
+
+def _wi_dns_other_vnet(r):
+    _after_of(r, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")["properties"]["virtualNetwork"]["id"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.Network/virtualNetworks/vnet-other")
+
+
+def _wi_dns_registration(r):
+    _after_of(r, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")["properties"]["registrationEnabled"] = True
+
+
+def _wi_dns_zone_group_other_zone(r):
+    group = _after_of(r, "Microsoft.Network/privateEndpoints/privateDnsZoneGroups")["properties"]
+    group["privateDnsZoneConfigs"][0]["properties"]["privateDnsZoneId"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.Network/privateDnsZones/{PRIVATE_DNS_ZONE}")
+
+
+def _wi_dns_zone_regional(r):
+    _after_of(r, "Microsoft.Network/privateDnsZones")["location"] = _const("location")
+
+
+def _wi_pe_global(r):
+    _after_of(r, "Microsoft.Network/privateEndpoints")["location"] = "global"
+
+
+def _wi_nsg_add_outbound(r, name: str, destination: str, priority: int) -> None:
+    _after_of(r, "Microsoft.Network/networkSecurityGroups")["properties"]["securityRules"].append(
+        {"name": name, "properties": {"direction": "Outbound", "access": "Allow", "priority": priority,
+                                      "protocol": "Tcp", "sourceAddressPrefix": EXPECTED_MAIN_PARAMS["infraSubnetPrefix"],
+                                      "sourcePortRange": "*", "destinationAddressPrefix": destination,
+                                      "destinationPortRange": "443"}})
+
+
+def _wi_vnet_subnets(r) -> dict[str, dict]:
+    return {s["name"]: s for s in _after_of(r, "Microsoft.Network/virtualNetworks")["properties"]["subnets"]}
+
+
+def _wi_pe_rule_to(r, destination: str) -> None:
+    for rule in _after_of(r, "Microsoft.Network/networkSecurityGroups")["properties"]["securityRules"]:
+        if rule["name"] == "AllowAcrRegistryEndpointOutbound":
+            rule["properties"]["destinationAddressPrefix"] = destination
+
+
+def _wi_acr_export_enabled(r):
+    _wi_acr(r)["policies"]["exportPolicy"]["status"] = "enabled"
+
+
+def _wi_pe_ip_outside_subnet(r):
+    _wi_pe(r)["ipConfigurations"][0]["properties"]["privateIPAddress"] = "10.40.0.4"
+
+
+def _wi_pe_extra_ip_config(r):
+    _wi_pe(r)["ipConfigurations"].append({"name": "extra", "properties": {
+        "groupId": "registry", "memberName": "registry_data_westeurope", "privateIPAddress": "10.40.1.6"}})
+
+
+def _wi_pe_ip_configs_removed(r):
+    del _wi_pe(r)["ipConfigurations"]
+
+
+def _wi_pe_subnet_nsg_detached(r):
+    del _wi_vnet_subnets(r)[PE_SUBNET_NAME]["properties"]["networkSecurityGroup"]
+
+
+def _wi_pe_subnet_policies(r):
+    _wi_vnet_subnets(r)[PE_SUBNET_NAME]["properties"]["privateEndpointNetworkPolicies"] = "Disabled"
+
+
+def _wi_third_subnet(r):
+    _after_of(r, "Microsoft.Network/virtualNetworks")["properties"]["subnets"].append(
+        {"name": "snet-other", "properties": {"addressPrefix": "10.40.2.0/27"}})
+
+
+def _wi_env_on_pe_subnet(r):
+    cfg = _wi_env(r)["vnetConfiguration"]
+    cfg["infrastructureSubnetId"] = cfg["infrastructureSubnetId"].replace(ACA_SUBNET_NAME, PE_SUBNET_NAME)
 
 
 def _wi_law_local_auth(r):
@@ -2116,7 +2767,45 @@ WHAT_IF_NEGATIVES = {
     "env-dedicated-workload-profile": (_wi_dedicated_profile, r"workload profiles drifted: \['Consumption', 'D32'\]"),
     "env-log-analytics-destination": (_wi_log_analytics_destination, r"app logs configuration drifted"),
     "acr-admin-user-enabled": (_wi_acr_admin_user, r"registry admin user is enabled: True"),
-    "acr-sku-changed": (_wi_acr_sku, r"registry SKU drifted: \{'name': 'Premium'\}"),
+    "acr-sku-changed": (_wi_acr_sku, r"registry SKU drifted: \{'name': 'Basic'\}"),
+    # WI#17: the registry's only path is its private endpoint.
+    "acr-public-network-access": (_wi_acr_public_access, r"registry public network access is not disabled: [']Enabled[']"),
+    "acr-public-network-access-unset": (_wi_acr_public_access_unset,
+                                        r"registry public network access is not disabled: None"),
+    "acr-trusted-service-bypass": (_wi_acr_bypass, r"registry trusted-service bypass is not None: 'AzureServices'"),
+    "acr-anonymous-pull": (_wi_acr_anonymous_pull, r"registry anonymous pull is enabled"),
+    "pe-removed": (_wi_pe_removed, r"what-if inventory drifted: (?!.*'Microsoft.Network/privateEndpoints')"),
+    "pe-targets-other-registry": (_wi_pe_other_target, r"private endpoint does not target the registry: .*acrother"),
+    "pe-other-group-id": (_wi_pe_other_group, r"private endpoint groupIds drifted: \['registry_data_westeurope'\]"),
+    "pe-manual-connection": (_wi_pe_manual_connection, r"private endpoint connections drifted"),
+    "pe-in-aca-subnet": (_wi_pe_in_aca_subnet, r"private endpoint is not in the private-endpoint subnet: .*snet-aca-infra"),
+    "pe-global-location": (_wi_pe_global, r"resource placed outside swedencentral: .*privateEndpoints/.* location=global"),
+    "dns-zone-unlinked": (_wi_dns_unlinked, r"what-if inventory drifted"),
+    "dns-zone-linked-to-other-vnet": (_wi_dns_other_vnet, r"private DNS zone is not linked to the PoC VNet: .*vnet-other"),
+    "dns-auto-registration": (_wi_dns_registration, r"private DNS zone link drifted: registrationEnabled=True"),
+    "dns-zone-group-other-zone": (_wi_dns_zone_group_other_zone, r"private DNS zone group drifted: .*rg-other"),
+    "dns-zone-in-region": (_wi_dns_zone_regional, r"resource placed outside global: .*privateDnsZones/.* location=swedencentral"),
+    "nsg-acr-service-tag-readded": (lambda r: _wi_nsg_add_outbound(r, "AllowPlatformAcrPullOutbound",
+                                                                   "AzureContainerRegistry.SwedenCentral", 240),
+                                    r"Outbound rules drifted: .*'AllowPlatformAcrPullOutbound'"),
+    "nsg-storage-service-tag-added": (lambda r: _wi_nsg_add_outbound(r, "AllowStorageOutbound", "Storage.SwedenCentral", 250),
+                                      r"Outbound rules drifted: .*'AllowStorageOutbound'"),
+    "nsg-pe-rule-whole-vnet": (lambda r: _wi_pe_rule_to(r, EXPECTED_MAIN_PARAMS["vnetAddressPrefix"]),
+                               r"Outbound AllowAcrRegistryEndpointOutbound: .*'10\.40\.0\.0/16'"),
+    "nsg-pe-rule-whole-pe-subnet": (lambda r: _wi_pe_rule_to(r, EXPECTED_MAIN_PARAMS["privateEndpointSubnetPrefix"]),
+                                    r"Outbound AllowAcrRegistryEndpointOutbound: .*'10\.40\.1\.0/27'"),
+    "nsg-extra-endpoint-ip-rule": (lambda r: _wi_nsg_add_outbound(r, "AllowAcrExtraEndpointOutbound", "10.40.1.6", 152),
+                                   r"Outbound rules drifted: .*'AllowAcrExtraEndpointOutbound'"),
+    "acr-export-enabled": (_wi_acr_export_enabled, r"registry export policy is not disabled: .enabled."),
+    "pe-ip-outside-subnet": (_wi_pe_ip_outside_subnet, r"private endpoint IP configurations drifted: .*'10\.40\.0\.4'"),
+    "pe-extra-ip-config": (_wi_pe_extra_ip_config, r"private endpoint IP configurations drifted: .*'10\.40\.1\.6'"),
+    "pe-ip-configs-removed": (_wi_pe_ip_configs_removed, r"private endpoint IP configurations drifted: \[\]"),
+    "pe-subnet-nsg-detached": (_wi_pe_subnet_nsg_detached, r"subnet snet-private-endpoints is not bound to the NSG"),
+    "pe-subnet-policies-disabled": (_wi_pe_subnet_policies,
+                                    r"private-endpoint subnet network policies drifted: [']Disabled[']"),
+    "third-subnet": (_wi_third_subnet, r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-other'\]"),
+    "env-on-private-endpoint-subnet": (_wi_env_on_pe_subnet,
+                                       r"environment subnet is not the pinned subnet: .*snet-private-endpoints"),
     "law-local-auth-enabled": (_wi_law_local_auth, r"workspace local auth is not disabled"),
     "system-assigned-identity": (_wi_system_assigned_identity, r"resource carries a managed identity block"),
     "env-foreign-subnet": (_wi_foreign_subnet, r"environment subnet is not the pinned subnet: .*vnet-other"),
@@ -2135,6 +2824,17 @@ def test_what_if_contract_accepts_both_deployment_states(state):
         result = _as_deployed(result, change_type=state.split("-", 1)[1])
         assert any(c["changeType"] == "Ignore" and c["after"] is None for c in result["changes"])
     _check_what_if(result, _FAKE_SUB)
+
+
+def test_what_if_contract_selects_subnets_by_name():
+    """A read-back may list the subnets in another order: the what-if contract selects the ACA
+    and private-endpoint subnets by name, so reversed order still passes (the tree check pins
+    the declared order)."""
+    for result in (_synthetic_what_if(), _as_deployed(_synthetic_what_if())):
+        _after_of(result, "Microsoft.Network/virtualNetworks")["properties"]["subnets"].reverse()
+        assert [s["name"] for s in _after_of(result, "Microsoft.Network/virtualNetworks")["properties"]["subnets"]] == [
+            PE_SUBNET_NAME, ACA_SUBNET_NAME]
+        _check_what_if(result, _FAKE_SUB)
 
 
 @pytest.mark.parametrize("state", ["first-deploy", "deployed"])

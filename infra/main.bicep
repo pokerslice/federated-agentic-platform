@@ -19,6 +19,16 @@ param vnetAddressPrefix string = '10.40.0.0/16'
 @description('ACA infrastructure subnet (workload-profiles environments need at least a /27).')
 param infraSubnetPrefix string = '10.40.0.0/24'
 
+@description('Private-endpoint subnet (the registry\'s private endpoint; WI#17).')
+param privateEndpointSubnetPrefix string = '10.40.1.0/27'
+
+// The registry private endpoint's two static IPs (login server, regional data endpoint),
+// derived from the private-endpoint prefix in this one place, so they always sit inside it.
+// cidrHost index 3/4 = the 4th/5th host, the first two Azure leaves free after its four
+// reserved addresses. The NSG allows task traffic to exactly these two addresses.
+var registryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 3)
+var registryDataEndpointIp = cidrHost(privateEndpointSubnetPrefix, 4)
+
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   name: resourceGroupName
   location: location
@@ -45,6 +55,10 @@ module network 'modules/network.bicep' = {
     subnetName: 'snet-aca-infra'
     vnetAddressPrefix: vnetAddressPrefix
     infraSubnetPrefix: infraSubnetPrefix
+    privateEndpointSubnetName: 'snet-private-endpoints'
+    privateEndpointSubnetPrefix: privateEndpointSubnetPrefix
+    registryEndpointIp: registryEndpointIp
+    registryDataEndpointIp: registryDataEndpointIp
   }
 }
 
@@ -69,6 +83,10 @@ module acr 'modules/acr.bicep' = {
       sandboxPullIdentityName
       gatewayIdentityName
     ]
+    privateEndpointSubnetId: network.outputs.privateEndpointSubnetId
+    registryEndpointIp: registryEndpointIp
+    registryDataEndpointIp: registryDataEndpointIp
+    vnetId: network.outputs.vnetId
   }
   // The registry module looks the identities up by name, so order it explicitly.
   dependsOn: [

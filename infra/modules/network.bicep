@@ -1,23 +1,33 @@
-// VNet + the ACA infrastructure subnet + its NSG (R-EGRESS-GATEWAY, SAD §6).
+// VNet + the ACA infrastructure subnet + the private-endpoint subnet + the one NSG
+// on both (R-EGRESS-GATEWAY, SAD §6).
 //
 // Egress model: DenyAllOutbound @4096 overrides Azure's default AllowVnetOutBound /
-// AllowInternetOutBound, and egress is limited to the gateway path PLUS the ACA
-// platform service tags below. The gateway path is intra-subnet: a sandbox job
-// reaches the internal-only gateway app through the environment's internal load
-// balancer, which lives in this same subnet.
+// AllowInternetOutBound, and egress is limited to the gateway path, the registry's
+// private endpoint, PLUS the ACA platform service tags below. The gateway path is
+// intra-subnet: a sandbox job reaches the internal-only gateway app through the
+// environment's internal load balancer, which lives in this same subnet.
+//
+// Image pulls (WI#17) go to the registry's private endpoint, on 443 only, and only to
+// its two static IPs (login server, regional data endpoint), not to the whole
+// private-endpoint subnet: a private endpoint someone creates in that subnet outside
+// this template (to any target, in any tenant) stays unreachable. Outbound rules
+// leave the ACA subnet; Inbound rules apply at the private-endpoint subnet, which
+// enforces NSGs because its private-endpoint network policies are Enabled. No
+// AzureContainerRegistry or Storage service tag is allowed: either would open every
+// tenant's registries or storage accounts in the region to task code.
 //
 // The remaining Allow rules are Azure Container Apps platform dependencies for a
 // workload-profiles environment (AzureActiveDirectory, AzureMonitor,
-// AzureFrontDoor.FirstParty, MicrosoftContainerRegistry, AzureContainerRegistry.<region>,
-// Azure DNS 168.63.129.16). They apply at subnet scope, so task code in a sandbox
-// can reach them too, and they are tenant-wide tags: each is an exfiltration
-// channel (e.g. ingestion into an attacker-owned App Insights resource, a push to
-// an attacker's registry, DNS tunnelling). This NSG alone therefore does NOT give
-// R-EGRESS-GATEWAY's gateway-only property on ACA. docs/poc-design.md ("Azure
-// runtime", residual risks) records the operator decision: Azure Firewall + UDR +
-// FQDN rules + DNS security policy (WI#16), before WI#13 runs any ACA job.
+// AzureFrontDoor.FirstParty, MicrosoftContainerRegistry, Azure DNS 168.63.129.16).
+// They apply at subnet scope, so task code in a sandbox can reach them too, and
+// they are tenant-wide tags: each is an exfiltration channel (e.g. ingestion into
+// an attacker-owned App Insights resource, DNS tunnelling). This NSG alone
+// therefore does NOT give R-EGRESS-GATEWAY's gateway-only property on ACA.
+// docs/poc-design.md ("Azure runtime", residual risks) records the operator
+// decision: Azure Firewall + UDR + FQDN rules + DNS security policy (WI#16), before
+// WI#13 runs any ACA job.
 
-import { serviceTagRegion, location, tags } from '../constants.bicep'
+import { location, tags } from '../constants.bicep'
 
 @description('Virtual network name.')
 param vnetName string
@@ -33,6 +43,18 @@ param vnetAddressPrefix string
 
 @description('ACA infrastructure subnet prefix (workload-profiles environments need at least a /27).')
 param infraSubnetPrefix string
+
+@description('Private-endpoint subnet name (the registry\'s private endpoint).')
+param privateEndpointSubnetName string
+
+@description('Private-endpoint subnet prefix.')
+param privateEndpointSubnetPrefix string
+
+@description('Static IP of the registry private endpoint\'s login-server member (inside privateEndpointSubnetPrefix).')
+param registryEndpointIp string
+
+@description('Static IP of the registry private endpoint\'s regional data-endpoint member (inside privateEndpointSubnetPrefix).')
+param registryDataEndpointIp string
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: nsgName
@@ -70,6 +92,34 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
         }
       }
       {
+        name: 'AllowAcrRegistryEndpointInbound'
+        properties: {
+          description: 'Image pulls: ACA subnet -> registry private endpoint login-server IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 120
+          protocol: 'Tcp'
+          sourceAddressPrefix: infraSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowAcrDataEndpointInbound'
+        properties: {
+          description: 'Image pulls: ACA subnet -> registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 121
+          protocol: 'Tcp'
+          sourceAddressPrefix: infraSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryDataEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
         name: 'DenyAllInbound'
         properties: {
           description: 'Default-deny inbound; overrides the AllowVnetInBound default.'
@@ -96,6 +146,35 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           sourcePortRange: '*'
           destinationAddressPrefix: infraSubnetPrefix
           destinationPortRange: '*'
+        }
+      }
+      // ---- Outbound: image pulls via the registry's private endpoint ----
+      {
+        name: 'AllowAcrRegistryEndpointOutbound'
+        properties: {
+          description: 'Image pulls: ACA subnet -> registry private endpoint login-server IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 150
+          protocol: 'Tcp'
+          sourceAddressPrefix: infraSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowAcrDataEndpointOutbound'
+        properties: {
+          description: 'Image pulls: ACA subnet -> registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 151
+          protocol: 'Tcp'
+          sourceAddressPrefix: infraSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryDataEndpointIp
+          destinationPortRange: '443'
         }
       }
       // ---- Outbound: ACA platform dependencies (not workload routes) ----
@@ -169,20 +248,6 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '443'
         }
       }
-      {
-        name: 'AllowPlatformAcrPullOutbound'
-        properties: {
-          description: 'ACA platform: pull sandbox/gateway images from the in-region ACR (managed identity).'
-          direction: 'Outbound'
-          access: 'Allow'
-          priority: 240
-          protocol: 'Tcp'
-          sourceAddressPrefix: infraSubnetPrefix
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'AzureContainerRegistry.${serviceTagRegion}'
-          destinationPortRange: '443'
-        }
-      }
       // ---- Outbound: default deny ---------------------------------------
       {
         name: 'DenyAllOutbound'
@@ -230,6 +295,17 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
           ]
         }
       }
+      {
+        // No delegation; NSG and route policies apply to the private endpoints in it.
+        name: privateEndpointSubnetName
+        properties: {
+          addressPrefix: privateEndpointSubnetPrefix
+          networkSecurityGroup: {
+            id: nsg.id
+          }
+          privateEndpointNetworkPolicies: 'Enabled'
+        }
+      }
     ]
   }
 }
@@ -237,3 +313,4 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
 output vnetId string = vnet.id
 output nsgId string = nsg.id
 output infraSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, subnetName)
+output privateEndpointSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, privateEndpointSubnetName)
