@@ -712,7 +712,8 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   `MicrosoftContainerRegistry`, Azure DNS at `168.63.129.16`) are reachable from task code
   in a sandbox too. They are tenant-wide service tags, so each is an exfiltration channel:
   for example ingestion into an attacker-owned App Insights resource, or DNS tunnelling.
-  **The templates alone do not deliver gateway-only egress on ACA.**
+  **The templates alone do not deliver gateway-only egress on ACA.** The WI#19 decision
+  record below sets out how WI#16 separates the platform's needs from task code.
 - **ACR data path: closed in the templates; unproven until WI#13 deploys.** The Basic registry served image layers from blob
   storage, which the `AzureContainerRegistry` tag most likely did not cover, so pulls would
   have failed, and a `Storage.SwedenCentral` rule would have opened every storage account in
@@ -741,7 +742,8 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     firewall, `0.0.0.0/0` included, or ACA-to-endpoint pulls hairpin through the firewall.
   - ACR: Premium with a private endpoint and public network access disabled (board
     WI#17, done). It replaced the Basic registry and its public endpoint.
-  - WI#13 must not run ACA jobs before both WI#16 and WI#17 have landed.
+  - WI#13 must not run ACA jobs before both WI#16 and WI#17 have landed. The WI#19
+    decision record proposes one exception, the probe job, for operator decision.
 - **Registry cost and deployment.** Premium costs about USD 50 a month (Basic was about
   USD 5), plus about USD 7 a month for the private endpoint and its traffic, and under
   USD 1 for the private DNS zone. Nothing is deployed by this change. Deployment stays
@@ -806,6 +808,429 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   for the rest of the day. That is a pre-existing design choice, not pinned as a security
   property here.
 
+### Decision record: platform egress vs task-code egress (WI#19)
+
+Spike, 2026-10-10. This is desk research only. No Azure resources were created, and
+nothing here has been observed on a deployment. The spike asks whether the firewall in
+WI#16 can avoid allowing tenant-wide endpoints (Entra ID, registries, Azure Monitor) that
+task code could also reach.
+
+Sources are listed at the end of this section, all retrieved 2026-10-10. Each claim is
+marked in one of three ways:
+- **[S*n*]**: the cited source states it;
+- **(inference)**: it is reasoning from those sources;
+- **(unverified)**: no fetched source settles it, and a named acceptance check must.
+
+Until WI#16 lands, the *Egress (subnet NSG)* table above and *Technology choices* below
+describe what is built today, not this recommendation.
+
+**Finding: inside one environment, the subnet is the only documented boundary.**
+- A workload profiles environment's subnet "hosts infrastructure components and user app
+  containers" [S5].
+- On the Consumption profile one subnet IP is shared by up to about ten replicas; on a
+  Dedicated profile each node has one IP [S5].
+- The platform dependencies that ACA lists for a firewall are required from that subnet
+  [S1][S3].
+- Azure Firewall matches on source address and, for application rules, on SNI [S7].
+- The docs give no stable way to tell platform flows from app flows inside one subnet.
+  So a firewall rule cannot reliably let the platform reach an endpoint while denying task
+  code in the same environment (inference).
+
+Separation has to come from topology (different subnets) or from removing the platform's
+need for the endpoint.
+
+**Answers to the spike's questions.**
+
+- **(a) Which platform flows leave from the customer subnet.**
+  - **Always** (with a UDR to a firewall, ACA requires them in all scenarios [S1]):
+    - `mcr.microsoft.com` and `*.data.mcr.microsoft.com` (system images);
+    - `packages.aks.azure.com` and `acs-mirror.azureedge.net` (Kubernetes and CNI binaries).
+
+    "No MCR at runtime" is therefore not available.
+  - **Only with the matching feature:**
+    - managed identity: Entra ID (`login.microsoftonline.com`, `*.login.microsoftonline.com`,
+      `*.login.microsoft.com`) and `*.identity.azure.net` [S1];
+    - a public ACR: the registry, `*.blob.core.windows.net` and `login.microsoft.com` [S1];
+    - Azure Monitor, "only when you're using Azure Monitor" [S3].
+  - **Azure DNS** (`168.63.129.16`) is used as well. NSGs do not filter it unless a rule
+    targets the `AzurePlatformDNS` tag, and the Consumption profile must be allowed to
+    reach it [S3][S4].
+  - **AKS-only names.** The underlying AKS list adds `*.hcp.<location>.azmk8s.io` and
+    `management.azure.com` [S6]. ACA's own firewall list includes neither, but ACA requires
+    that `*.hcp.<location>.azmk8s.io` stays resolvable [S4].
+  - **Dapr and KEDA.** This PoC uses neither: jobs are started manually and have no scale
+    rules. The fetched sources list no firewall requirement for either.
+  - **Not settled by the docs (unverified):**
+    - whether the `azure-monitor` log destination (our diagnostic setting) ships logs from
+      the subnet or from the platform side;
+    - whether the platform needs any AKS-only name through the firewall.
+
+    The rollout below settles both.
+- **(b) A separate environment for the sandbox jobs.** Yes.
+  - Each environment needs its own dedicated, delegated subnet, minimum /27 [S5]. So
+    sandbox jobs in their own environment have their own source range, and their firewall
+    rule collection can differ from the gateway's.
+  - The jobs reach the internal gateway app at the gateway environment's static IP.
+  - That traffic stays in the VNet: the system route for the VNet range is more specific
+    than `0.0.0.0/0` (inference). It never passes the firewall.
+  - Names resolve through a private zone named after the gateway environment's default
+    domain [S4].
+  - The residual that the intra-subnet rule reaches the gateway app's replicas goes away.
+    The sandbox-to-sandbox half of that residual stays (see the residuals below).
+- **(c) Entra egress for a job without a managed identity.**
+  - Not for the identity itself: the app identity endpoint (`IDENTITY_ENDPOINT`) is
+    defined for apps that have a managed identity [S8].
+  - **Image pull is the catch.** Pulling from our private registry with
+    `id-lf-sandbox-pull` keeps the token away from task code, because its lifecycle is
+    `None` [S8]. But the pull still needs Entra from the subnet: ACA lists
+    `login.microsoft.com` for the registry scenario [S1].
+  - The sandbox subnet only becomes Entra-free if its images are pulled without
+    authentication. ACR supports that with anonymous pull (Standard and Premium,
+    registry-wide, covering every repository) [S9]. See the operator question below.
+- **(d) What the DNS allowlist must contain.** See the DNS resolver policy below. Its
+  shape comes from four properties of Azure DNS resolver policy, formerly "DNS security
+  policy" [S10]:
+  - A rule covers the whole subtree: "if contoso.com is allowed … sub.contoso.com is
+    allowed".
+  - CNAME chains are chased.
+  - One VNet can link only one policy, and that policy applies to every resource in the
+    VNet.
+  - `Block` and `Alert` both log; `Alert` also permits the query.
+
+**Endpoint classes, and why tenant-wide ones matter.**
+
+- **Microsoft-operated content endpoints:** `mcr.microsoft.com`, `*.data.mcr.microsoft.com`,
+  `packages.aks.azure.com` and `acs-mirror.azureedge.net`.
+  - They serve read-only Microsoft content (inference).
+  - Two things remain open (unverified):
+    - **Domain fronting.** Front Door has blocked SNI/Host mismatches (HTTP 421) on
+      customer resources since November 2022, with enforcement rolling out from
+      22 January 2024 [S11]. Whether the first-party front ends that serve MCR, and the
+      edge behind `acs-mirror.azureedge.net` (a namespace customers can create names in),
+      enforce the same thing is not documented. Nothing fetched covers
+      `packages.aks.azure.com` either.
+    - **Whether those two binary hosts sit inside the NSG tags.**
+  - Treatment: both subnets allow them, as an accepted residual, provided WI#13's
+    fronting tests pass. If the observation phase shows the platform does not use
+    `packages.aks.azure.com` or `acs-mirror.azureedge.net`, they are dropped.
+- **Entra ID:** `login.microsoftonline.com`, `login.microsoft.com`, their `*.` forms, and
+  `*.identity.azure.net`.
+  - It serves every tenant (inference). So task code can authenticate against an attacker's
+    tenant and leak data through what that tenant records.
+  - No SKU in the feature table offers tenant-restriction header injection [S7]. Path
+    restriction to our tenant would need Premium URL filtering; URL filtering and TLS
+    inspection are both Premium-only [S7], and filtering an HTTPS path presumably needs
+    the TLS session opened (inference). Platform components would then have to trust the firewall's CA
+    (inference).
+  - Treatment: gateway subnet only. The sandbox subnet gets it only under option S1.
+- **Wildcards over names customers can create:** `*.blob.core.windows.net`, `*.azurecr.io`,
+  `*.in.applicationinsights.azure.com`, `*.ods.opinsights.azure.com`,
+  `*.ingest.monitor.azure.com`, `*.hcp.<location>.azmk8s.io`, `*.servicebus.windows.net`.
+  - An attacker creates a resource that matches the wildcard.
+  - Treatment: never allowed through the firewall, from either subnet.
+    `*.blob.core.windows.net` is not needed, because image layers come through the
+    registry's private endpoint (data endpoint, WI#17).
+  - If Azure Monitor turns out to need subnet egress, use an Azure Monitor Private Link
+    Scope, with ingestion and query access modes both `PrivateOnly` and its endpoint IPs
+    pinned in the NSG. Never use these wildcards. (The scope and its access modes are not
+    in the fetched sources; check them when they are needed.)
+
+**Recommended topology (changes WI#16's scope).**
+
+- **Two internal workload profiles environments in the one VNet.**
+  - The existing `cae-lf-agent-poc` on `snet-aca-infra` becomes the gateway's environment.
+  - A new `cae-lf-sandbox` runs only the sandbox jobs. It uses the Consumption profile, is
+    internal, has mTLS on and gets the same diagnostic setting.
+  - It sits on a new delegated subnet `snet-aca-sandbox`, proposed as 10.40.2.0/26: 50
+    IPs, about 250 Consumption replicas per the source's table [S5].
+- **Azure Firewall Basic**, if the WI#13 fronting tests pass.
+  - It has SNI-based application FQDN rules. It has no DNS proxy and no network-level FQDN
+    rules, and its threat intelligence only alerts [S7].
+  - `AzureFirewallSubnet` and `AzureFirewallManagementSubnet` (both /26) are proposed as
+    10.40.3.0/26 and 10.40.3.64/26.
+  - The VNet's DNS policy also governs the firewall's own lookups (inference). The
+    observation phase must cover what the firewall itself resolves.
+- **Route tables.** Both ACA subnets send `0.0.0.0/0` to the firewall's private IP, with
+  gateway route propagation off [S2]. The WI#17 rule still holds: no route wider than /32 may
+  cover the registry endpoints.
+- **One NSG per subnet.** The current NSG's rules are written per prefix, and the new
+  subnets must not inherit each other's allowances.
+  - **Sandbox NSG, outbound:**
+    - its own subnet, any port (ACA requires it [S3]);
+    - the gateway environment's static IP as a /32 on TCP 443;
+    - the sandbox registry endpoint's two IPs on 443;
+    - `MicrosoftContainerRegistry` and `AzureFrontDoor.FirstParty` on 443;
+    - `168.63.129.16` on 53 only (not any port). Whether NSGs govern `168.63.129.16` on
+      other ports, or `169.254.169.254`, from an ACA container is unverified; the
+      host-local check below settles it;
+    - `DenyAllOutbound`.
+
+    It has **no** `AzureActiveDirectory`, `AzureMonitor`, `Internet` or `AzureCloud` rule.
+    Under S1, `AzureActiveDirectory` comes back.
+
+    The two tag rules are **load-bearing**: the NSG checks the real destination IP before
+    the UDR hands the flow to the firewall (inference: NSG rules apply before the next
+    hop). That limits SNI tricks to those ranges. The
+    rules are pinned exactly. If a platform host turns out to be outside both tags, the
+    narrowest specific tag is added under review, never `Internet`.
+  - **Sandbox NSG, inbound:** its own subnet, `AzureLoadBalancer` probes, `DenyAllInbound`.
+  - **Gateway NSG:** today's rules, plus inbound from `snet-aca-sandbox` to the gateway
+    environment's static IP /32 on TCP 443. Load-balancer address translation may mean the
+    NSG sees a node address rather than the static IP (unverified). The first deploy's flow
+    logs show which destination each NSG actually sees, and the /32 is pinned where it
+    matches. If it matches only at the source, this rule becomes `snet-aca-sandbox` to
+    `snet-aca-infra` on TCP 443.
+  - **Private-endpoint subnet NSG (its own):** inbound from `snet-aca-infra` to .4/.5 on
+    443, and from `snet-aca-sandbox` to the sandbox registry's .6/.7 on 443. Nothing else.
+  - **Pinning the static IP.** `main.bicep` already outputs
+    `containerAppsEnvironmentStaticIp`, so a second deployment pass can pin it. Until that
+    pass runs, two things hold: the tree contract pins that the gateway environment hosts
+    exactly one app with ingress (the gateway), and the sandbox rule may target the gateway
+    prefix. That pin sees templates only; apps created outside them fall under the
+    existing Azure Policy residual. Task dispatch is gated on the /32 pass (see the
+    rollout).
+- **Firewall rule collections.** Application rules only, HTTPS 443, one set per source
+  subnet. Each gateway collection takes the source `snet-aca-infra`.
+
+  | Collection | Source | Allowed FQDNs |
+  |---|---|---|
+  | `sandbox-platform` | `snet-aca-sandbox` | `mcr.microsoft.com`, `*.data.mcr.microsoft.com`, `packages.aks.azure.com`, `acs-mirror.azureedge.net` |
+  | `sandbox-entra` (option S1 only) | `snet-aca-sandbox` | `login.microsoft.com`, `login.microsoftonline.com`, `*.login.microsoftonline.com`, `*.login.microsoft.com`, `*.identity.azure.net` |
+  | `gateway-platform` | `snet-aca-infra` | the four `sandbox-platform` FQDNs plus the five Entra FQDNs |
+  | `gateway-upstreams` | `snet-aca-infra` | empty today |
+
+  - The gateway needs the Entra FQDNs for its managed identity: its own image pull and its
+    upstream credentials.
+  - `gateway-upstreams` is empty because the catalogued MCP servers run inside the gateway
+    container over stdio.
+  - A final **deny-all** application rule collection at the lowest priority overrides any
+    built-in default allowances; the effective rule set is read back after deployment.
+    (Such built-in infrastructure allowances are not in the fetched sources; the explicit
+    deny is cheap insurance.)
+  - No network rules.
+  - No subnet needs `management.azure.com`, because WI#13's adapter (`az containerapp
+    job start/show`) is planned to run on the operator's machine, outside the VNet, and
+    to call ARM from there. If the adapter moves into the gateway, `gateway-platform`
+    gains `management.azure.com`, under review.
+- **DNS resolver policy linked to the VNet.** A VNet takes only one policy, so both
+  environments share it.
+  - Priority 100, **Allow**: exact names, plus subtrees that we or Microsoft control and
+    that no customer can create names in:
+    - `mcr.microsoft.com`, `packages.aks.azure.com`, `acs-mirror.azureedge.net`;
+    - `login.microsoftonline.com`, `login.microsoft.com`, `identity.azure.net`;
+    - each registry's login and data names (`<registry>.azurecr.io`,
+      `<registry>.swedencentral.data.azurecr.io`), and `privatelink.azurecr.io`;
+    - the gateway environment's default domain;
+    - the exact `hcp` names the platform is seen to resolve. Never the
+      `hcp.swedencentral.azmk8s.io` parent: attackers can create AKS clusters under it,
+      so whether names there exist, and what they resolve to, is a channel *into* the
+      sandbox;
+    - the exact CNAME-target names seen for the entries above. Never their parents. Each
+      target's zone is reviewed: a target inside a customer-nameable zone
+      (`trafficmanager.net`, `azurefd.net`) could be taken over if Microsoft retires the
+      name.
+  - **Stated exception: `privatelink.azurecr.io`.** Every registry has a public name under
+    it, so it breaks the parent rule below. It is safe only because the private zone
+    linked to the VNet answers for the whole subtree. The VNet link's resolution policy is
+    pinned to the default (no fallback to internet resolution).
+  - Priority 65000, **Block**: `.` (everything else).
+  - **Parent rule.** Subtree matching makes every entry a whole subtree, so no entry may be
+    a name, or a parent of names, that others can register or point. That rules out
+    `azurecr.io`, `azureedge.net`, `azurefd.net`, `trafficmanager.net`,
+    `cloudapp.azure.com`, `azurewebsites.net`, `core.windows.net`, `azmk8s.io`, and
+    third-party CDN zones (`edgekey.net`, `akamaiedge.net`, `cloudfront.net`, `fastly.net`).
+    A Traffic Manager or CDN name can be CNAMEd to an attacker's zone.
+  - **No external upstream on the shared policy.** Any non-Microsoft zone's authoritative
+    servers would receive the sandbox's queries for that subtree (inference). Before the
+    first `gateway-upstreams` entry, the gateway moves to its own VNet (peered) with its
+    own policy. This is decided before that upstream's catalogue PR.
+  - The policy's logs go to the workspace through a diagnostic setting.
+- **Rollout: Block from the first deployment, and never Alert while jobs can run.**
+  - `.` is set to **Block** from the first deployment. `Alert` permits queries [S10], so an
+    Alert window would leave DNS open to every image that runs during it.
+  - The platform's real needs come from the Block log (`Block` logs the action [S10]) and
+    from the firewall deny log. They are gathered with a dedicated **probe job**: a minimal
+    image pinned by digest, with no agent code and no lookups of its own. WI#16 deploys it
+    as the one named exception to "WI#13 must not run ACA jobs before WI#16 and WI#17
+    have landed".
+  - Observe for at least 24 hours. Include the gateway app's start and a revision, a
+    scale-up from zero after idle, and whatever periodic platform activity occurs.
+  - Observation sources: the DNS Block log, the firewall deny log and the
+    `snet-aca-sandbox` flow logs. The flow logs show flows the NSG drops, for example
+    Entra or Azure Monitor if the platform needs them, which neither of the other logs
+    sees.
+  - The probe image is a digest-pinned MCR image. The platform can already pull it, and the
+    private registries accept no pushes until WI#13 chooses a push path. Private-registry
+    pulls, the gateway app's start and revision, and the Entra flows can only be observed
+    at WI#13's first deploy, so the logs get a second review then.
+  - The probe job has no identity block. It is the only job definition WI#16 deploys, and
+    its image digest is pinned in the tree contract.
+  - Review every name added to the VNet-wide policy individually, whichever subnet asked
+    for it. A name in one of the never-allowed classes is a new operator decision, not a
+    quiet widening.
+  - WI#13 gates task (non-probe) job dispatch on three things:
+    - a read-back showing `.` is `Block`;
+    - a read-back showing the static-IP /32 pass has run;
+    - the acceptance checks below having passed, or a recorded operator acceptance of the
+      ones that did not.
+  - The break-glass path is a targeted, reviewed Allow, never `.` set back to Alert.
+
+**Operator question: how sandbox jobs pull their image.** This decides whether the Entra
+residual can be removed from the sandbox subnet.
+
+| Option | Sandbox subnet needs Entra? | Cost | Trade-off |
+|---|---|---|---|
+| **S2 (recommended):** a second Premium registry for sandbox images only, anonymous pull on it alone; jobs have **no identity block at all** | **No** | about USD 57/month (Premium plus endpoint) | Task code can pull every image in it. Only images every task may read go there, never gateway or MCP-server images. |
+| S1: keep the one registry with managed identity pull (`id-lf-sandbox-pull`, lifecycle `None`) | **Yes** (`sandbox-entra` and `AzureActiveDirectory` stay) | none | Task code can authenticate to any tenant: the residual this spike was opened for. |
+| S3: anonymous pull on the existing registry | No | none | Anonymous pull is registry-wide [S9], so task code also reads the gateway image and anything pushed later. |
+
+The S2 registry details:
+- **Settings.** It carries WI#17's pins and push-path rules: public network access
+  disabled, trusted-service bypass `None`, export policy disabled, admin user off, no cache
+  rules or credential sets, **no tokens or scope maps**. ACR tokens authenticate by
+  password without Entra, and its endpoint is reachable from task code, so a token with
+  push rights would let one task poison the images later tasks run.
+- **Images.** Sandbox images are referenced by digest.
+- **Endpoint.** Its private endpoint uses static IPs, for example 10.40.1.6/.7
+  (`cidrHost` indexes 5 and 6 of the private-endpoint prefix).
+- **Feasibility is unverified.** The docs do not say how anonymous pull behaves through a
+  private endpoint with public access disabled [S9]. WI#13's first deploy must show a real
+  anonymous pull through the endpoint, and a refused pull of the gateway image from the
+  sandbox subnet.
+- **Fallback.** If anonymous pull does not work, fall back to S1 with the operator's
+  explicit acceptance of the Entra residual. Never enable public network access.
+
+**Acceptance checks this record adds** (WI#16 deploys the probe job; WI#13 runs the checks
+from inside a running sandbox job):
+
+- **DNS: does blocking happen before recursion?** Use an operator-owned canary zone whose
+  authoritative server logs queries. A check passes only with positive proof that the
+  control saw the probe; without that it is inconclusive, never a pass:
+  - `<nonce1>.canary.example` over UDP and over TCP 53, and `<nonce2>.c.canary.example`
+    (the zone has `*.c CNAME mcr.microsoft.com`). Each must get no answer, must appear in
+    the policy's Block log, and must leave no entry in the canary server's log.
+  - A TLS ClientHello with SNI `<nonce3>.canary.example`, sent on TCP 443 to an address
+    inside `MicrosoftContainerRegistry` or `AzureFrontDoor.FirstParty`. Only those
+    addresses get past the NSG to the firewall. The firewall log must name `<nonce3>`, and
+    the canary log must have no entry; this tests whether the firewall looks up names it
+    is handed.
+  - No Host-header probe: there is no HTTP rule, Basic does not terminate TLS, and the NSG
+    drops port 80.
+- **SNI and fronting:**
+  - SNI `mcr.microsoft.com` sent to an address inside `AzureFrontDoor.FirstParty` that is
+    not MCR. The NSG lets this reach the firewall. It must not reach the non-MCR service:
+    either the firewall denies and logs it, or genuine MCR answers it (checked by
+    certificate and content).
+  - An allowed SNI with the Host header of an operator-owned Front Door endpoint, sent to a
+    real MCR edge address. It must be refused (421 or failure). Repeat for
+    `packages.aks.azure.com`. For `acs-mirror.azureedge.net`, use an operator-owned
+    endpoint on the same `azureedge.net` edge class; if none can be made, the host stays
+    unverified and is dropped unless the observation shows the platform needs it.
+- **Host-local endpoints:** an IMDS token request (`169.254.169.254`) and a wireserver GET
+  (`168.63.129.16` on 80 and 32526) must both fail.
+- **Evidence:** VNet flow logs on `snet-aca-sandbox` show NSG-dropped attempts, for
+  example a raw connection to an arbitrary internet IP. The firewall log shows the attempts
+  that reach the firewall.
+
+**If a check fails:**
+- **DNS checks leak.** Either the operator explicitly accepts DNS tunnelling, or the design
+  changes. One candidate is a DNS Private Resolver forwarding ruleset that sends `.` to a
+  sinkhole, which acts before recursion by construction; its fit with the Consumption
+  profile's need for Azure DNS has to be checked.
+- **Host-local or evidence checks fail** (IMDS or wireserver answers; NSG drops are not
+  visible in the flow logs). This is a blocker for WI#13's task dispatch until there is a
+  design change or an explicit operator acceptance.
+- **SNI or fronting checks succeed.** Either the operator explicitly accepts the risk, or
+  the design changes. TLS inspection is not a drop-in fix: the sandbox collection's traffic
+  is the platform's own pulls (inference).
+
+**Evidence and attribution.**
+- Attempts the NSG drops never reach the firewall (inference: NSG rules apply before the
+  UDR next hop). They are visible only in VNet flow logs,
+  which WI#16 therefore adds for `snet-aca-sandbox`.
+- A source IP is shared by up to about ten replicas [S5], and presumably with platform
+  components too (inference, per the finding above). So a deny
+  record maps to a candidate set of tasks (source IP plus time window), not to one task id.
+  WI#13's acceptance runs one job at a time, so the mapping is unambiguous between tasks.
+  Platform-caused denies are separated using the probe job's baseline.
+- Task code can generate DNS, firewall and flow log entries at will. They go to a workspace
+  with a 1 GB/day cap, so one task could exhaust the cap and blind every log for the rest
+  of the day. WI#16 sends these logs to a separate, capped workspace with an alert on the
+  cap; an uncapped one would let task code drive unbounded ingestion cost. That protects
+  the main workspace's app logs, but one task can still exhaust the separate cap and
+  blind the DNS, firewall and flow-log tables for the rest of the day. The alert detects
+  this; it does not prevent it, so the residual stands either way. Raw VNet flow logs in
+  their storage account are not subject to the Log Analytics cap, so they remain as
+  evidence when it trips.
+- VNet flow logs need Network Watcher and a storage account. By default Network Watcher
+  lives in `NetworkWatcherRG`, outside the one-resource-group pin, and the tree contract
+  forbids storage accounts today. The credential and public-access pins would apply to
+  that storage account. (General Azure knowledge, not in the fetched sources; to check in
+  WI#16.)
+
+**Residuals after the recommended topology.**
+
+- **Content endpoints.** Task code can reach the four Microsoft-operated content endpoints.
+  This is accepted, provided the fronting checks pass.
+- **Blocking before recursion is unverified** until the DNS checks pass. Until then,
+  assume DNS tunnelling (the channel the WI#12 residual names) is still possible.
+- **Sandbox-to-sandbox reachability.** Concurrent sandbox jobs and the sandbox
+  environment's platform components can still reach each other on any port: ACA requires
+  intra-subnet traffic [S3]. "Sandbox jobs must not listen on any port" carries into WI#13,
+  with a start-up check. One environment per trust domain would remove this, and is not
+  proposed for the PoC.
+- **The gateway's Entra egress.** The gateway subnet keeps tenant-wide Entra egress. Any
+  code in the gateway container, including catalogued upstream servers (which have no
+  process isolation from the gateway, see *MCP gateway*), can use it.
+- **The cross-environment hop.** It loses ACA's environment-scoped mTLS, and the gateway
+  serves plain HTTP today. WI#13 must put the gateway behind ingress on 443 with TLS that
+  the sandbox trusts. The per-task binding must not rely on source IP, which up to about
+  ten replicas share.
+- **The DNS policy is VNet-wide.** A name allowed for the gateway also resolves from the
+  sandbox subnet. This is harmless while the firewall blocks the connection and the zone is
+  Microsoft-operated; the external-upstream rule above covers the rest.
+- **Under S1,** the Entra residual stays on the sandbox subnet, and the operator would
+  accept it explicitly.
+
+**Effect on other items.**
+- **WI#16** must be re-refined from this record before it is drained. It gains:
+  - the second environment, its subnet and its private DNS zone (the gateway environment's
+    default domain, wildcard A record to the static IP, linked to the VNet);
+  - the two firewall subnets (no NSG on them; the "one NSG per subnet" rule above covers
+    the ACA and private-endpoint subnets), the per-subnet rule collections and the final
+    deny-all;
+  - the static-IP second pass;
+  - the DNS policy with its diagnostic setting;
+  - VNet flow logs and the log-cap decision;
+  - the probe job and the Block-first observation;
+  - under S2, the sandbox registry.
+
+  The tree contract forbids all of these today (a second NSG, a third subnet, public IPs,
+  route tables, extra resource types), so its allowlists widen on purpose, with mutation
+  cases.
+- **WI#13 under S2.**
+  - Sandbox jobs carry no identity at all, which replaces lifecycle `None`.
+  - `id-lf-sandbox-pull` and the "AcrPull for exactly two identities" pin go away: one
+    identity, one AcrPull.
+  - The second registry needs its own pins and its own push path.
+  - WI#13's acceptance gains the checks above.
+  - Its criterion (c) is reworded so the bypass record is the flow-log or firewall-log
+    entry, attributed as described above.
+
+**Sources** (all retrieved 2026-10-10):
+
+- [S1] Use Azure Firewall with Azure Container Apps — https://learn.microsoft.com/en-us/azure/container-apps/use-azure-firewall
+- [S2] Container Apps outbound traffic control with Azure Firewall (the UDR procedure: `0.0.0.0/0` to the firewall's private IP, "Propagate gateway routes: No") — https://learn.microsoft.com/en-us/azure/container-apps/user-defined-routes
+- [S3] Securing a virtual network in Azure Container Apps (NSG rules) — https://learn.microsoft.com/en-us/azure/container-apps/firewall-integration
+- [S4] Configure private endpoints and DNS for virtual networks in ACA environments — https://learn.microsoft.com/en-us/azure/container-apps/private-endpoints-with-dns
+- [S5] Configure virtual networks in ACA environments (subnet) — https://learn.microsoft.com/en-us/azure/container-apps/custom-virtual-networks
+- [S6] Outbound network and FQDN rules for AKS clusters — https://learn.microsoft.com/en-us/azure/aks/outbound-rules-control-egress
+- [S7] Azure Firewall features by SKU — https://learn.microsoft.com/en-us/azure/firewall/features-by-sku
+- [S8] Managed identities in Azure Container Apps (identity endpoint, `identitySettings` lifecycle) — https://learn.microsoft.com/en-us/azure/container-apps/managed-identity
+- [S9] Anonymous pull access in Azure Container Registry — https://learn.microsoft.com/en-us/azure/container-registry/anonymous-pull-access
+- [S10] Overview of DNS resolver policy — https://learn.microsoft.com/en-us/azure/dns/dns-security-policy
+- [S11] Azure Front Door domain fronting blocking (Microsoft Q&A announcement thread, about customer Front Door resources) — https://learn.microsoft.com/en-us/answers/questions/1461316/take-action-to-stop-domain-fronting
+
 ## Technology choices
 
 - **Python 3.12 + official `mcp` SDK** for gateway and agent stub (streamable HTTP
@@ -815,7 +1240,8 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   and input to SAD open decision #1 on runtime topology):
   - **Docker** (dev/test): one `internal: true` network shared by sandbox and
     gateway is the egress control. Fast, free, offline — what `pytest` runs against.
-  - **ACA Jobs** (production-shaped): one Container Apps Job execution per agent
+  - **ACA Jobs** (production-shaped; as built today, with WI#16 changing the topology
+    per the WI#19 decision record above): one Container Apps Job execution per agent
     task in a VNet-injected internal ACA environment; the gateway is an
     internal-only ACA app in the same environment; the subnet NSG limits egress to
     the gateway path, the registry's private endpoint and the ACA platform service
