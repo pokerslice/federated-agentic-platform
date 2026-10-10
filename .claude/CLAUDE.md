@@ -44,6 +44,8 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
   story's work-item context).
 - `az` CLI writes command logs under `~/.azure` — inside the session sandbox that
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
+- `tests/**`, pytest config, harness config and mock state are protected (WI#22) —
+  edits need a work-item context.
 - Mock board gap: `update_item --field System.Description=` does NOT update the item's
   `.description` (stale-body hazard on re-refine); fixed by direct state patch
   2026-09-29 — pending mechanism: mock.sh fix + conformance test in dotfiles-claude.
