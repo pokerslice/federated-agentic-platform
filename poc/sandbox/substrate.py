@@ -23,6 +23,7 @@ counters, neighbour table), never something the task reported.
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from abc import ABC, abstractmethod
@@ -54,11 +55,75 @@ TARGET_UDP = "udp"
 
 # Env names the substrate owns; a task spec may not override them.
 RESERVED_ENV_PREFIX = "SANDBOX_"
-_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Validators are applied with fullmatch and ASCII classes only: ``$`` would also
+# accept a trailing newline, and ``\d`` / ``str.isdigit`` accept non-ASCII digits.
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# Reason codes for a refused admission (recorded as the evidence ``reason`` of
+# an ``admission`` denial; the denied ``target`` names what was refused).
+ADMISSION_IMAGE_NOT_PINNED = "IMAGE_NOT_PINNED"  # a tag, or not an image reference at all
+ADMISSION_IMAGE_NOT_ALLOWLISTED = "IMAGE_NOT_ALLOWLISTED"  # pinned, but no allowlist entry names it
+ADMISSION_IMAGE_ALLOWLIST_UNAVAILABLE = "IMAGE_ALLOWLIST_UNAVAILABLE"  # allowlist missing or malformed
+ADMISSION_IMAGE_NOT_RESOLVED = "IMAGE_NOT_RESOLVED"  # the engine's image is absent or is not the entry
+ADMISSION_CREDENTIAL_ENV = "CREDENTIAL_ENV_NAME"  # a credential-shaped env name
+ADMISSION_IMAGE_CONFIG_REFUSED = "IMAGE_CONFIG_REFUSED"  # the image declares volumes or a loader (LD_*) env
+ADMISSION_ENGINE_BELOW_FLOOR = "ENGINE_BELOW_FLOOR"  # the engine's version is too old, a pre-release or unrecognised
+ADMISSION_ENGINE_UNREACHABLE = "ENGINE_UNREACHABLE"  # the engine did not answer (absent, refused, timed out)
+ADMISSION_ERROR = "ADMISSION_ERROR"  # admission itself failed unexpectedly: refused, never admitted
+
+# Caller-supplied text (an image reference, an error message) is cut to this
+# many characters before it is put in an exception or the evidence log.
+MAX_SHOWN_CHARS = 300
+
+
+def shown(value: object, limit: int = MAX_SHOWN_CHARS) -> str:
+    """``value`` as text, cut to ``limit`` characters (marked) for errors and evidence."""
+    text = value if isinstance(value, str) else repr(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+# Credential-shaped env names (matched case-insensitively). This is a
+# guardrail, a heuristic on the *name*: the control is that credentials live
+# with the gateway and nothing hands them to a sandbox. A name is refused if it
+# contains one of the substrings, or if one of its words (split on anything
+# that is not an ASCII letter or digit) is one of the words.
+CREDENTIAL_ENV_SUBSTRINGS: tuple[str, ...] = (
+    "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "CONNECTION_STRING",
+)
+CREDENTIAL_ENV_WORDS: frozenset[str] = frozenset({
+    "TOKEN", "KEY", "APIKEY", "PAT", "PASS", "PWD", "AUTH", "OAUTH", "BEARER", "COOKIE", "SAS", "JWT", "CREDS",
+})
+
+
+def credential_env_names(names: Iterable[str]) -> list[str]:
+    """The credential-shaped names among ``names`` (pure; unit-tested)."""
+    hits = []
+    for name in names:
+        upper = str(name).upper()
+        words = re.split(r"[^A-Z0-9]+", upper)
+        if any(s in upper for s in CREDENTIAL_ENV_SUBSTRINGS) or CREDENTIAL_ENV_WORDS.intersection(words):
+            hits.append(name)
+    return hits
 
 
 class SandboxError(RuntimeError):
     """The substrate could not admit, run, inspect or tear down a sandbox."""
+
+
+class AdmissionRefused(SandboxError):
+    """Admission refused the task before any sandbox was created.
+
+    ``identity`` is the task identity issued for the refused request, so the
+    refusal can be recorded as that task's chain; ``reason`` is one of the
+    ADMISSION_* codes and ``target`` names what was refused (the image
+    reference, ``env:<NAME>``, ``engine:<version>``) -- never a secret value.
+    Both ``target`` and the message are cut to MAX_SHOWN_CHARS.
+    """
+
+    def __init__(self, identity: TaskIdentity, reason: str, target: object, message: str) -> None:
+        super().__init__(shown(message))
+        self.identity = identity
+        self.reason = reason
+        self.target = shown(target) if target not in (None, "") else "<none>"
 
 
 @dataclass(frozen=True)
@@ -80,6 +145,18 @@ class Limits:
     cpu_seconds: float | None = None
 
     def __post_init__(self) -> None:
+        # Odd values fail here, not later as a crash halfway through admission:
+        # counts are real ints, rates and budgets finite numbers.
+        for name in ("memory_mb", "pids"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an int, got {value!r}")
+        for name in ("cpus", "timeout_s", "cpu_seconds"):
+            value = getattr(self, name)
+            if value is None and name == "cpu_seconds":
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {value!r}")
         if not self.cpus > 0:
             raise ValueError("cpus must be > 0")
         if self.memory_mb < 8:
@@ -98,7 +175,7 @@ class TaskSpec:
 
     command: tuple[str, ...]
     limits: Limits = field(default_factory=Limits)
-    image: str | None = None  # None -> the substrate's default image
+    image: str | None = None  # None -> the substrate's configured image
     env: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -107,12 +184,19 @@ class TaskSpec:
         command = tuple(self.command)
         if not command or not all(isinstance(a, str) for a in command):
             raise ValueError("command must be a non-empty sequence of strings")
+        if any("\x00" in a for a in command):
+            raise ValueError("command arguments may not contain NUL bytes")
         object.__setattr__(self, "command", command)
+        if self.image is not None and not isinstance(self.image, str):
+            raise TypeError(f"image must be a string or None, got {type(self.image).__name__}")
         for name in self.env:
-            if not _ENV_NAME.match(name):
+            if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
                 raise ValueError(f"invalid env name: {name!r}")
             if name.startswith(RESERVED_ENV_PREFIX):
                 raise ValueError(f"env names starting with {RESERVED_ENV_PREFIX} are reserved")
+            value = self.env[name]
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError(f"env value for {name} must be a string without NUL bytes")
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
 
 

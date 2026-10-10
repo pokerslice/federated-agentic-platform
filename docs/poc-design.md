@@ -34,7 +34,8 @@ poc/
 │                #   one approved call, one uncatalogued call, one raw-egress try
 └── evidence/    # append-only JSONL writer + reconciliation check
 catalogue/
-└── mcp-catalogue.json   # the allowlist: registered servers, versions, tools
+├── mcp-catalogue.json   # the allowlist: registered servers, versions, tools
+└── images.json          # the image allowlist: the only image digests a sandbox may run
 infra/
 ├── main.bicep        # subscription scope: creates rg-lf-agent-poc + modules
 ├── constants.bicep   # single source: region, RG name, tags ('global' for private DNS only)
@@ -51,15 +52,40 @@ infra/
 | CPU/mem/time/step limits (§6) | `--cpus --memory --pids-limit` + runner wall-clock kill |
 | Default-deny egress (§6) | Docker: internal network containing only sandbox + gateway. ACA: VNet-injected internal environment + subnet NSG limiting egress to the gateway path, the registry's private endpoint (443) and the ACA platform service tags (not gateway-only yet; see *Azure runtime*, residual risks; to be closed by WI#16) |
 | Ephemeral central execution (§6/§12) | ACA: one Job execution per task, no persistent runtime |
-| No credentials in agent (§6/§7) | gateway holds any server credential; sandbox gets none |
+| No credentials in agent (§6/§7) | control: the gateway holds any server credential and nothing hands one to a sandbox. Guardrail only: admission refuses credential-*shaped* env names (a name heuristic; it cannot see a credential under an innocent name) |
+| Known code only (§6/§7) | **sandboxes on the Docker substrate only**: admission runs only digest-pinned images on `catalogue/images.json`, by resolved image id (R-IMAGE-ALLOWLIST, partial; gateway images WI#30, ACA WI#13, deployed infrastructure digests WI#27) |
 | MCP catalogue as allowlist (§7) | `catalogue/mcp-catalogue.json`, versioned in git, gated path |
 | Tool metadata is controlled content (§7) | gateway serves tool schemas from the catalogue, not from arbitrary endpoints |
 | Denials create security events (§3) | evidence JSONL `decision:"deny"` lines + reconciliation test |
 
 ## Sandbox runner (`poc/sandbox/`)
 
-Implemented for R-SANDBOX-EPHEMERAL and R-SANDBOX-LIMITS (WI#7). Docker substrate
-only; the ACA adapter plugs into the same interface in a later story.
+Implemented for R-SANDBOX-EPHEMERAL and R-SANDBOX-LIMITS (WI#7), hardened at
+admission for R-IMAGE-ALLOWLIST (WI#25). Docker substrate only; the ACA adapter plugs
+into the same interface in a later story.
+
+**Minimum engine: Docker Engine 26.0.2** (`MIN_ENGINE_VERSION`). Admission asks the
+engine for its own version (`docker version`, `Server.Version`) on every task. It
+refuses (`ENGINE_BELOW_FLOOR`) anything older than 26.0.2, any pre-release of any
+version (a `-` suffix such as `26.1.0-rc1` or `27.0.0-dev`, or build metadata naming
+one, matched as a whole word, so `+rc1` and `+dev` are refused but `+arc1` is
+not), and anything that is not ASCII `MAJOR.MINOR.PATCH[+metadata]`. Distro build
+metadata such as `+dfsg1` is accepted. An engine that does not answer (daemon down,
+CLI missing or not executable, a timeout) is refused as `ENGINE_UNREACHABLE`. 26.0.2
+fixes CVE-2024-32473 (IPv6 left enabled on interfaces of a network created with IPv6
+off) and carries the fix for CVE-2024-29018 (external DNS lookups from `--internal`
+networks). Gateway-only egress below depends on both.
+
+*Why the floor is not raised for CVE-2025-54410.* That issue affects Linux hosts
+running firewalld: a firewalld reload removes the iptables rules Docker uses to
+isolate bridge networks from each other. Sandbox isolation here does not rest on
+those rules. The task network is `--internal`, so the sandbox has no route off its
+subnet. The host holds no address on that network (`inhibit_ipv4`), and its only
+other member is the gateway. With `--cap-drop ALL` the sandbox cannot add a route.
+Losing the inter-bridge iptables rules therefore opens no path out of the sandbox,
+because the isolation is enforced by routing. The PoC also runs on Docker Desktop,
+which has no firewalld. A Linux deployment with firewalld should still run a fixed
+engine.
 
 **Interface** (`poc/sandbox/substrate.py`), substrate-neutral:
 
@@ -72,7 +98,67 @@ only; the ACA adapter plugs into the same interface in a later story.
 
 `SandboxRunner.run_task(spec)` drives admit → run → teardown, with teardown in
 `finally`, so the sandbox is gone whether the task completed, failed, was killed,
-or the substrate raised.
+or the substrate raised. If admission is refused (`AdmissionRefused`), nothing was
+created. Given an evidence writer, the runner records the refusal as that task's
+chain: an `admission` denial whose `target` names what was refused (the image
+reference, `env:<NAME>`, `engine:<version>`, `engine:unreachable`) and whose
+`reason` is one of `IMAGE_NOT_PINNED`, `IMAGE_NOT_ALLOWLISTED`,
+`IMAGE_ALLOWLIST_UNAVAILABLE`, `IMAGE_NOT_RESOLVED`, `IMAGE_CONFIG_REFUSED`,
+`CREDENTIAL_ENV_NAME`, `ENGINE_BELOW_FLOOR`, `ENGINE_UNREACHABLE` or
+`ADMISSION_ERROR`, closed by an outcome with status `refused`. Every refusal leaves
+this record. Any unexpected failure inside admission (an exception admission did not
+anticipate) is itself a refusal, `ADMISSION_ERROR`, never an admission. Caller-supplied
+text (the image reference, error messages) is cut to 300 characters
+(`MAX_SHOWN_CHARS`) before it reaches an exception or the evidence log.
+
+**Admission** (WI#25). The Docker adapter's `admit` runs these checks in order. Each
+one refuses before any container or network exists, and the first two before the
+engine is asked anything:
+
+1. **No credential-shaped env names** (a guardrail, not the control: credentials
+   are kept out of sandboxes by holding them in the gateway, and a name heuristic
+   cannot see a credential passed under an innocent name). A `TaskSpec.env` name is
+   refused if it contains `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `PRIVATE_KEY`
+   or `CONNECTION_STRING`, or if one of its words (split on anything that is not an
+   ASCII letter or digit) is `TOKEN`, `KEY`,
+   `APIKEY`, `PAT`, `PASS`, `PWD`, `AUTH`, `OAUTH`, `BEARER`, `COOKIE`, `SAS`, `JWT`
+   or `CREDS` (case-insensitive; `credential_env_names`). So `GITHUB_TOKEN`,
+   `OPENAI_API_KEY` and `DB_PASSWORD` are refused, and `TOKENIZERS_PARALLELISM` is
+   not. The denial names the variable, never its value. `build_exec_args` refuses
+   such a name as well, so one can never reach a `docker` argv.
+2. **The image is pinned and allowlisted** (R-IMAGE-ALLOWLIST). The image
+   (`TaskSpec.image`, else the image the substrate was configured with; there is no
+   built-in default, so naming none is refused) must be
+   `<repository>@sha256:<digest>` or a bare `sha256:<image id>`. Tags, including
+   `name:tag@digest`, are refused. Its digest must be on `catalogue/images.json`
+   (see *Image allowlist* below), read at every admission. A missing or malformed
+   file refuses every image.
+3. **The engine is a release, at least 26.0.2** (above).
+4. **The engine's image is the allowlisted one.** `docker image inspect` resolves the
+   reference on the engine. For a registry entry, the resolved image's
+   `RepoDigests`, which are the manifest digests the engine verified when it pulled
+   the image, must include the entry's repository and digest. For a local entry, the
+   resolved `Id` must equal the entry's digest. A tag in `RepoTags` never counts.
+   Admission never pulls, so an image that is not on the engine is refused.
+5. **The image's own config cannot escape the sandbox** (`IMAGE_CONFIG_REFUSED`).
+   An image that declares a `VOLUME` is refused, because Docker would mount a writable
+   anonymous volume despite `--read-only`. So is an image whose `Env` sets any
+   `LD_*` variable (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, ...), because these
+   steer the dynamic loader of every process in the sandbox, including the
+   supervisor. So is an image carrying a platform-owned label (`fa.sandbox`,
+   `fa.task-id`, `fa.sandbox-net`, `fa.gateway`, `fa.gateway.deadline`;
+   `PLATFORM_LABELS`), because the container inherits image labels and the
+   platform trusts these for inventory, teardown and the demo's stale sweep. Other
+   labels, such as the demo's `fa.demo-image`, are fine.
+
+The container is then started from the **resolved image id** with `--pull never`, so
+what was checked is what runs, and `build_run_args` accepts nothing but a `sha256:`
+image id. Teardown removes the container with `--volumes`.
+
+Every validator on this path (image references, allowlist fields, image ids, engine
+versions, env names, gateway names, probe counters) matches the *whole* string with
+ASCII character classes. A trailing newline, a CRLF, or non-ASCII digits such as
+full-width `２６` never pass.
 
 **Recorded outcome** (`RunResult.outcome`): `completed` (exit 0, within limits) ·
 `failed` (non-zero exit, within limits) · `killed:<limit>` with `<limit>` one of
@@ -86,6 +172,11 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
 
 **Docker adapter** (`poc/sandbox/docker/`):
 
+- The image cannot replace the supervisor. `--entrypoint /bin/sh` replaces the image's
+  ENTRYPOINT (an absolute path, so the image's `PATH` is not used), the supervisor
+  script replaces its CMD, and `--no-healthcheck` disables any HEALTHCHECK it
+  declares. `--` ends the options before the image id. PID 1 is the supervisor for
+  every allowlisted image.
 - One `docker run --detach --rm` container per task, named `fa-sbx-<task_id>` and
   labelled `fa.sandbox=1` and `fa.task-id=<task_id>`. The task id is also in the
   environment as `SANDBOX_TASK_ID`, and the hostname is `sbx-<task_id[:12]>`.
@@ -106,9 +197,60 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   kills the whole container.
 - Self-destruct: the supervisor exits `timeout_s + 30s` after admission, even if the
   runner itself dies, and `--rm` then removes the container.
-- The image must provide a POSIX `sh` (with `trap` and `read`) and `sleep`. The
-  default image is `alpine:3.20`. The probe needs cgroup v2 with a private cgroup
-  namespace, which is Docker's default on cgroup v2 hosts and on Docker Desktop.
+- The image must provide a POSIX `/bin/sh` (with `trap` and `read`) and `sleep`.
+  There is no default image: a task, or the substrate's `image=`, must name an
+  allowlisted one. The test suites run their tasks in `alpine:3.20` (pinned by index
+  digest) against a test-owned allowlist. That image is not a platform workload, so
+  it is not on `catalogue/images.json`. The probe
+  needs cgroup v2 with a private cgroup namespace, which is Docker's default on
+  cgroup v2 hosts and on Docker Desktop.
+
+**Image allowlist** (R-IMAGE-ALLOWLIST, WI#25; `catalogue/images.json`,
+`poc/sandbox/images.py`). This is a protected path, changed only in tracked work and
+shared with the ACA adapter (WI#13) and the push flow (WI#27). It is a JSON list of
+entries, each exactly `{name, registry, digest, purpose}` with `digest` =
+`sha256:<64 hex>`. The file sits at a fixed repo-relative path, like the MCP
+catalogue, with no override. There are two kinds of entry:
+
+| Kind | `registry` | `name` | `digest` | A task names it as |
+|---|---|---|---|---|
+| registry image | the registry host, e.g. `docker.io` | the registry's full path, e.g. `library/alpine` | the manifest or index digest it is pulled by | `<repository>@sha256:<digest>` (any spelling the engine normalises to that registry and path) |
+| local build | `local` | the image's repository name (documentation only) | its **image id** (`docker image inspect` `Id`) | the bare `sha256:<id>` |
+
+*Why local builds are named by image id.* The demo's images are built on the
+operator's host and no registry has seen them, so they have no manifest digest. The
+only identity the engine itself vouches for is the image id. The id is
+content-addressed. On the classic image store (this host: overlay2) it is the digest
+of the image config, which names every layer by digest. On the containerd image
+store it is the digest of the image manifest or index. Either way it covers every
+layer. The check compares that id as the engine resolves
+it, never a name the caller supplied, so repointing a tag cannot change what is
+admitted. The trade-off: these builds are **not reproducible**. Two `--no-cache`
+builds of the same inputs give different ids (file mtimes and `.pyc` timestamps end
+up in the layers, and this engine's built-in BuildKit exporter does not apply
+`rewrite-timestamp`). Rebuilds that hit the BuildKit cache give the same id, also
+from another checkout of the same files, so the id stays stable on one host until
+the agent image's inputs change or the build cache is pruned. A local entry is
+therefore an approval of one host's build. Another host, a pruned cache or a changed
+agent image (`poc/agent/{__init__,__main__,plan,stub}.py`, `requirements.txt` or
+the Dockerfile's `base`/`agent` stages) produces a new id. The demo is then refused
+at admission until tracked work approves the new id. That is R-IMAGE-ALLOWLIST
+working as intended, not a fault. The push flow (WI#27) replaces local entries with
+registry digests.
+
+The file lists platform workloads only. Today that is just the demo agent image
+(`fa-poc-agent`, local, built on the operator's linux/arm64 Docker Desktop host).
+Test images live in test-owned allowlists. `tests/test_demo.py` has a preflight test
+that fails with an actionable message when the rebuilt agent image's id is not
+listed.
+
+**R-IMAGE-ALLOWLIST is partly satisfied.** What is enforced today is sandbox
+admission on the Docker substrate. Still open:
+
+- **WI#30:** the gateway image. The demo starts it directly, not through a
+  substrate.
+- **WI#13:** the ACA substrate.
+- **WI#27:** digests referenced by the deployed infrastructure.
 
 **Gateway-only egress** (R-EGRESS-GATEWAY, WI#8; `poc/sandbox/docker/network.py`):
 
@@ -120,8 +262,11 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   on it). At admission the registered gateway container is attached to it. The
   sandbox gets the gateway pinned in `/etc/hosts` and as
   `SANDBOX_GATEWAY_HOST`/`SANDBOX_GATEWAY_PORT` (no credentials). Admission fails
-  closed unless the network is internal and hostless, and its members are exactly
-  the sandbox and the gateway. Teardown detaches the gateway and removes the network.
+  closed unless the network uses the `bridge` driver, is internal, has IPv6 off, has
+  `com.docker.network.bridge.inhibit_ipv4` set to `true` with no host gateway
+  address in its IPAM config, and its members are exactly the sandbox and the
+  gateway. It also refuses outright on an engine older than 26.0.2 (see *Minimum
+  engine*). Teardown detaches the gateway and removes the network.
 - Inside the sandbox the only route is the on-link subnet. Off-network sends fail
   with `Network unreachable`, and other on-network addresses fail with `Host is
   unreachable`. External names get SERVFAIL, because Docker's resolver does not
@@ -140,6 +285,21 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   (target `udp`), not by name. Datagrams a task sends to its own loopback are also
   counted. If the runner crashes, the task network is left behind (the container
   still self-destructs).
+
+**Known limits of admission (WI#25).**
+
+- **Image config.** Admission refuses an image that declares a `VOLUME`, sets an
+  `LD_*` variable or carries a platform-owned label. The demo's stale sweep
+  additionally never removes a container labelled `fa.sandbox=1`, and reads
+  deadline labels as ASCII digits only. Any other `ENV` the image sets still reaches the supervisor and
+  the task, so an image goes on the allowlist only after review.
+- **Gateway image (WI#30).** The demo's gateway image is not admitted against the
+  allowlist: the demo starts it, not a substrate. Neither is the stand-in gateway
+  container in `tests/test_egress.py`.
+- **ACA (WI#13).** The ACA substrate must enforce the same allowlist.
+- **Deployed infrastructure (WI#27).** Pinning the image digests that the deployed
+  infrastructure references is tracked by WI#27.
+- **Local entries.** These are per-host approvals (see *Image allowlist*).
 
 ## MCP gateway (`poc/gateway/`)
 
@@ -387,7 +547,10 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   `poc/agent/requirements.txt`, which pins a sha256 for every Linux x86_64/aarch64 wheel. The
   hashes come from PyPI's metadata when the pins were set (trust on first use). The tag is
   a digest of exactly the build inputs. The first run builds both images, which needs
-  network access.
+  network access. The sandbox substrate is given the agent image's **id**
+  (`DemoImages.agent_id`), not its tag, and admits it only because that id is a local
+  entry on `catalogue/images.json` (see *Image allowlist*). A rebuild that changes the
+  id is refused until tracked work approves it.
 
 `tests/test_demo.py` runs `poc/run-demo.sh` once and asserts every scenario on the merged
 evidence and on Docker's own inventory. Where a scenario is about what the task received

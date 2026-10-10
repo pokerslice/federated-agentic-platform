@@ -5,13 +5,14 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from ..evidence.schema import DECISION_DENY
-from .substrate import RunResult, SandboxHandle, SandboxSubstrate, TaskSpec
+from .substrate import AdmissionRefused, RunResult, SandboxHandle, SandboxSubstrate, TaskSpec
 
 if TYPE_CHECKING:
     from ..evidence import EvidenceWriter
 
 DEFAULT_ACTOR = "platform-operator"
 DEFAULT_AGENT = "agent-task"
+STATUS_REFUSED = "refused"  # outcome status of a task whose admission was refused
 
 
 class SandboxRunner:
@@ -23,7 +24,10 @@ class SandboxRunner:
     With an ``evidence`` writer, each task leaves a complete chain in the
     evidence log (R-EVIDENCE-CHAIN): its admission, one ``egress_attempt``
     denial per blocked egress the substrate observed (R-EGRESS-GATEWAY), and
-    its terminal outcome -- also when the substrate raised mid-run.
+    its terminal outcome -- also when the substrate raised mid-run. A refused
+    admission (``AdmissionRefused``: an image off the allowlist, a credential-
+    shaped env name, an engine below the floor) is recorded as an ``admission``
+    denial naming what was refused, closed by a ``refused`` outcome.
     """
 
     def __init__(
@@ -40,7 +44,11 @@ class SandboxRunner:
         self.agent = agent
 
     def run_task(self, spec: TaskSpec) -> RunResult:
-        handle = self.substrate.admit(spec)
+        try:
+            handle = self.substrate.admit(spec)
+        except AdmissionRefused as refused:
+            self._record_refusal(refused)
+            raise
         try:
             self._record_admission(handle)
             result: RunResult | None = None
@@ -65,6 +73,19 @@ class SandboxRunner:
             target=f"sandbox:{handle.substrate}",
             detail={"ref": handle.ref, "issued_at": handle.identity.issued_at},
         )
+
+    def _record_refusal(self, refused: AdmissionRefused) -> None:
+        if self.evidence is None:
+            return
+        ids = {"task_id": refused.identity.task_id, "actor": self.actor, "agent": self.agent}
+        self.evidence.admission(
+            **ids,
+            decision=DECISION_DENY,
+            target=refused.target,
+            reason=refused.reason,
+            detail={"substrate": self.substrate.name, "issued_at": refused.identity.issued_at, "error": str(refused)},
+        )
+        self.evidence.outcome(**ids, detail={"status": STATUS_REFUSED})
 
     def _record_run(self, handle: SandboxHandle, result: RunResult | None) -> None:
         if self.evidence is None:

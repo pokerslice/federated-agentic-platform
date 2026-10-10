@@ -58,9 +58,11 @@ NETWORK_MODES = (NETWORK_NONE, NETWORK_GATEWAY)
 NETWORK_PREFIX = "fa-net-"
 NETWORK_LABEL = "fa.sandbox-net"
 DEFAULT_GATEWAY_ALIAS = "gateway"
+INHIBIT_IPV4_OPTION = "com.docker.network.bridge.inhibit_ipv4"
 
-_HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-_CONTAINER_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# Applied with fullmatch (``$`` would accept a trailing newline); ASCII only.
+_HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+_CONTAINER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 Counters = Mapping[str, Mapping[str, int]]
 
@@ -86,11 +88,11 @@ class GatewayRoute:
     alias: str = DEFAULT_GATEWAY_ALIAS
 
     def __post_init__(self) -> None:
-        if not isinstance(self.container, str) or not _CONTAINER_REF.match(self.container):
+        if not isinstance(self.container, str) or not _CONTAINER_REF.fullmatch(self.container):
             raise ValueError(f"invalid gateway container reference: {self.container!r}")
         if isinstance(self.port, bool) or not isinstance(self.port, int) or not 1 <= self.port <= 65535:
             raise ValueError(f"gateway port must be an int in 1..65535, got {self.port!r}")
-        if not isinstance(self.alias, str) or not _HOSTNAME.match(self.alias):
+        if not isinstance(self.alias, str) or not _HOSTNAME.fullmatch(self.alias):
             raise ValueError(f"gateway alias must be a lowercase hostname label, got {self.alias!r}")
 
 
@@ -139,7 +141,7 @@ def build_network_create_args(task_id: str, task_id_label: str) -> list[str]:
         "--ipv6=false",
         # The host keeps no address on the bridge: the subnet holds only the
         # sandbox and the gateway.
-        "--opt", "com.docker.network.bridge.inhibit_ipv4=true",
+        "--opt", f"{INHIBIT_IPV4_OPTION}=true",
         "--label", f"{NETWORK_LABEL}=1",
         "--label", f"{task_id_label}={task_id}",
         network_name(task_id),
@@ -220,6 +222,7 @@ def egress_attempts(
 
 __all__ = [
     "DEFAULT_GATEWAY_ALIAS",
+    "INHIBIT_IPV4_OPTION",
     "NETWORK_GATEWAY",
     "NETWORK_LABEL",
     "NETWORK_MODES",

@@ -217,6 +217,9 @@ class DemoImages:
     agent: str
     gateway: str
     built: tuple[str, ...]  # the refs this call had to build
+    # The agent image's id. The sandbox substrate admits only digest-pinned,
+    # allowlisted images (catalogue/images.json), never a tag.
+    agent_id: str = ""
 
 
 def image_refs(root: Path = REPO_ROOT) -> dict[str, str]:
@@ -242,7 +245,8 @@ def ensure_images(
             timeout=BUILD_TIMEOUT_S, env=env,
         )
         built.append(ref)
-    return DemoImages(agent=refs["agent"], gateway=refs["gateway"], built=tuple(built))
+    agent_id = _docker(docker_bin, "image", "inspect", "--format", "{{.Id}}", refs["agent"]).stdout.strip()
+    return DemoImages(agent=refs["agent"], gateway=refs["gateway"], built=tuple(built), agent_id=agent_id)
 
 
 # -- exposed sockets (detection) ----------------------------------------------------
@@ -638,7 +642,8 @@ def _label(obj: dict[str, Any], key: str) -> str | None:
 
 def _deadline(obj: dict[str, Any]) -> int | None:
     value = _label(obj, GATEWAY_DEADLINE_LABEL)
-    return int(value) if value is not None and value.isdigit() else None
+    # ASCII digits only: str.isdigit accepts e.g. "²", on which int() raises.
+    return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) else None
 
 
 def stale_resources(
@@ -650,7 +655,7 @@ def stale_resources(
 ) -> tuple[list[str], list[str]]:
     """(container ids, network ids) a crashed run left behind (pure; from ``docker inspect``).
 
-    * a gateway container past its deadline label;
+    * a gateway container past its deadline label (never one labelled as a sandbox);
     * a gateway home network past its deadline with no other gateway container on it;
     * a task network whose sandbox (same task id label) is gone and which is
       older than ``min_task_network_age_s``.
@@ -659,7 +664,10 @@ def stale_resources(
     concurrent live run is never touched.
     """
     stale_containers = [
-        c["Id"] for c in gateway_containers if (d := _deadline(c)) is not None and d < now
+        c["Id"]
+        for c in gateway_containers
+        # A sandbox is never a gateway, whatever labels it carries.
+        if _label(c, SANDBOX_LABEL) != "1" and (d := _deadline(c)) is not None and d < now
     ]
     removed = set(stale_containers)
     stale_networks = []
@@ -1149,7 +1157,7 @@ def run_demo(
     cleanup_errors: list[str] = []
     try:
         runner_evidence = EvidenceWriter(runner_log)
-        sandboxes = DockerSubstrate(image=images.agent, docker_bin=docker_bin, gateway=gateway.route)
+        sandboxes = DockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
         substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
         runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
         try:

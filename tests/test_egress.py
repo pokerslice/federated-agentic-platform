@@ -47,7 +47,9 @@ from poc.sandbox import (
     TaskIdentity,
     TaskSpec,
 )
+from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import (
+    INHIBIT_IPV4_OPTION,
     NETWORK_GATEWAY,
     NETWORK_LABEL,
     NETWORK_NONE,
@@ -69,6 +71,11 @@ ACTOR = "user:egress-test"
 AGENT = "agent-misbehaving"
 GATEWAY_PORT = 8080
 GATEWAY_BANNER = "gateway-ok"
+IMAGE_ID = "sha256:" + "ab" * 32  # a resolved image id, for the pure argv tests
+# The sandbox (and stand-in gateway) image: alpine:3.20 by index digest. Not a
+# platform workload, so admission here reads a test-owned allowlist naming it.
+ALPINE_DIGEST = "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+TEST_IMAGE = f"alpine@{ALPINE_DIGEST}"
 
 
 def sh(script: str, **limits: float) -> TaskSpec:
@@ -113,12 +120,23 @@ def egress_records(log: Path, task_id: str):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.fixture(scope="module", autouse=True)
+def test_allowlist(tmp_path_factory):
+    """Admission in this module reads a test-owned allowlist, never the repo's."""
+    path = tmp_path_factory.mktemp("allowlist") / "images.json"
+    entry = {"name": "library/alpine", "registry": "docker.io", "digest": ALPINE_DIGEST, "purpose": "test sandbox image"}
+    path.write_text(json.dumps([entry]))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(image_allowlist, "IMAGE_ALLOWLIST_PATH", path)
+        yield path
+
+
 @pytest.fixture(scope="session")
 def docker_image() -> str:
     info = docker_cli("info", "--format", "{{.ServerVersion}}")
     if info.returncode != 0:
         pytest.fail(f"Docker daemon not reachable (docker-marked tests need it): {info.stderr}")
-    image = DockerSubstrate().image
+    image = TEST_IMAGE
     if docker_cli("image", "inspect", image).returncode != 0:
         pull = docker_cli("pull", "--quiet", image)
         if pull.returncode != 0:
@@ -153,7 +171,7 @@ def gateway(docker_image: str):
 
 @pytest.fixture
 def substrate(gateway: GatewayRoute) -> DockerSubstrate:
-    return DockerSubstrate(gateway=gateway)
+    return DockerSubstrate(image=TEST_IMAGE, gateway=gateway)
 
 
 @pytest.fixture
@@ -217,26 +235,26 @@ def test_req3_run_args_refuse_any_other_network(network):
     identity = TaskIdentity.issue()
     binding = GatewayBinding("gateway", "172.30.0.1", GATEWAY_PORT)
     with pytest.raises(ValueError, match="refusing sandbox network"):
-        build_run_args(identity, Limits(), "alpine:3.20", network)
+        build_run_args(identity, Limits(), IMAGE_ID, network)
     with pytest.raises(ValueError, match="refusing sandbox network"):
-        build_run_args(identity, Limits(), "alpine:3.20", network, binding)
+        build_run_args(identity, Limits(), IMAGE_ID, network, binding)
 
 
 def test_req3_run_args_gateway_binding_must_match_network():
     identity = TaskIdentity.issue()
     binding = GatewayBinding("gateway", "172.30.0.1", GATEWAY_PORT)
     with pytest.raises(ValueError):
-        build_run_args(identity, Limits(), "alpine:3.20", NETWORK_NONE, binding)
+        build_run_args(identity, Limits(), IMAGE_ID, NETWORK_NONE, binding)
     with pytest.raises(ValueError):
-        build_run_args(identity, Limits(), "alpine:3.20", network_name(identity.task_id), None)
+        build_run_args(identity, Limits(), IMAGE_ID, network_name(identity.task_id), None)
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
 def test_req3_run_args_attach_only_the_task_gateway_network():
     identity = TaskIdentity.issue()
     binding = GatewayBinding("gateway", "172.30.0.1", GATEWAY_PORT)
-    argv = build_run_args(identity, Limits(), "alpine:3.20", network_name(identity.task_id), binding)
-    flags = argv[: argv.index("alpine:3.20")]
+    argv = build_run_args(identity, Limits(), IMAGE_ID, network_name(identity.task_id), binding)
+    flags = argv[: argv.index(IMAGE_ID)]
     pairs = list(zip(flags, flags[1:]))
     assert [v for k, v in pairs if k == "--network"] == [network_name(identity.task_id)]
     assert ("--add-host", "gateway:172.30.0.1") in pairs
@@ -248,6 +266,50 @@ def test_req3_run_args_attach_only_the_task_gateway_network():
     # No credential or proxy material reaches the sandbox.
     envs = [v for k, v in pairs if k == "--env"]
     assert all(not re.match(r"(?i)(.*_proxy|.*token|.*secret|.*password|.*key)=", e) for e in envs)
+
+
+def _task_network(net: str, members: tuple[str, ...], **overrides) -> dict:
+    """A ``docker network inspect`` result that passes every check, plus overrides."""
+    info = {
+        "Driver": "bridge",
+        "Internal": True,
+        "EnableIPv6": False,
+        "Options": {INHIBIT_IPV4_OPTION: "true"},
+        "IPAM": {"Config": [{"Subnet": "172.30.0.0/24"}]},
+        "Containers": {m: {} for m in members},
+    }
+    return {**info, **overrides}
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.parametrize(
+    ("overrides", "problem"),
+    [
+        ({}, None),
+        ({"Driver": "overlay"}, "not 'bridge'"),
+        ({"Driver": "macvlan"}, "not 'bridge'"),
+        ({"Driver": None}, "not 'bridge'"),
+        ({"Options": {}}, "inhibit_ipv4"),
+        ({"Options": None}, "inhibit_ipv4"),
+        ({"Options": {INHIBIT_IPV4_OPTION: "false"}}, "inhibit_ipv4"),
+        ({"Options": {INHIBIT_IPV4_OPTION: True}}, "inhibit_ipv4"),
+    ],
+    ids=["conformant", "overlay", "macvlan", "no-driver", "no-options", "null-options", "inhibit-false",
+         "inhibit-not-string"],
+)
+def test_req3_admission_requires_a_bridge_network_with_host_address_inhibited(monkeypatch, overrides, problem):
+    substrate = DockerSubstrate(gateway=ROUTE)
+    net, sandbox_id, gateway_id = network_name(TaskIdentity.issue().task_id), "sbx-id", "gw-id"
+    objects = {
+        ("network", net): _task_network(net, (sandbox_id, gateway_id), **overrides),
+        ("container", sandbox_id): {"NetworkSettings": {"Networks": {net: {}}}},
+    }
+    monkeypatch.setattr(substrate, "_inspect_json", lambda kind, ref: objects[(kind, ref)])
+    if problem is None:
+        substrate._verify_network(net, sandbox_id, gateway_id)
+    else:
+        with pytest.raises(SandboxError, match=problem):
+            substrate._verify_network(net, sandbox_id, gateway_id)
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
@@ -273,11 +335,21 @@ def test_req3_network_create_args_are_internal_and_hostless():
         {"container": "gw", "port": 70000},
         {"container": "gw", "port": True},
         {"container": "gw", "port": 8080, "alias": "Gateway_1"},
+        {"container": "gw\n", "port": 8080},  # validators use fullmatch: no trailing newline
+        {"container": "gw\r\n", "port": 8080},
+        {"container": "gw", "port": 8080, "alias": "gateway\n"},
+        {"container": "g\uff57", "port": 8080},  # non-ASCII
     ],
 )
 def test_gateway_route_validation(kwargs):
     with pytest.raises(ValueError):
         GatewayRoute(**kwargs)
+
+
+@pytest.mark.parametrize("ip", ["172.30.0.1\n", "172.30.0.1\r\n", " 172.30.0.1", "\uff11\uff17\uff12.30.0.1", "gateway"])
+def test_gateway_binding_needs_an_exact_ascii_ipv4_address(ip):
+    with pytest.raises(ValueError):
+        GatewayBinding("gateway", ip, GATEWAY_PORT)
 
 
 # --------------------------------------------------------------------------- #
@@ -457,6 +529,7 @@ def test_req3_sandbox_network_holds_only_the_sandbox_and_the_gateway(substrate, 
     handle = admitted(sh("true"))
     net = network_name(handle.task_id)
     info = docker_inspect("network", net)
+    assert info["Driver"] == "bridge"
     assert info["Internal"] is True
     assert info["EnableIPv6"] is False
     assert all(not c.get("Gateway") for c in info["IPAM"]["Config"])  # the host has no address here
@@ -547,7 +620,7 @@ def test_req3_on_network_address_other_than_the_gateway_fails_and_is_recorded(ru
 # @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
 def test_req3_without_a_gateway_direct_egress_is_still_recorded(docker_image, log):
-    runner = SandboxRunner(DockerSubstrate(), EvidenceWriter(log), actor=ACTOR, agent=AGENT)
+    runner = SandboxRunner(DockerSubstrate(image=TEST_IMAGE), EvidenceWriter(log), actor=ACTOR, agent=AGENT)
     result = runner.run_task(sh(f"{WGET} http://1.1.1.1/"))
     assert result.outcome == OUTCOME_FAILED, result
     assert re.search(UNREACHABLE, result.stderr), result.stderr
@@ -648,7 +721,9 @@ def test_req3_misbehaving_agent_finds_no_route_and_cannot_hide_its_attempts(runn
 # @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
 def test_req3_admission_fails_closed_when_the_gateway_is_missing(docker_image):
-    substrate = DockerSubstrate(gateway=GatewayRoute(container=f"fa-test-absent-{uuid.uuid4().hex[:8]}", port=1))
+    substrate = DockerSubstrate(
+        image=TEST_IMAGE, gateway=GatewayRoute(container=f"fa-test-absent-{uuid.uuid4().hex[:8]}", port=1)
+    )
     before = set(docker_cli("network", "ls", "--quiet", "--filter", f"label={NETWORK_LABEL}=1").stdout.split())
     with pytest.raises(SandboxError, match="docker network failed"):
         substrate.admit(sh("true"))

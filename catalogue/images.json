@@ -1,0 +1,8 @@
+[
+  {
+    "name": "fa-poc-agent",
+    "registry": "local",
+    "digest": "sha256:a6806eb218ce12035ab480a9de690e2e6cd455d897c31f8d8800d966e44ff472",
+    "purpose": "demo agent stub image (poc/agent/Dockerfile --target agent), built by poc/agent/demo.py on the operator's host (linux/arm64); local image id, approved per host until the push flow (WI#27) gives it a registry digest"
+  }
+]

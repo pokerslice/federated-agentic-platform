@@ -1,10 +1,12 @@
 """Docker sandbox substrate (dev/test; what pytest runs against)."""
 
 from .adapter import (
+    ADMISSION_TIMEOUT_S,
     AGENT_UID,
-    DEFAULT_IMAGE,
+    MIN_ENGINE_VERSION,
     OUTPUT_LIMIT_BYTES,
     SANDBOX_LABEL,
+    SUPERVISOR_SHELL,
     SUPERVISOR_UID,
     TASK_ID_LABEL,
     WORKDIR,
@@ -14,9 +16,12 @@ from .adapter import (
     build_exec_args,
     build_run_args,
     container_name,
+    engine_version_problem,
+    image_config_problem,
     parse_probe,
 )
 from .network import (
+    INHIBIT_IPV4_OPTION,
     NETWORK_GATEWAY,
     NETWORK_LABEL,
     NETWORK_NONE,
@@ -30,13 +35,16 @@ from .network import (
 )
 
 __all__ = [
+    "ADMISSION_TIMEOUT_S",
     "AGENT_UID",
-    "DEFAULT_IMAGE",
+    "INHIBIT_IPV4_OPTION",
+    "MIN_ENGINE_VERSION",
     "NETWORK_GATEWAY",
     "NETWORK_LABEL",
     "NETWORK_NONE",
     "OUTPUT_LIMIT_BYTES",
     "SANDBOX_LABEL",
+    "SUPERVISOR_SHELL",
     "SUPERVISOR_UID",
     "TASK_ID_LABEL",
     "WORKDIR",
@@ -50,6 +58,8 @@ __all__ = [
     "build_run_args",
     "container_name",
     "egress_attempts",
+    "engine_version_problem",
+    "image_config_problem",
     "merge_probe",
     "network_name",
     "parse_probe",

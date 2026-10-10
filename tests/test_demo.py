@@ -122,6 +122,7 @@ from poc.sandbox import (
     TaskIdentity,
     TaskSpec,
 )
+from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import NETWORK_LABEL, SANDBOX_LABEL, TASK_ID_LABEL, network_name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -762,6 +763,23 @@ def _net(nid, labels, created="2027-01-15T08:00:00.123456789Z", members=()):
     return {"Id": nid, "Labels": labels, "Created": created, "Containers": {m: {} for m in members}}
 
 
+@pytest.mark.parametrize(
+    ("value", "deadline"),
+    [("123", 123), ("\u00b2", None), ("\uff11\uff12", None), ("12\n", None), ("-5", None), ("", None), (None, None)],
+)
+def test_deadline_label_is_ascii_digits_only(value, deadline):
+    labels = {} if value is None else {GATEWAY_DEADLINE_LABEL: value}
+    assert demo_mod._deadline({"Labels": labels}) == deadline
+
+
+def test_stale_sweep_never_removes_a_sandbox_carrying_gateway_labels():
+    sandbox = {"Id": "sbx", "Config": {"Labels": {
+        "fa.sandbox": "1", "fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)}}}
+    gateway = {"Id": "gw-old", "Config": {"Labels": {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)}}}
+    containers, _ = stale_resources([sandbox, gateway], [], set(), NOW)
+    assert containers == ["gw-old"]
+
+
 def test_stale_resources_picks_only_what_a_dead_run_left():
     gateways = [
         {"Id": "gw-old", "Config": {"Labels": {"fa.gateway": "1", GATEWAY_DEADLINE_LABEL: str(int(NOW) - 1)}}},
@@ -960,6 +978,32 @@ def inspect(kind: str, ref: str) -> dict:
     proc = docker_cli(kind, "inspect", ref)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)[0]
+
+
+# --------------------------------------------------------------------------- #
+# Preflight: the agent image the demo will run is approved (Docker)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.docker
+def test_preflight_built_agent_image_is_on_the_image_allowlist(images):
+    """Fail early and say what to do, instead of a bare admission refusal later.
+
+    The agent image is a local build named by its image id on
+    catalogue/images.json. A changed agent image, another host or a pruned
+    BuildKit cache gives a new id, which the sandbox substrate refuses.
+    """
+    allowlist = image_allowlist.load_image_allowlist()
+    try:
+        entry = allowlist.match(image_allowlist.parse_image_ref(images.agent_id))
+    except ValueError:
+        entry = None
+    assert entry is not None and entry.local, (
+        f"rebuilt agent image id {images.agent_id!r} ({images.agent}) is not on catalogue/images.json -- "
+        "approve it under tracked work (a local entry with this digest; see docs/poc-design.md, "
+        "'Image allowlist'), or restore the build that produced the approved id. Until then the "
+        "sandbox substrate refuses to admit the demo task."
+    )
 
 
 # --------------------------------------------------------------------------- #

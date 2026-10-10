@@ -3,11 +3,22 @@
 Substrate-neutral interface in ``substrate``; adapters live in subpackages
 (``docker`` today; ``aca`` in a later story). ``SandboxRunner`` drives the
 admit -> run -> teardown lifecycle and, given an evidence writer, records each
-task's chain including blocked egress (R-EGRESS-GATEWAY).
+task's chain including blocked egress (R-EGRESS-GATEWAY) and refused
+admissions. The image allowlist (R-IMAGE-ALLOWLIST) lives in ``images``, which
+is deliberately not re-exported here (see its docstring).
 """
 
-from .runner import DEFAULT_ACTOR, DEFAULT_AGENT, SandboxRunner
+from .runner import DEFAULT_ACTOR, DEFAULT_AGENT, STATUS_REFUSED, SandboxRunner
 from .substrate import (
+    ADMISSION_CREDENTIAL_ENV,
+    ADMISSION_ENGINE_BELOW_FLOOR,
+    ADMISSION_ENGINE_UNREACHABLE,
+    ADMISSION_ERROR,
+    ADMISSION_IMAGE_ALLOWLIST_UNAVAILABLE,
+    ADMISSION_IMAGE_CONFIG_REFUSED,
+    ADMISSION_IMAGE_NOT_ALLOWLISTED,
+    ADMISSION_IMAGE_NOT_PINNED,
+    ADMISSION_IMAGE_NOT_RESOLVED,
     EGRESS_NO_ROUTE,
     EGRESS_NOT_GATEWAY,
     EGRESS_NOT_GATEWAY_PROTOCOL,
@@ -17,10 +28,12 @@ from .substrate import (
     LIMIT_PIDS,
     LIMIT_PRECEDENCE,
     LIMIT_TIME,
+    MAX_SHOWN_CHARS,
     OUTCOME_COMPLETED,
     OUTCOME_FAILED,
     TARGET_OFF_NETWORK,
     TARGET_UDP,
+    AdmissionRefused,
     EgressAttempt,
     Limits,
     RunResult,
@@ -31,9 +44,19 @@ from .substrate import (
     TaskIdentity,
     TaskSpec,
     classify_outcome,
+    credential_env_names,
 )
 
 __all__ = [
+    "ADMISSION_CREDENTIAL_ENV",
+    "ADMISSION_ENGINE_BELOW_FLOOR",
+    "ADMISSION_ENGINE_UNREACHABLE",
+    "ADMISSION_ERROR",
+    "ADMISSION_IMAGE_ALLOWLIST_UNAVAILABLE",
+    "ADMISSION_IMAGE_CONFIG_REFUSED",
+    "ADMISSION_IMAGE_NOT_ALLOWLISTED",
+    "ADMISSION_IMAGE_NOT_PINNED",
+    "ADMISSION_IMAGE_NOT_RESOLVED",
     "DEFAULT_ACTOR",
     "DEFAULT_AGENT",
     "EGRESS_NOT_GATEWAY",
@@ -45,10 +68,13 @@ __all__ = [
     "LIMIT_PIDS",
     "LIMIT_PRECEDENCE",
     "LIMIT_TIME",
+    "MAX_SHOWN_CHARS",
     "OUTCOME_COMPLETED",
     "OUTCOME_FAILED",
+    "STATUS_REFUSED",
     "TARGET_OFF_NETWORK",
     "TARGET_UDP",
+    "AdmissionRefused",
     "EgressAttempt",
     "Limits",
     "RunResult",
@@ -60,4 +86,5 @@ __all__ = [
     "TaskIdentity",
     "TaskSpec",
     "classify_outcome",
+    "credential_env_names",
 ]

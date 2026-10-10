@@ -2,8 +2,19 @@
 
 Lifecycle per task:
 
+0. ``admit`` first decides whether the task may run at all, before any
+   container or network exists and in this order: no credential-shaped env
+   name; the image is digest-pinned and on the approved allowlist
+   (``catalogue/images.json``, see ``poc/sandbox/images.py``); the engine is at
+   least MIN_ENGINE_VERSION; the engine's image for that reference resolves to
+   the allowlisted digest and declares no volumes and no loader (``LD_*``)
+   environment. A refusal raises ``AdmissionRefused`` (the runner records it as
+   an admission denial), and so does any unexpected failure during admission.
+   The container is then started from the *resolved image id*, with
+   ``--pull never``, so what was checked is what runs.
 1. ``admit``: issue a task identity and start a fresh container whose PID 1 is
-   the supervisor (``supervisor.sh``) running as SUPERVISOR_UID. Isolation is
+   the supervisor (``supervisor.sh``) running as SUPERVISOR_UID. The image's
+   own ENTRYPOINT, CMD and HEALTHCHECK are overridden. Isolation is
    set by the container runtime before any agent code exists: non-root,
    read-only rootfs, ``--cap-drop=ALL``, ``no-new-privileges``, no mounts besides
    a private tmpfs workdir, plus CPU/memory/pids caps. Network: ``none``, or,
@@ -24,16 +35,28 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
 
+from .. import images as image_allowlist
 from ..substrate import (
+    ADMISSION_CREDENTIAL_ENV,
+    ADMISSION_ENGINE_BELOW_FLOOR,
+    ADMISSION_ENGINE_UNREACHABLE,
+    ADMISSION_ERROR,
+    ADMISSION_IMAGE_ALLOWLIST_UNAVAILABLE,
+    ADMISSION_IMAGE_CONFIG_REFUSED,
+    ADMISSION_IMAGE_NOT_ALLOWLISTED,
+    ADMISSION_IMAGE_NOT_PINNED,
+    ADMISSION_IMAGE_NOT_RESOLVED,
     LIMIT_CPU,
     LIMIT_MEMORY,
     LIMIT_PIDS,
     LIMIT_TIME,
+    AdmissionRefused,
     Limits,
     RunResult,
     SandboxError,
@@ -44,10 +67,14 @@ from ..substrate import (
     TaskSpec,
     EgressAttempt,
     classify_outcome,
+    credential_env_names,
     order_limits,
+    shown,
 )
 from .network import (
+    INHIBIT_IPV4_OPTION,
     NETWORK_GATEWAY,
+    NETWORK_LABEL,
     NETWORK_NONE,
     GatewayBinding,
     GatewayRoute,
@@ -59,7 +86,16 @@ from .network import (
     resolve_network_mode,
 )
 
-DEFAULT_IMAGE = "alpine:3.20"
+# PID 1 is always this shell running the supervisor script, whatever the
+# image's ENTRYPOINT/CMD say. An absolute path: the image's PATH is not used.
+SUPERVISOR_SHELL = "/bin/sh"
+# Oldest engine admitted. 26.0.2 fixes CVE-2024-32473 (IPv6 left enabled on an
+# IPv4-only/ipv6=false network) and carries the CVE-2024-29018 fix (external
+# DNS from --internal networks); gateway-only egress relies on both.
+# Pre-release engines (any version with a ``-`` suffix) are never admitted.
+MIN_ENGINE_VERSION: tuple[int, int, int] = (26, 0, 2)
+# How long admission waits for each engine call before refusing.
+ADMISSION_TIMEOUT_S = 30.0
 SANDBOX_LABEL = "fa.sandbox"
 TASK_ID_LABEL = "fa.task-id"
 CONTAINER_PREFIX = "fa-sbx-"
@@ -79,6 +115,72 @@ SUPERVISOR_SCRIPT = Path(__file__).with_name("supervisor.sh").read_text(encoding
 
 Counters = dict[str, dict[str, int]]
 
+# Validators: fullmatch (``$`` would accept a trailing newline), ASCII [0-9]
+# (``\d`` and ``str.isdigit`` accept non-ASCII digits such as full-width ones).
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# MAJOR.MINOR.PATCH, optionally +build-metadata (e.g. a distro's ``+dfsg1``).
+# A ``-`` suffix is a pre-release and does not match: refused.
+_ENGINE_VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(\+[0-9A-Za-z.]+)?")
+# Build metadata is split into its alphabetic words; a pre-release word refuses it
+# (``+dev``, ``+rc1``), a word merely containing one does not (``+arc1``, ``+tpm``).
+_PRERELEASE_WORDS = frozenset({"rc", "beta", "alpha", "dev", "tp", "pre", "nightly", "snapshot"})
+_COUNTER = re.compile(r"-?[0-9]+")
+# Image config the sandbox must not inherit: a declared VOLUME becomes a
+# writable anonymous volume despite --read-only; LD_* steers the dynamic loader
+# of every process, the supervisor included.
+_LOADER_ENV = re.compile(r"LD_[A-Za-z0-9_]*", re.IGNORECASE)
+# Labels the platform sets and later trusts (inventory, teardown, the demo's
+# stale sweep). Image labels are inherited by the container, so an image may
+# not carry them. Other labels (e.g. the demo's fa.demo-image) are fine.
+# The two gateway labels are the demo's (poc/agent/demo.py); a test keeps them equal.
+PLATFORM_LABELS = frozenset({SANDBOX_LABEL, TASK_ID_LABEL, NETWORK_LABEL, "fa.gateway", "fa.gateway.deadline"})
+
+
+def engine_version_problem(version: str, floor: tuple[int, int, int] = MIN_ENGINE_VERSION) -> str | None:
+    """Why ``version`` (the engine's ``Server.Version``) is not admitted; None if it is.
+
+    Fails closed: anything but ``MAJOR.MINOR.PATCH[+metadata]`` in ASCII is
+    refused, so is any pre-release (``26.1.0-rc1``, ``27.0.0-dev``, or build
+    metadata naming one), and so is anything older than the floor (pure).
+    """
+    match = _ENGINE_VERSION.fullmatch(version) if isinstance(version, str) else None
+    floor_s = ".".join(map(str, floor))
+    if match is None:
+        return f"unrecognised or pre-release engine version {shown(version)!r}; need a release >= {floor_s}"
+    if match.group(4) and _PRERELEASE_WORDS.intersection(w.lower() for w in re.findall(r"[A-Za-z]+", match.group(4))):
+        return f"engine {version} is a pre-release build; need a release >= {floor_s}"
+    triple = tuple(int(match.group(i)) for i in (1, 2, 3))
+    if triple < floor:
+        return f"engine {version} is older than {floor_s}"
+    return None
+
+
+def image_config_problem(image: dict) -> str | None:
+    """Why an image's own config may not run in a sandbox; None if it may (pure).
+
+    Refused: any declared ``VOLUME``, any ``LD_*`` variable in its ``Env``, and
+    any platform-owned label (PLATFORM_LABELS).
+    """
+    config = image.get("Config") or {}
+    if not isinstance(config, dict):
+        return "image config is unreadable"
+    volumes = config.get("Volumes")
+    if volumes:
+        return f"image declares volumes {shown(sorted(volumes) if isinstance(volumes, dict) else volumes)}"
+    env = config.get("Env") or []
+    if not isinstance(env, list):
+        return "image env is unreadable"
+    loader = [str(e).split("=", 1)[0] for e in env if _LOADER_ENV.fullmatch(str(e).split("=", 1)[0])]
+    if loader:
+        return f"image sets dynamic-loader variables {shown(loader)}"
+    labels = config.get("Labels") or {}
+    if not isinstance(labels, dict):
+        return "image labels are unreadable"
+    owned = sorted(PLATFORM_LABELS.intersection(labels))
+    if owned:
+        return f"image carries platform-owned labels {shown(owned)}"
+    return None
+
 
 def container_name(task_id: str) -> str:
     return f"{CONTAINER_PREFIX}{task_id}"
@@ -93,9 +195,16 @@ def build_run_args(
 ) -> list[str]:
     """``docker`` argv that creates the sandbox for one task (pure; unit-tested).
 
+    ``image`` must be a resolved image id (``sha256:<64 hex>``): admission has
+    already checked it against the allowlist, and an id cannot be repointed.
+    The image's ENTRYPOINT is replaced by SUPERVISOR_SHELL and its CMD by the
+    supervisor script, and ``--`` ends the options before the image.
+
     ``network`` is ``none`` or this task's own gateway network (which then needs
     the resolved ``gateway``); anything else is refused, never passed through.
     """
+    if not isinstance(image, str) or not _IMAGE_ID.fullmatch(image):
+        raise ValueError(f"sandbox image must be a resolved sha256 image id, got {shown(image)!r}")
     task_id = identity.task_id
     deadline_s = math.ceil(limits.timeout_s) + DEADLINE_GRACE_S
     gateway_args: list[str] = []
@@ -145,13 +254,23 @@ def build_run_args(
         # Keep the previous chunk on rotation, so a probe straddling the
         # boundary is still read whole.
         "--log-opt", "max-file=2",
+        # The image cannot put anything else in the sandbox: not its own PID 1,
+        # not a health-check process.
+        "--entrypoint", SUPERVISOR_SHELL,
+        "--no-healthcheck",
+        # Never fetch anything at run time: the image admitted is the local one.
+        "--pull", "never",
+        "--",
         image,
-        "sh", "-c", SUPERVISOR_SCRIPT, "sandbox-supervisor", str(deadline_s),
+        "-c", SUPERVISOR_SCRIPT, "sandbox-supervisor", str(deadline_s),
     ]
 
 
 def build_exec_args(handle: SandboxHandle) -> list[str]:
     """``docker`` argv that runs the task command as the agent uid (pure)."""
+    leaked = credential_env_names(handle.spec.env)
+    if leaked:  # admission refuses these first; never let one reach an argv
+        raise ValueError(f"credential-shaped env names: {leaked}")
     args = [
         "exec",
         "--user", f"{AGENT_UID}:{AGENT_UID}",
@@ -172,7 +291,7 @@ def parse_probe(log: str, seq: int) -> Counters | None:
     for line in log.splitlines():
         if line.startswith(prefix):
             parts = line[len(prefix):].split()
-            if len(parts) == 3 and parts[2].lstrip("-").isdigit():
+            if len(parts) == 3 and _COUNTER.fullmatch(parts[2]):
                 counters.setdefault(parts[0], {})[parts[1]] = int(parts[2])
         elif line.strip() == f"@@end {seq}":
             complete = True
@@ -255,7 +374,7 @@ class DockerSubstrate(SandboxSubstrate):
 
     def __init__(
         self,
-        image: str = DEFAULT_IMAGE,
+        image: str | None = None,
         network: str | None = None,
         docker_bin: str = "docker",
         poll_interval_s: float = 0.5,
@@ -263,8 +382,10 @@ class DockerSubstrate(SandboxSubstrate):
         probe_timeout_s: float = 5.0,
         teardown_timeout_s: float = 30.0,
         gateway: GatewayRoute | None = None,
+        admission_timeout_s: float = ADMISSION_TIMEOUT_S,
     ) -> None:
-        self.image = image
+        self.image = image  # used when a TaskSpec names no image; there is no built-in default
+        self.admission_timeout_s = admission_timeout_s
         self.network = resolve_network_mode(network, gateway)
         self.gateway = gateway
         self.docker_bin = docker_bin
@@ -283,7 +404,7 @@ class DockerSubstrate(SandboxSubstrate):
 
     def admit(self, spec: TaskSpec) -> SandboxHandle:
         identity = TaskIdentity.issue()
-        image = spec.image or self.image
+        image = self._admission(identity, spec)  # refuses before anything is created
         handle = SandboxHandle(
             identity=identity,
             spec=spec,
@@ -380,7 +501,9 @@ class DockerSubstrate(SandboxSubstrate):
         # Ignore the results: the container may already be gone (--rm) or
         # mid-removal, the network may never have been created; the loop below
         # is the source of truth.
-        self._docker("rm", "--force", handle.ref, check=False)
+        # --volumes: no anonymous volume outlives the sandbox (admission already
+        # refuses images that declare one; this is the second layer).
+        self._docker("rm", "--force", "--volumes", handle.ref, check=False)
         with_network = self.network == NETWORK_GATEWAY
         give_up = time.monotonic() + self.teardown_timeout_s
         while True:
@@ -409,6 +532,101 @@ class DockerSubstrate(SandboxSubstrate):
             infos.append(SandboxInfo(task_id=tid, ref=name, state=state))
         return infos
 
+    # -- admission -------------------------------------------------------------
+
+    def _admission(self, identity: TaskIdentity, spec: TaskSpec) -> str:
+        """Every admission check; returns the resolved image id to run.
+
+        The checks that need no engine call come first, so a refused env name
+        or image reference never reaches the engine at all. Any failure that is
+        not already an ``AdmissionRefused`` is turned into one (ADMISSION_ERROR),
+        so every refusal can be recorded.
+        """
+        try:
+            leaked = credential_env_names(spec.env)
+            if leaked:
+                raise AdmissionRefused(
+                    identity, ADMISSION_CREDENTIAL_ENV, f"env:{leaked[0]}",
+                    f"refusing credential-shaped env name(s) {leaked}: credentials stay with the gateway",
+                )
+            requested = spec.image if spec.image is not None else self.image
+            entry = self._allowlisted(identity, requested)
+            self._check_engine(identity)
+            return self._resolve_image(identity, requested, entry)
+        except AdmissionRefused:
+            raise
+        except Exception as exc:
+            raise AdmissionRefused(
+                identity, ADMISSION_ERROR, spec.image if spec.image is not None else self.image,
+                f"admission failed ({type(exc).__name__}: {exc}); refusing",
+            ) from exc
+
+    def _allowlisted(self, identity: TaskIdentity, requested: str | None) -> image_allowlist.ImageEntry:
+        try:
+            ref = image_allowlist.parse_image_ref(requested)
+        except ValueError as exc:
+            raise AdmissionRefused(identity, ADMISSION_IMAGE_NOT_PINNED, requested, str(exc)) from exc
+        try:
+            allowlist = image_allowlist.load_image_allowlist()
+        except image_allowlist.ImageAllowlistError as exc:
+            raise AdmissionRefused(
+                identity, ADMISSION_IMAGE_ALLOWLIST_UNAVAILABLE, requested, f"refusing every image: {exc}"
+            ) from exc
+        entry = allowlist.match(ref)
+        if entry is None:
+            raise AdmissionRefused(
+                identity, ADMISSION_IMAGE_NOT_ALLOWLISTED, requested,
+                f"image {shown(requested)!r} is not on the approved image allowlist",
+            )
+        return entry
+
+    def engine_version(self) -> str:
+        """The engine's own version (``Server.Version``), as the engine reports it."""
+        proc = self._docker("version", "--format", "{{.Server.Version}}", check=False, timeout=self.admission_timeout_s)
+        if proc.returncode != 0:
+            raise SandboxError(f"docker version failed: {proc.stderr.strip()}")
+        return proc.stdout.strip()
+
+    def _check_engine(self, identity: TaskIdentity) -> str:
+        """Fail closed unless the engine answers and is a release >= MIN_ENGINE_VERSION."""
+        try:
+            version = self.engine_version()
+        except SandboxError as exc:
+            raise AdmissionRefused(identity, ADMISSION_ENGINE_UNREACHABLE, "engine:unreachable", str(exc)) from exc
+        problem = engine_version_problem(version)
+        if problem is not None:
+            raise AdmissionRefused(identity, ADMISSION_ENGINE_BELOW_FLOOR, f"engine:{version or 'unknown'}", problem)
+        return version
+
+    def _resolve_image(self, identity: TaskIdentity, requested: str, entry: image_allowlist.ImageEntry) -> str:
+        """The engine's image id for ``requested``, if it is the allowlisted image
+        and its config may run in a sandbox."""
+        try:
+            proc = self._docker("image", "inspect", requested, check=False, timeout=self.admission_timeout_s)
+        except SandboxError as exc:
+            raise AdmissionRefused(identity, ADMISSION_ENGINE_UNREACHABLE, requested, str(exc)) from exc
+        image: dict = {}
+        if proc.returncode == 0:
+            try:
+                (image,) = json.loads(proc.stdout)
+            except (ValueError, TypeError):
+                image = {}
+        image_id = image.get("Id") if isinstance(image, dict) else None
+        if not isinstance(image_id, str) or not _IMAGE_ID.fullmatch(image_id):
+            raise AdmissionRefused(
+                identity, ADMISSION_IMAGE_NOT_RESOLVED, requested,
+                f"image {shown(requested)!r} is not present on the engine (admission never pulls)",
+            )
+        if not image_allowlist.resolved_matches(entry, image):
+            raise AdmissionRefused(
+                identity, ADMISSION_IMAGE_NOT_RESOLVED, requested,
+                f"image {shown(requested)!r} resolves to {image_id}, which does not carry the allowlisted digest",
+            )
+        problem = image_config_problem(image)
+        if problem is not None:
+            raise AdmissionRefused(identity, ADMISSION_IMAGE_CONFIG_REFUSED, requested, problem)
+        return image_id
+
     # -- internals -------------------------------------------------------------
 
     def _docker(
@@ -423,6 +641,8 @@ class DockerSubstrate(SandboxSubstrate):
             )
         except FileNotFoundError as exc:
             raise SandboxError(f"docker CLI not found: {self.docker_bin}") from exc
+        except OSError as exc:  # e.g. PermissionError: the CLI is not executable
+            raise SandboxError(f"docker CLI could not be started: {exc}") from exc
         except subprocess.TimeoutExpired as exc:
             raise SandboxError(f"docker {args[0]} timed out after {timeout}s") from exc
         if check and proc.returncode != 0:
@@ -513,6 +733,10 @@ class DockerSubstrate(SandboxSubstrate):
         info = self._inspect_json("network", net)
         members = set((info.get("Containers") or {}).keys())
         problems = []
+        if info.get("Driver") != "bridge":
+            problems.append(f"driver is {info.get('Driver')!r}, not 'bridge'")
+        if (info.get("Options") or {}).get(INHIBIT_IPV4_OPTION) != "true":
+            problems.append("host address not inhibited (inhibit_ipv4 is not set)")
         if info.get("Internal") is not True:
             problems.append("not internal")
         if info.get("EnableIPv6"):
@@ -545,10 +769,13 @@ class DockerSubstrate(SandboxSubstrate):
 
 
 __all__ = [
+    "ADMISSION_TIMEOUT_S",
     "AGENT_UID",
-    "DEFAULT_IMAGE",
+    "MIN_ENGINE_VERSION",
     "OUTPUT_LIMIT_BYTES",
+    "PLATFORM_LABELS",
     "SANDBOX_LABEL",
+    "SUPERVISOR_SHELL",
     "SUPERVISOR_UID",
     "TASK_ID_LABEL",
     "WORKDIR",
@@ -558,5 +785,7 @@ __all__ = [
     "build_exec_args",
     "build_run_args",
     "container_name",
+    "engine_version_problem",
+    "image_config_problem",
     "parse_probe",
 ]
