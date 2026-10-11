@@ -568,25 +568,55 @@ def test_privileged_operations_are_refused(substrate, runner, attempt, script, r
 
 
 # --------------------------------------------------------------------------- #
+# Scenario: A limit breach is recorded as the task outcome
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def recorded(substrate: DockerSubstrate, tmp_path: Path):
+    """A runner that writes the evidence chain, and the log it writes to."""
+    log = tmp_path / "evidence.jsonl"
+    return SandboxRunner(substrate, EvidenceWriter(log), actor=ACTOR, agent=AGENT), log
+
+
+def assert_breach_recorded(log: Path, result, limit: str) -> None:
+    """The task's chain: its admission, exactly one outcome naming the breach, reconciling clean."""
+    chain = read_chain(log, result.task_id)
+    assert [r.event for r in chain] == ["admission", "outcome"], [r.event for r in chain]
+    assert all((r.task_id, r.actor, r.agent) == (result.task_id, ACTOR, AGENT) for r in chain)
+    assert chain[0].decision == "allow"
+    outcome = chain[1]
+    assert outcome.detail["status"] == f"killed:{limit}"
+    assert limit in outcome.detail["limits_exceeded"]
+    assert outcome.detail["status"] == result.outcome
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
+
+
+# --------------------------------------------------------------------------- #
 # Scenario: A runaway task is terminated within its limits
 # --------------------------------------------------------------------------- #
 
 
 # @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_wall_clock_runaway_is_killed(substrate, runner):
+def test_wall_clock_runaway_is_killed(substrate, recorded):
+    runner, log = recorded
     result = runner.run_task(sh("echo started; sleep 60; echo never", timeout_s=2))
     assert result.outcome == "killed:time", result
     assert result.killed and not result.succeeded
     assert LIMIT_TIME in result.limits_exceeded
     assert 2 <= result.duration_s < 15
     assert "never" not in result.stdout
+    assert_breach_recorded(log, result, LIMIT_TIME)
     assert_gone(substrate, result.task_id)
 
 
 # @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_memory_runaway_is_killed(substrate, runner):
+def test_memory_runaway_is_killed(substrate, recorded):
+    runner, log = recorded
     # dd allocates its 128 MiB block buffer, far above the 32 MiB cap.
     result = runner.run_task(
         sh("dd if=/dev/zero of=/dev/null bs=128M count=1; echo after-dd", memory_mb=32, timeout_s=30)
@@ -594,27 +624,34 @@ def test_memory_runaway_is_killed(substrate, runner):
     assert result.outcome == "killed:memory", result
     assert result.limits_exceeded[0] == LIMIT_MEMORY
     assert result.duration_s < 30
+    assert_breach_recorded(log, result, LIMIT_MEMORY)
     assert_gone(substrate, result.task_id)
 
 
 # @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_process_runaway_is_killed(substrate, runner):
+def test_process_runaway_is_killed(substrate, recorded):
+    runner, log = recorded
     script = "i=0; while [ $i -lt 200 ]; do sleep 60 >/dev/null 2>&1 & i=$((i+1)); done; wait"
     result = runner.run_task(sh(script, pids=16, timeout_s=30))
     assert result.outcome == "killed:pids", result
     assert result.limits_exceeded[0] == LIMIT_PIDS
     assert result.duration_s < 20  # terminated on the breach, not at the timeout
+    assert_breach_recorded(log, result, LIMIT_PIDS)
     assert_gone(substrate, result.task_id)
 
 
 # @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_processor_runaway_is_killed(substrate, runner):
+def test_processor_runaway_is_killed(substrate, recorded):
+    runner, log = recorded
     result = runner.run_task(sh("while :; do :; done", cpus=1, cpu_seconds=1, timeout_s=30))
     assert result.outcome == "killed:cpu", result
     assert result.limits_exceeded[0] == LIMIT_CPU
     assert result.duration_s < 20  # terminated on the breach, not at the timeout
+    assert_breach_recorded(log, result, LIMIT_CPU)
     assert_gone(substrate, result.task_id)
 
 
