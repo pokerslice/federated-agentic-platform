@@ -2,6 +2,7 @@
 
 from .log import EvidenceWriter, read_chain, read_records
 from .reconcile import (
+    EVIDENCE_GAP,
     WRITER_EVENTS,
     WRITER_GATEWAY,
     WRITER_RUNNER,
@@ -17,22 +18,28 @@ from .reconcile import (
 from .schema import (
     DECISION_ALLOW,
     DECISION_DENY,
+    DEFAULT_ACTOR,
+    DEFAULT_AGENT,
     EVENT_ADMISSION,
     EVENT_EGRESS_ATTEMPT,
     EVENT_OUTCOME,
     EVENT_TOOL_CALL,
     EvidenceError,
     EvidenceRecord,
+    require_identity,
     validate,
 )
 
 __all__ = [
     "DECISION_ALLOW",
     "DECISION_DENY",
+    "DEFAULT_ACTOR",
+    "DEFAULT_AGENT",
     "EVENT_ADMISSION",
     "EVENT_EGRESS_ATTEMPT",
     "EVENT_OUTCOME",
     "EVENT_TOOL_CALL",
+    "EVIDENCE_GAP",
     "WRITER_EVENTS",
     "WRITER_GATEWAY",
     "WRITER_RUNNER",
@@ -49,5 +56,6 @@ __all__ = [
     "reconcile",
     "reconcile_file",
     "reconcile_sources",
+    "require_identity",
     "validate",
 ]

@@ -5,6 +5,13 @@ and each record is emitted as a single ``write`` of one complete line, so
 concurrent writers cannot interleave partial lines and nothing already written
 is rewritten or truncated. Records are validated before they are written — a
 non-conformant record (e.g. a denial without a reason) never reaches the log.
+
+Every way a record can fail to become one line of UTF-8 (not JSON-serialisable,
+a non-finite number, nested too deeply, an unpaired surrogate) is an
+``EvidenceError`` raised before the file is opened, so a caller handling
+``EvidenceError``/``OSError`` handles every write failure. Each append ends
+with ``fsync``; async callers run it in a worker thread
+(``anyio.to_thread.run_sync``), never on the event loop.
 """
 
 from __future__ import annotations
@@ -32,7 +39,18 @@ def serialise(record: EvidenceRecord) -> str:
     try:
         return json.dumps(record.to_dict(), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError) as exc:
-        raise EvidenceError(f"record is not JSON-serialisable: {exc}") from exc
+        raise EvidenceError(f"record is not JSON-serialisable: {str(exc)[:200]}") from exc
+    except RecursionError as exc:
+        raise EvidenceError("record is not JSON-serialisable: nested too deeply") from exc
+
+
+def encode_line(record: EvidenceRecord) -> bytes:
+    """One record as the exact bytes appended: a UTF-8 JSON line with its newline."""
+    text = serialise(record) + "\n"
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError as exc:  # an unpaired surrogate in a string field
+        raise EvidenceError(f"record is not UTF-8 encodable: {exc.reason} at position {exc.start}") from exc
 
 
 class EvidenceWriter:
@@ -40,10 +58,12 @@ class EvidenceWriter:
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
-        self._lock = threading.Lock()
+        # Reentrant: record() holds it while it timestamps and appends, so with
+        # concurrent writers the timestamps in the file never go backwards.
+        self._lock = threading.RLock()
 
     def append(self, record: EvidenceRecord) -> EvidenceRecord:
-        line = (serialise(record) + "\n").encode("utf-8")
+        line = encode_line(record)
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
@@ -69,20 +89,25 @@ class EvidenceWriter:
         detail: dict[str, Any] | None = None,
         ts: str | None = None,
     ) -> EvidenceRecord:
-        """Build, validate and append one record; raises ``EvidenceError`` if invalid."""
-        return self.append(
-            EvidenceRecord(
-                ts=ts if ts is not None else utc_now(),
-                task_id=task_id,
-                actor=actor,
-                agent=agent,
-                event=event,
-                decision=decision,
-                target=target,
-                reason=reason,
-                detail=detail,
+        """Build, validate and append one record; raises ``EvidenceError`` if invalid.
+
+        Without an explicit ``ts`` the timestamp is taken under the writer's
+        lock, together with the append, so file order is timestamp order.
+        """
+        with self._lock:
+            return self.append(
+                EvidenceRecord(
+                    ts=ts if ts is not None else utc_now(),
+                    task_id=task_id,
+                    actor=actor,
+                    agent=agent,
+                    event=event,
+                    decision=decision,
+                    target=target,
+                    reason=reason,
+                    detail=detail,
+                )
             )
-        )
 
     def admission(
         self, *, task_id: str, actor: str, agent: str, decision: str = DECISION_ALLOW, **kw: Any

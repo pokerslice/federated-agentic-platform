@@ -42,6 +42,12 @@ DECISIONS = (DECISION_ALLOW, DECISION_DENY)
 
 # Field order is the serialisation order; keep it stable.
 FIELDS = ("ts", "task_id", "actor", "agent", "event", "decision", "target", "reason", "detail")
+IDENTITY_FIELDS = ("task_id", "actor", "agent")
+
+# Who a record is attributed to when the operator names no one. Shared by the
+# sandbox runner and the MCP gateway, so neither has to import the other.
+DEFAULT_ACTOR = "platform-operator"
+DEFAULT_AGENT = "agent-task"
 
 
 class EvidenceError(ValueError):
@@ -60,6 +66,17 @@ def _require_str(name: str, value: Any, *, nullable: bool) -> None:
         return
     if not isinstance(value, str) or not value.strip():
         raise EvidenceError(f"{name} must be a non-empty string, got {value!r}")
+
+
+def require_identity(task_id: Any, actor: Any, agent: Any) -> None:
+    """Raise ``EvidenceError`` unless each identity field is a non-empty string.
+
+    The one rule for the ids every record carries; anything that binds a task
+    identity before records are written (e.g. the gateway's ``TaskContext``)
+    checks it here too.
+    """
+    for name, value in zip(IDENTITY_FIELDS, (task_id, actor, agent)):
+        _require_str(name, value, nullable=False)
 
 
 def _require_utc_timestamp(value: Any) -> None:
@@ -110,8 +127,7 @@ def validate(data: Any) -> None:
         raise EvidenceError(f"record has unknown fields: {', '.join(extra)}")
 
     _require_utc_timestamp(data["ts"])
-    for name in ("task_id", "actor", "agent"):
-        _require_str(name, data[name], nullable=False)
+    require_identity(*(data[name] for name in IDENTITY_FIELDS))
 
     event = data["event"]
     if event not in EVENTS:

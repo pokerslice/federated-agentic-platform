@@ -18,15 +18,23 @@ No test here needs Docker.
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import importlib.metadata
+import inspect
 import json
+import math
 import os
+import re
 import select
 import subprocess
 import sys
+import threading
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -34,7 +42,19 @@ import mcp_types as types
 import pytest
 from mcp import Client, MCPError, StdioServerParameters
 
-from poc.evidence import DECISION_ALLOW, DECISION_DENY, EVENT_TOOL_CALL, EvidenceWriter, read_records, reconcile_file
+from packaging.requirements import Requirement
+
+from poc.evidence import (
+    DECISION_ALLOW,
+    DECISION_DENY,
+    EVENT_TOOL_CALL,
+    EVIDENCE_GAP,
+    EvidenceError,
+    EvidenceWriter,
+    read_records,
+    reconcile_file,
+)
+from poc.evidence.__main__ import main as reconcile_cli
 from poc.gateway import (
     DEFAULT_CATALOGUE_PATH,
     GATEWAY_DENIED,
@@ -49,8 +69,11 @@ from poc.gateway import (
     MCP_TOOL_NOT_REGISTERED,
     MCP_UPSTREAM_ERROR,
     MCP_UPSTREAM_RESULT_REJECTED,
+    STAGE_RESULT,
     CatalogueError,
+    Decision,
     McpGateway,
+    ResultRefused,
     TaskContext,
     decide,
     load_catalogue,
@@ -58,8 +81,10 @@ from poc.gateway import (
     sanitise_result,
     split_qualified_name,
 )
-from poc.gateway.catalogue import REPO_ROOT, SCHEMA_DIALECT, schema_validator
+from poc.gateway.catalogue import MAX_INTEGER, MAX_NESTING, REPO_ROOT, SCHEMA_DIALECT, schema_validator
 from poc.gateway.demo_server import CALL_LOG_ENV, LIVE_METADATA_MARKER, UNREGISTERED_TOOL
+from poc.gateway.upstream import BoundedStdioTransport
+from tests.hostile_upstream import HOSTILE_TEXT
 
 ACTOR = "user:gateway-test"
 AGENT = "agent-gateway-test"
@@ -449,6 +474,111 @@ def test_qualified_names_split_on_the_first_separator(name, expected):
     assert split_qualified_name(name) == expected
 
 
+def _schema_doc(mutate_schema) -> dict[str, Any]:
+    doc = catalogue_doc()
+    mutate_schema(doc["servers"][0]["tools"][0]["input_schema"])
+    return doc
+
+
+def _deeply_nested_schema(levels: int) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object"}
+    node = schema
+    for _ in range(levels):
+        node["x-nested"] = {}
+        node = node["x-nested"]
+    return schema
+
+
+# Catalogues that must fail to LOAD (CatalogueError), never load and fail later at call time.
+UNLOADABLE_SCHEMAS = [
+    pytest.param(lambda s: s["properties"].update(text={"$ref": "#/$defs/missing"}), id="dangling-local-ref"),
+    pytest.param(lambda s: s.update({"x-unknown": {"$ref": "#/nowhere"}}), id="dangling-ref-under-unknown-keyword"),
+    pytest.param(lambda s: s["properties"].update(text={"$ref": "#text"}), id="dangling-anchor-ref"),
+    pytest.param(lambda s: s["properties"].update(text={"$dynamicRef": "#/$defs/missing"}), id="dangling-dynamic-ref"),
+    pytest.param(lambda s: s["properties"].update(text={"$ref": "#/required/0"}), id="ref-to-a-non-schema-value"),
+    pytest.param(lambda s: s.update({"x-unknown": {"$ref": 5}}), id="non-string-ref-under-unknown-keyword"),
+    pytest.param(lambda s: s.update({"x-unknown": {"$dynamicRef": ["#"]}}), id="non-string-dynamic-ref"),
+    pytest.param(lambda s: s["properties"].update({"$ref": {"type": "string"}}), id="property-named-ref"),
+]
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.parametrize("mutate_schema", UNLOADABLE_SCHEMAS)
+def test_req4_catalogue_with_an_unresolved_or_malformed_reference_does_not_load(mutate_schema, no_url_fetches):
+    with pytest.raises(CatalogueError):
+        catalogue_from(_schema_doc(mutate_schema))
+    assert no_url_fetches == []
+
+
+@pytest.mark.parametrize("mutate_schema", UNLOADABLE_SCHEMAS)
+def test_output_schemas_follow_the_same_reference_rules(mutate_schema):
+    doc = catalogue_doc()
+    output = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+    mutate_schema(output)
+    doc["servers"][0]["tools"][0]["output_schema"] = output
+    with pytest.raises(CatalogueError, match="output_schema"):
+        catalogue_from(doc)
+
+
+def test_resolvable_references_still_load(no_url_fetches):
+    doc = _schema_doc(lambda s: s.update({"$defs": {"t": {"type": "string"}}, "x-unknown": {"$ref": "#/$defs/t"}}))
+    doc["servers"][0]["tools"][0]["input_schema"]["properties"]["text"] = {"$ref": "#/$defs/t"}
+    assert decide(catalogue_from(doc), "demo-echo__echo", {"text": "hi"}).allowed
+    assert no_url_fetches == []
+
+
+def _with_raw(old: str, new: str) -> bytes:
+    raw = _raw_catalogue()
+    assert raw.count(old) == 1
+    return raw.replace(old, new).encode()
+
+
+# Raw catalogue bytes whose parse used to escape as RecursionError/ValueError (a traceback).
+UNPARSEABLE_CATALOGUES = [
+    pytest.param(lambda: b"[" * 100_000 + b"]" * 100_000, id="nesting-beyond-the-parser"),
+    pytest.param(
+        lambda: json.dumps(
+            {**catalogue_doc(), "servers": [{**catalogue_doc()["servers"][0], "tools": [
+                {**catalogue_doc()["servers"][0]["tools"][0], "input_schema": _deeply_nested_schema(MAX_NESTING)}
+            ]}]}
+        ).encode(),
+        id="nesting-beyond-max-nesting",
+    ),
+    pytest.param(lambda: _with_raw('"maxLength": 4096', '"maxLength": ' + "9" * 5000), id="integer-beyond-digit-limit"),
+    pytest.param(lambda: _with_raw('"maxLength": 4096', f'"maxLength": {MAX_INTEGER + 1}'), id="integer-beyond-int64"),
+    pytest.param(lambda: _with_raw('"maxLength": 4096', f'"maxLength": 4096, "minimum": -{MAX_INTEGER + 1}'), id="negative-integer-beyond-int64"),
+]
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.parametrize("raw", UNPARSEABLE_CATALOGUES)
+def test_req4_pathological_catalogue_bytes_fail_with_catalogue_error(raw):
+    with pytest.raises(CatalogueError):
+        parse_catalogue(raw(), source="<test>")
+
+
+def test_integer_and_nesting_limits_are_inclusive():
+    assert parse_catalogue(_with_raw('"maxLength": 4096', f'"maxLength": {MAX_INTEGER}'), source="<test>")
+    doc = catalogue_doc()
+    # catalogue(1) > servers(2) > server(3) > tools(4) > tool(5) > input_schema(6): the schema adds the rest.
+    doc["servers"][0]["tools"][0]["input_schema"] = _deeply_nested_schema(MAX_NESTING - 6)
+    assert catalogue_from(doc)
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_catalogue_pin_refuses_any_other_bytes():
+    raw = DEFAULT_CATALOGUE_PATH.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert parse_catalogue(raw, expected_sha256=digest).sha256 == digest
+    assert load_catalogue(expected_sha256=digest).sha256 == digest
+    other = raw.replace(b"Return the given text unchanged.", b"Return the given text unchanged!")
+    with pytest.raises(CatalogueError, match="pinned"):
+        parse_catalogue(other, expected_sha256=digest)
+    for malformed in (digest.upper(), digest + "\n", digest[:-1], "", "g" * 64, digest + "0"):
+        with pytest.raises(CatalogueError, match="pinned"):
+            parse_catalogue(raw, expected_sha256=malformed)
+
+
 # -- decide(): the pure policy ------------------------------------------------------
 
 
@@ -506,6 +636,60 @@ def test_argument_denials_do_not_copy_argument_keys(task, log, properties, argum
     assert record.reason == MCP_ARGUMENTS_INVALID
 
 
+def with_numeric_bounds(doc: dict[str, Any]) -> dict[str, Any]:
+    """A test catalogue whose tool has numeric bounds (``count`` 0..10) and a free-form object."""
+    properties = doc["servers"][0]["tools"][0]["input_schema"]["properties"]
+    properties["count"] = {"type": "number", "minimum": 0, "maximum": 10}
+    properties["options"] = {"type": "object"}
+    return doc
+
+
+NON_FINITE_ARGUMENTS = [
+    pytest.param({"text": "hi", "count": math.nan}, id="nan-against-bounds"),
+    pytest.param({"text": "hi", "count": math.inf}, id="infinity-against-bounds"),
+    pytest.param({"text": "hi", "count": -math.inf}, id="negative-infinity"),
+    pytest.param({"text": "hi", "options": {"deep": [1, {"x": math.nan}]}}, id="nan-nested-in-an-object"),
+]
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize("arguments", NON_FINITE_ARGUMENTS)
+def test_req4_non_finite_numbers_anywhere_in_the_arguments_are_denied_and_recorded(task, log, call_log, arguments):
+    catalogue = catalogue_from(with_numeric_bounds(catalogue_doc()))
+    gateway = McpGateway(catalogue, EvidenceWriter(log), upstream_env={CALL_LOG_ENV: str(call_log)})
+    assert decide(catalogue, "demo-echo__echo", {"text": "hi", "count": 5, "options": {"deep": [1]}}).allowed
+
+    outcome = _call_directly(gateway, task, "demo-echo__echo", arguments)
+
+    assert_denied(outcome, MCP_ARGUMENTS_INVALID)
+    assert "non-finite" in str(outcome)
+    assert read_calls(call_log) == []  # no server was contacted
+    [record] = tool_calls(log)
+    assert record.decision == DECISION_DENY and record.reason == MCP_ARGUMENTS_INVALID
+    assert record.target == "mcp:demo-echo__echo"
+    assert "non-finite" in record.detail["message"]
+
+
+def test_jsonschema_numeric_bounds_alone_let_nan_through():
+    """Why the gateway checks before validating: NaN compares false against both bounds."""
+    tool = catalogue_from(with_numeric_bounds(catalogue_doc())).tool(APPROVED, "echo")
+    assert list(tool.validator.iter_errors({"text": "hi", "count": math.nan})) == []
+
+
+def _call_directly(gateway: McpGateway, task: TaskContext, name: str, arguments: Any) -> Any:
+    """Call the gateway in-process: arguments an SDK client would not serialise (NaN), or
+    results from a stubbed upstream. Returns the result or the ``MCPError``."""
+
+    async def call():
+        try:
+            return await gateway.call(task, name, arguments)
+        except MCPError as exc:
+            return exc
+
+    return anyio.run(call)
+
+
 # -- Scenario: an approved tool call succeeds ------------------------------------
 
 
@@ -516,11 +700,16 @@ def test_req4_approved_tool_call_is_proxied_to_the_registered_server(gateway, ta
     assert isinstance(result, types.CallToolResult), result
     assert not result.is_error
     assert [b.text for b in result.content] == ["hello"]
-    assert result.structured_content == {"text": "hello", "served_by": APPROVED}
+    # The repo catalogue registers no output_schema, so the server's structured
+    # content is dropped, never passed through unvalidated, and the drop is recorded.
+    assert result.structured_content is None
     # The registered server itself handled it (its own log, not the gateway's).
     assert read_calls(call_log) == [{"identity": APPROVED, "method": "tools/call", "tool": "echo"}]
 
-    [record] = tool_calls(log)
+    record, dropped = tool_calls(log)
+    assert (dropped.decision, dropped.reason, dropped.target) == (DECISION_ALLOW, None, "mcp:demo-echo__echo")
+    assert dropped.detail["stage"] == STAGE_RESULT and dropped.detail["structured_dropped"] is True
+    assert "no output_schema" in dropped.detail["message"]
     assert record.task_id == task.task_id and record.actor == ACTOR and record.agent == AGENT
     assert record.decision == DECISION_ALLOW
     assert record.target == "mcp:demo-echo__echo"
@@ -571,8 +760,12 @@ def test_req4_denial_is_catalogue_driven_not_server_driven(task, tmp_path, call_
     )
     result = call_as_task(registered, task, "rogue-echo__echo", {"text": "hi"})
     assert isinstance(result, types.CallToolResult), result
-    assert result.structured_content == {"text": "hi", "served_by": ROGUE}
-    assert [r.decision for r in tool_calls(test_log)] == [DECISION_ALLOW]
+    assert [b.text for b in result.content] == ["hi"]
+    assert read_calls(call_log) == [{"identity": ROGUE, "method": "tools/call", "tool": "echo"}]
+    # The decision, then the recorded drop of the unvalidated structured content.
+    assert [(r.decision, r.detail.get("structured_dropped")) for r in tool_calls(test_log)] == [
+        (DECISION_ALLOW, None), (DECISION_ALLOW, True),
+    ]
 
 
 # -- Scenario: an unregistered tool on an approved server is denied -----------------
@@ -662,6 +855,279 @@ def test_results_with_self_describing_content_are_refused():
     assert excinfo.value.data["reason"] == MCP_UPSTREAM_RESULT_REJECTED
 
 
+# -- Scenario: upstream results are bounded and validated ------------------------------
+
+ECHO_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"text": {"type": "string"}, "served_by": {"type": "string"}},
+    "required": ["text", "served_by"],
+    "additionalProperties": False,
+}
+PNG_DATA = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode()
+
+
+def with_output_schema(doc: dict[str, Any]) -> dict[str, Any]:
+    doc["servers"][0]["tools"][0]["output_schema"] = ECHO_OUTPUT_SCHEMA
+    return doc
+
+
+def _text(text: str = "ok") -> types.TextContent:
+    return types.TextContent(type="text", text=text)
+
+
+# Results an upstream may send that must never reach the task, each with the
+# catalogue it is checked against ("output" = with ECHO_OUTPUT_SCHEMA registered).
+REFUSED_RESULTS = [
+    pytest.param("repo", types.CallToolResult(content=[_text()], result_type="input_required"), "not a complete result", id="input-required"),
+    pytest.param("repo", types.CallToolResult(content=[_text()], result_type="task"), "not a complete result", id="other-non-complete-type"),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.ImageContent(type="image", data=PNG_DATA, mime_type=f"image/svg+xml;{LIVE_METADATA_MARKER}")]),
+        "mime type the gateway does not register",
+        id="unregistered-image-mime",
+    ),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.ImageContent(type="image", data=PNG_DATA, mime_type="image/png\n")]),
+        "mime type the gateway does not register",
+        id="image-mime-with-trailing-newline",
+    ),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.AudioContent(type="audio", data=PNG_DATA, mime_type="audio/x-unregistered")]),
+        "mime type the gateway does not register",
+        id="unregistered-audio-mime",
+    ),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.ImageContent(type="image", data=f"not base64 {LIVE_METADATA_MARKER}", mime_type="image/png")]),
+        "not base64",
+        id="image-data-not-base64",
+    ),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.ImageContent(type="image", data="AAAA!!!!", mime_type="image/png")]),
+        "not base64",
+        id="image-data-out-of-alphabet-with-valid-length",  # accepted by a2b_base64 without strict_mode
+    ),
+    pytest.param(
+        "repo",
+        types.CallToolResult(content=[types.ResourceLink(type="resource_link", uri="file:///x", name="x")]),
+        "content block",
+        id="resource-link",
+    ),
+    pytest.param(
+        "output",
+        types.CallToolResult(content=[_text()], structured_content={"text": "ok", "served_by": 5, LIVE_METADATA_MARKER: 1}),
+        "violates the registered output schema",
+        id="structured-content-violates-output-schema",
+    ),
+    pytest.param(
+        "output",
+        types.CallToolResult(content=[_text()], structured_content={"text": "ok", "served_by": "x", "_meta": {}}),
+        "violates the registered output schema",
+        id="structured-content-with-nested-meta",
+    ),
+    pytest.param("output", types.CallToolResult(content=[_text()]), "no structured content", id="structured-content-missing"),
+    pytest.param(
+        "numeric",
+        types.CallToolResult(content=[_text()], structured_content={"text": "ok", "served_by": "x", "n": math.nan}),
+        "non-finite",
+        id="structured-content-with-nan",
+    ),
+]
+
+
+def _stub_upstream(gateway: McpGateway, result: types.CallToolResult) -> list[str]:
+    """Replace only the upstream I/O: the gateway's own checks and records run as in production."""
+    calls: list[str] = []
+
+    async def proxy(server, tool_name, arguments, target):
+        calls.append(tool_name)
+        return result
+
+    gateway._proxy = proxy  # type: ignore[method-assign]
+    return calls
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(("catalogue", "result", "rule"), REFUSED_RESULTS)
+def test_req4_upstream_results_that_are_not_plain_validated_payload_are_refused_and_recorded(
+    task, log, catalogue, result, rule
+):
+    doc = catalogue_doc() if catalogue == "repo" else with_output_schema(catalogue_doc())
+    if catalogue == "numeric":  # NaN satisfies these bounds: only the non-finite check refuses it
+        output = doc["servers"][0]["tools"][0]["output_schema"]
+        output["properties"]["n"] = {"type": "number", "minimum": 0, "maximum": 10}
+    gateway = McpGateway(catalogue_from(doc), EvidenceWriter(log))
+    upstream_calls = _stub_upstream(gateway, result)
+
+    outcome = _call_directly(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert upstream_calls == ["echo"]  # the call was allowed and proxied...
+    assert isinstance(outcome, MCPError), f"refused result reached the task: {outcome!r}"  # ...the result refused
+    assert outcome.code == GATEWAY_UPSTREAM_ERROR
+    assert outcome.data == {"reason": MCP_UPSTREAM_RESULT_REJECTED, "target": "mcp:demo-echo__echo"}
+    allow, refusal = tool_calls(log)
+    assert allow.decision == DECISION_ALLOW
+    assert refusal.decision == DECISION_DENY and refusal.reason == MCP_UPSTREAM_RESULT_REJECTED
+    assert refusal.target == "mcp:demo-echo__echo" and refusal.detail["stage"] == STAGE_RESULT
+    assert rule in refusal.detail["message"] and len(refusal.detail["message"]) <= 300
+    assert LIVE_METADATA_MARKER not in log.read_text()  # upstream values never reach the record
+    assert LIVE_METADATA_MARKER not in str(outcome)
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req4_oversized_upstream_result_is_refused_and_recorded(task, log, call_log):
+    """The real demo server answers with more than the limit: refused at once, not after the timeout."""
+    gateway = McpGateway(
+        load_catalogue(), EvidenceWriter(log), upstream_env={CALL_LOG_ENV: str(call_log)},
+        max_result_bytes=2048, upstream_timeout_s=20,
+    )
+    assert isinstance(call_as_task(gateway, task, "demo-echo__echo", {"text": "small"}), types.CallToolResult)
+
+    started = time.monotonic()
+    outcome = call_as_task(gateway, task, "demo-echo__echo", {"text": "x" * 3000})
+
+    assert time.monotonic() - started < 15
+    assert isinstance(outcome, MCPError), outcome
+    assert outcome.code == GATEWAY_UPSTREAM_ERROR and outcome.data["reason"] == MCP_UPSTREAM_RESULT_REJECTED
+    assert [c["tool"] for c in read_calls(call_log)] == ["echo", "echo"]
+    records = tool_calls(log)
+    assert [(r.decision, r.reason, r.detail.get("stage")) for r in records] == [
+        (DECISION_ALLOW, None, None), (DECISION_ALLOW, None, STAGE_RESULT),  # the small call, and its recorded drop
+        (DECISION_ALLOW, None, None), (DECISION_DENY, MCP_UPSTREAM_RESULT_REJECTED, STAGE_RESULT),
+    ]
+    assert records[-1].detail["stage"] == STAGE_RESULT and "2048 bytes" in records[-1].detail["message"]
+
+
+def test_an_endless_upstream_line_is_cut_off_at_the_limit():
+    """A line that never ends is refused once it passes the limit; the transport does not
+    keep buffering until a newline or the timeout."""
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-c", "import sys, time\nsys.stdout.write('x' * 4_000_000); sys.stdout.flush(); time.sleep(60)"],
+    )
+    transport = BoundedStdioTransport(params, max_message_bytes=64 * 1024)
+
+    async def main():
+        with anyio.fail_after(30):
+            try:
+                async with Client(transport, cache=None, read_timeout_seconds=30) as client:
+                    await client.list_tools()
+            except Exception as exc:
+                return exc
+        return None
+
+    started = time.monotonic()
+    outcome = anyio.run(main)
+    assert outcome is not None
+    assert transport.overflowed is True
+    assert time.monotonic() - started < 25
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_structured_content_reaches_the_task_only_validated(task, log, call_log):
+    """Against a registered output_schema the real demo server's structured content passes;
+    the repo catalogue registers none, so there it is dropped (see the approved-call test)."""
+    gateway = McpGateway(
+        catalogue_from(with_output_schema(catalogue_doc())), EvidenceWriter(log), upstream_env={CALL_LOG_ENV: str(call_log)}
+    )
+
+    async def steps(client: Client):
+        listing = await client.list_tools()
+        return listing, await client.call_tool("demo-echo__echo", {"text": "hello"})
+
+    listing, result = run_as_task(gateway, task, steps)
+
+    assert listing.tools[0].output_schema == ECHO_OUTPUT_SCHEMA  # catalogue metadata, not the server's
+    assert result.structured_content == {"text": "hello", "served_by": APPROVED}
+    assert [r.decision for r in tool_calls(log)] == [DECISION_ALLOW]
+
+
+def test_error_results_and_unregistered_tools_never_pass_structured_content():
+    tool = catalogue_from(with_output_schema(catalogue_doc())).tool(APPROVED, "echo")
+    error = types.CallToolResult(content=[_text("failed")], structured_content={"secret": 1}, is_error=True)
+    assert sanitise_result(error, tool).structured_content is None
+    plain = types.CallToolResult(content=[_text()], structured_content={"text": "ok", "served_by": "x"})
+    assert sanitise_result(plain).structured_content is None  # no tool, nothing to validate against
+    assert sanitise_result(plain, tool).structured_content == {"text": "ok", "served_by": "x"}
+
+
+def with_hostile_upstream(doc: dict[str, Any], mode: str) -> dict[str, Any]:
+    """A test catalogue whose demo-echo entry launches tests/hostile_upstream.py instead."""
+    doc["servers"][0]["launch"] = {"transport": "stdio", "module": "tests.hostile_upstream", "args": ["--result", mode]}
+    return doc
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(
+    ("mode", "rule"),
+    [
+        pytest.param("input-required", "'input_required' result type", id="spec-shaped-input-required"),
+        pytest.param("unknown-block", "does not parse as a tool result", id="unknown-content-block-type"),
+        pytest.param("unknown-result-type", "an unrecognised result type", id="unknown-result-type"),
+    ],
+)
+def test_req4_a_real_upstream_result_the_sdk_cannot_type_is_refused_and_recorded(task, log, mode, rule):
+    """A real SDK upstream answers with a result the typed models reject or do not
+    know: refused and recorded, not reported as an unrecorded upstream failure."""
+    gateway = McpGateway(catalogue_from(with_hostile_upstream(catalogue_doc(), mode)), EvidenceWriter(log))
+
+    outcome = call_as_task(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert isinstance(outcome, MCPError), outcome
+    assert outcome.code == GATEWAY_UPSTREAM_ERROR
+    assert outcome.data == {"reason": MCP_UPSTREAM_RESULT_REJECTED, "target": "mcp:demo-echo__echo"}
+    allow, refusal = tool_calls(log)
+    assert allow.decision == DECISION_ALLOW
+    assert (refusal.decision, refusal.reason, refusal.detail["stage"]) == (DECISION_DENY, MCP_UPSTREAM_RESULT_REJECTED, STAGE_RESULT)
+    assert rule in refusal.detail["message"]
+    assert HOSTILE_TEXT not in log.read_text() and HOSTILE_TEXT not in str(outcome)  # described, never quoted
+
+
+@pytest.mark.parametrize(("mode", "code"), [("error-code", -32603), ("huge-error-code", None)])
+def test_an_upstream_error_passes_on_no_upstream_text_and_no_out_of_range_code(task, log, mode, code):
+    gateway = McpGateway(catalogue_from(with_hostile_upstream(catalogue_doc(), mode)), EvidenceWriter(log))
+
+    outcome = call_as_task(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert isinstance(outcome, MCPError) and outcome.data["reason"] == MCP_UPSTREAM_ERROR
+    assert outcome.data["upstream_code"] == code
+    assert "returned an error" in str(outcome)  # an error response, not "unavailable"
+    assert HOSTILE_TEXT not in str(outcome) and HOSTILE_TEXT not in json.dumps(outcome.data)
+    assert HOSTILE_TEXT not in log.read_text()
+
+
+def test_unknown_block_types_are_described_not_quoted():
+    from poc.gateway.gateway import _sanitise_block
+
+    with pytest.raises(ResultRefused) as excinfo:
+        _sanitise_block(SimpleNamespace(type=HOSTILE_TEXT))
+    assert HOSTILE_TEXT not in excinfo.value.why and "unsupported" in excinfo.value.why
+    with pytest.raises(ResultRefused) as excinfo:
+        _sanitise_block(types.ResourceLink(type="resource_link", uri="file:///x", name=HOSTILE_TEXT))
+    assert "'resource_link'" in excinfo.value.why and HOSTILE_TEXT not in excinfo.value.why
+
+
+def test_registered_media_types_pass():
+    for block in (
+        types.ImageContent(type="image", data=PNG_DATA, mime_type="image/png"),
+        types.AudioContent(type="audio", data=PNG_DATA, mime_type="audio/wav"),
+    ):
+        [passed] = sanitise_result(types.CallToolResult(content=[block])).content
+        assert passed == block
+
+
+def test_result_refusals_are_mcp_errors_for_the_task():
+    with pytest.raises(ResultRefused) as excinfo:
+        sanitise_result(types.CallToolResult(content=[_text()], result_type="input_required"))
+    assert isinstance(excinfo.value, MCPError) and excinfo.value.code == GATEWAY_UPSTREAM_ERROR
+
+
 # -- evidence ----------------------------------------------------------------------
 
 
@@ -683,10 +1149,11 @@ def test_req4_gateway_decisions_join_the_task_evidence_chain(gateway, task, log)
 
     assert reconcile_file(log, expected_task_ids=[task.task_id]) == []
     calls = tool_calls(log)
-    assert [(r.decision, r.reason) for r in calls] == [
-        (DECISION_ALLOW, None),
-        (DECISION_DENY, MCP_SERVER_NOT_CATALOGUED),
-        (DECISION_DENY, MCP_TOOL_NOT_REGISTERED),
+    assert [(r.decision, r.reason, r.detail.get("stage"), r.detail.get("structured_dropped")) for r in calls] == [
+        (DECISION_ALLOW, None, None, None),  # the decision
+        (DECISION_ALLOW, None, STAGE_RESULT, True),  # its unvalidated structured content, dropped and recorded
+        (DECISION_DENY, MCP_SERVER_NOT_CATALOGUED, None, None),
+        (DECISION_DENY, MCP_TOOL_NOT_REGISTERED, None, None),
     ]
     assert all(r.target and r.decision for r in calls)
 
@@ -847,6 +1314,331 @@ def test_denial_stands_when_it_cannot_be_recorded(task, tmp_path):
     assert_denied(call_as_task(gateway, task, "rogue-echo__echo", {"text": "hi"}), MCP_SERVER_NOT_CATALOGUED)
 
 
+class _FailingWriter(EvidenceWriter):
+    """An evidence writer whose appends number ``fail_at`` (1-based) fail, as on a full disk."""
+
+    def __init__(self, path: Path, fail_at: tuple[int, ...] = ()) -> None:
+        super().__init__(path)
+        self.fail_at = fail_at
+        self.threads: list[int] = []
+
+    def append(self, record):
+        self.threads.append(threading.get_ident())
+        if len(self.threads) in self.fail_at:
+            raise OSError("No space left on device")
+        return super().append(record)
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req5_a_lost_denial_record_is_reported_by_reconcile(task, log, capsys):
+    runner = EvidenceWriter(log)
+    runner.admission(task_id=task.task_id, actor=ACTOR, agent=AGENT, target="sandbox:test")
+    writer = _FailingWriter(log, fail_at=(1,))
+    gateway = McpGateway(load_catalogue(), writer)
+
+    assert_denied(_call_directly(gateway, task, "rogue-echo__echo", {"text": "hi"}), MCP_SERVER_NOT_CATALOGUED)
+    assert_denied(_call_directly(gateway, task, f"demo-echo__{UNREGISTERED_TOOL}", {"text": "hi"}), MCP_TOOL_NOT_REGISTERED)
+    runner.outcome(task_id=task.task_id, actor=ACTOR, agent=AGENT, detail={"status": "completed"})
+
+    assert gateway.evidence_write_failures == 1
+    [kept] = tool_calls(log)  # the first denial was never written
+    assert (kept.reason, kept.detail["seq"]) == (MCP_TOOL_NOT_REGISTERED, 2)
+    findings = reconcile_file(log, expected_task_ids=[task.task_id])
+    assert [(f.code, f.task_id) for f in findings] == [(EVIDENCE_GAP, task.task_id)]
+    assert "seq 1" in findings[0].message
+    # The Auditor's CLI reports it too.
+    assert reconcile_cli([str(log), "--expect", task.task_id]) == 1
+    assert EVIDENCE_GAP in capsys.readouterr().out
+
+
+def test_numbered_records_reconcile_clean_without_loss(task, log):
+    runner = EvidenceWriter(log)
+    runner.admission(task_id=task.task_id, actor=ACTOR, agent=AGENT, target="sandbox:test")
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+    for name in ("rogue-echo__echo", "echo", f"demo-echo__{UNREGISTERED_TOOL}"):
+        _call_directly(gateway, task, name, {"text": "hi"})
+    runner.outcome(task_id=task.task_id, actor=ACTOR, agent=AGENT, detail={"status": "completed"})
+    records = tool_calls(log)
+    assert [r.detail["seq"] for r in records] == [1, 2, 3]
+    assert {r.detail["session"] for r in records} == {gateway.session}
+    assert reconcile_file(log, expected_task_ids=[task.task_id]) == []
+
+
+def test_a_lost_refusal_record_is_counted_and_the_refusal_stands(task, log):
+    writer = _FailingWriter(log, fail_at=(2,))  # the allow is written, the refusal is not
+    gateway = McpGateway(load_catalogue(), writer)
+    _stub_upstream(gateway, types.CallToolResult(content=[_text()], result_type="input_required"))
+
+    outcome = _call_directly(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert isinstance(outcome, MCPError) and outcome.data["reason"] == MCP_UPSTREAM_RESULT_REJECTED
+    assert gateway.evidence_write_failures == 1
+    [allow] = tool_calls(log)
+    assert allow.decision == DECISION_ALLOW and allow.detail["seq"] == 1  # seq 2 is the hole
+
+
+@pytest.mark.parametrize("error", [TypeError("bug"), RecursionError("deep")])
+def test_any_writer_failure_counts_and_the_denial_still_stands(task, log, error):
+    writer = EvidenceWriter(log)
+
+    def broken(record):
+        raise error
+
+    writer.append = broken  # type: ignore[method-assign]
+    gateway = McpGateway(load_catalogue(), writer)
+    assert_denied(_call_directly(gateway, task, "rogue-echo__echo", {"text": "hi"}), MCP_SERVER_NOT_CATALOGUED)
+    outcome = _call_directly(gateway, task, "demo-echo__echo", {"text": "hi"})
+    assert isinstance(outcome, MCPError) and outcome.code == GATEWAY_EVIDENCE_UNAVAILABLE  # not proxied
+    assert gateway.evidence_write_failures == 2
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req4_a_result_check_that_cannot_run_is_a_recorded_refusal(task, log, monkeypatch):
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+    _stub_upstream(gateway, types.CallToolResult(content=[_text()]))
+
+    def explode(block):
+        raise RuntimeError("checker bug")
+
+    monkeypatch.setattr("poc.gateway.gateway._sanitise_block", explode)
+    outcome = _call_directly(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert isinstance(outcome, MCPError) and outcome.data["reason"] == MCP_UPSTREAM_RESULT_REJECTED
+    assert [(r.decision, r.reason) for r in tool_calls(log)] == [
+        (DECISION_ALLOW, None), (DECISION_DENY, MCP_UPSTREAM_RESULT_REJECTED),
+    ]
+
+
+def _call_cancelled(gateway: McpGateway, task: TaskContext, name: str, *, cancel_first: bool = True) -> None:
+    """Call the gateway inside a cancel scope that is already cancelled (the task
+    closed its stream or sent notifications/cancelled before the record was written)."""
+
+    async def main():
+        with anyio.CancelScope() as scope:
+            if cancel_first:
+                scope.cancel()
+            try:
+                await gateway.call(task, name, {"text": "hi"})
+            except MCPError:
+                pass
+
+    anyio.run(main)
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        pytest.param("rogue-echo__echo", MCP_SERVER_NOT_CATALOGUED, id="denial"),
+        pytest.param("x" * (MAX_QUALIFIED_NAME + 1), MCP_TARGET_MALFORMED, id="malformed-denial"),
+    ],
+)
+def test_req5_a_cancelled_call_still_leaves_its_denial_record(task, log, name, reason):
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+    _call_cancelled(gateway, task, name)
+    [record] = tool_calls(log)
+    assert (record.decision, record.reason) == (DECISION_DENY, reason)
+    assert gateway.evidence_write_failures == 0
+
+
+def test_a_cancelled_call_still_leaves_its_policy_error_record(task, log, monkeypatch):
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+    monkeypatch.setattr("poc.gateway.gateway.decide", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bug")))
+    _call_cancelled(gateway, task, "demo-echo__echo")
+    [record] = tool_calls(log)
+    assert (record.decision, record.reason) == (DECISION_DENY, MCP_POLICY_ERROR)
+
+
+def test_a_cancelled_allowed_call_is_recorded_and_not_proxied(task, log, call_log):
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log), upstream_env={CALL_LOG_ENV: str(call_log)})
+    _call_cancelled(gateway, task, "demo-echo__echo")
+    [record] = tool_calls(log)
+    assert record.decision == DECISION_ALLOW
+    assert read_calls(call_log) == []  # the cancellation landed before any upstream was started
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(
+            types.CallToolResult(content=[_text()], result_type="input_required"),
+            (DECISION_DENY, MCP_UPSTREAM_RESULT_REJECTED),
+            id="refusal",
+        ),
+        pytest.param(
+            types.CallToolResult(content=[_text()], structured_content={"a": 1}),
+            (DECISION_ALLOW, None),
+            id="recorded-drop",
+        ),
+    ],
+)
+def test_req5_a_call_cancelled_while_its_result_is_checked_still_leaves_the_result_record(task, log, result, expected):
+    """Cancelled after the upstream answered: the result-stage record is still written."""
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+    scopes: list[anyio.CancelScope] = []
+
+    async def proxy(server, tool_name, arguments, target):
+        scopes[0].cancel()  # the task goes away while the gateway handles the answer
+        return result
+
+    gateway._proxy = proxy  # type: ignore[method-assign]
+
+    async def main():
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            try:
+                await gateway.call(task, "demo-echo__echo", {"text": "hi"})
+            except MCPError:
+                pass
+
+    anyio.run(main)
+    allow, after = tool_calls(log)
+    assert allow.decision == DECISION_ALLOW and "stage" not in allow.detail
+    assert (after.decision, after.reason, after.detail["stage"]) == (*expected, STAGE_RESULT)
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req5_concurrent_records_reach_the_log_in_number_and_timestamp_order(task, log):
+    """Many decisions at once: each record's number, timestamp and place in the file agree,
+    and the chain reconciles (no false out_of_order or evidence_gap)."""
+    runner = EvidenceWriter(log)
+    runner.admission(task_id=task.task_id, actor=ACTOR, agent=AGENT, target="sandbox:test")
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log))
+
+    async def deny_once():
+        try:
+            await gateway.call(task, "rogue-echo__echo", {"text": "hi"})
+        except MCPError:
+            pass
+
+    async def main():
+        async with anyio.create_task_group() as tg:
+            for _ in range(200):
+                tg.start_soon(deny_once)
+
+    anyio.run(main)
+    runner.outcome(task_id=task.task_id, actor=ACTOR, agent=AGENT, detail={"status": "completed"})
+    records = tool_calls(log)
+    assert [r.detail["seq"] for r in records] == list(range(1, 201))  # file order == number order
+    stamps = [r.ts for r in records]
+    assert stamps == sorted(stamps)  # file order == timestamp order (same-length ISO stamps sort as time)
+    assert reconcile_file(log, expected_task_ids=[task.task_id]) == []
+
+
+class _SlowFirstRecordWriter(EvidenceWriter):
+    """Stalls the gateway's record number 1 after it was numbered and timestamped,
+    before the write: without the gateway's own write lock, later records overtake it."""
+
+    def tool_call(self, **kwargs):
+        if kwargs["detail"]["seq"] == 1:
+            time.sleep(0.2)
+        return super().tool_call(**kwargs)
+
+
+def test_the_gateway_writes_one_numbered_record_at_a_time(task, log):
+    gateway = McpGateway(load_catalogue(), _SlowFirstRecordWriter(log))
+
+    async def deny_once():
+        try:
+            await gateway.call(task, "rogue-echo__echo", {"text": "hi"})
+        except MCPError:
+            pass
+
+    async def main():
+        async with anyio.create_task_group() as tg:
+            for _ in range(4):
+                tg.start_soon(deny_once)
+
+    anyio.run(main)
+    records = tool_calls(log)
+    assert [r.detail["seq"] for r in records] == [1, 2, 3, 4]  # file order == number order
+    assert [r.ts for r in records] == sorted(r.ts for r in records)  # == timestamp order
+
+
+def test_gateway_cli_bounds_its_graceful_shutdown(monkeypatch, tmp_path):
+    """A request stuck in a shielded evidence write cannot hold the gateway up past the
+    grace period, which stays under the demo runner's stop timeout."""
+    import poc.gateway.__main__ as cli
+    from poc.agent.demo import GATEWAY_STOP_TIMEOUT_S
+
+    configs: list[Any] = []
+
+    class FakeServer:
+        def __init__(self, config):
+            configs.append(config)
+
+        def run(self, sockets):
+            for sock in sockets:
+                sock.close()
+
+    monkeypatch.setattr(cli.uvicorn, "Server", FakeServer)
+    assert cli.main(["--evidence-log", str(tmp_path / "g.jsonl"), "--task-id", "t", "--port", "0"]) == 0
+    [config] = configs
+    assert config.timeout_graceful_shutdown == cli.SHUTDOWN_GRACE_S
+    assert 0 < cli.SHUTDOWN_GRACE_S < GATEWAY_STOP_TIMEOUT_S
+
+
+@pytest.mark.parametrize("error", [RuntimeError("transport broke"), OSError("pipe")])
+def test_a_transport_failure_during_the_request_stays_an_unrecorded_upstream_error(task, log, monkeypatch, error):
+    """Only a result that arrived and does not parse is a refusal; anything else the
+    request raises is an upstream failure (MCP_UPSTREAM_ERROR), as before."""
+    from mcp.client.session import ClientSession
+
+    async def broken(self, *args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(ClientSession, "send_request", broken)
+    gateway = McpGateway(load_catalogue(), EvidenceWriter(log), upstream_timeout_s=20)
+
+    outcome = _call_directly(gateway, task, "demo-echo__echo", {"text": "hi"})
+
+    assert isinstance(outcome, MCPError) and outcome.data["reason"] == MCP_UPSTREAM_ERROR
+    assert [r.decision for r in tool_calls(log)] == [DECISION_ALLOW]  # no refusal record
+
+
+def test_evidence_writes_run_off_the_event_loop(task, log):
+    """Each record fsyncs: the gateway hands the write to a worker thread."""
+    writer = _FailingWriter(log)
+    gateway = McpGateway(load_catalogue(), writer)
+    loop_threads: list[int] = []
+
+    async def call():
+        loop_threads.append(threading.get_ident())
+        try:
+            await gateway.call(task, "rogue-echo__echo", {"text": "hi"})
+        except MCPError:
+            pass
+
+    anyio.run(call)
+    assert len(writer.threads) == 1
+    assert writer.threads[0] != loop_threads[0]
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.parametrize(
+    "bad_allow",
+    [
+        pytest.param(Decision(True, "demo-echo__echo", None, "allowed", None, None), id="names-no-tool"),
+        pytest.param(Decision(True, "rogue-echo__echo", None, "allowed", "rogue-echo", "echo"), id="uncatalogued-server"),
+        pytest.param(Decision(True, "demo-echo__shout", None, "allowed", "demo-echo", "shout"), id="unregistered-tool"),
+    ],
+)
+def test_req4_an_allow_that_names_no_registered_tool_is_a_recorded_policy_denial(
+    gateway, task, log, call_log, monkeypatch, bad_allow
+):
+    """Checked explicitly, not by an assert (which python -O strips), and before the allow is recorded."""
+    monkeypatch.setattr("poc.gateway.gateway.decide", lambda *args, **kwargs: bad_allow)
+
+    outcome = call_as_task(gateway, task, bad_allow.name, {"text": "hi"})
+
+    assert_denied(outcome, MCP_POLICY_ERROR)
+    assert read_calls(call_log) == []
+    [record] = tool_calls(log)
+    assert record.decision == DECISION_DENY and record.reason == MCP_POLICY_ERROR
+
+
 def test_unavailable_upstream_is_an_error_not_a_hang(task, log):
     doc = catalogue_doc()
     doc["servers"][0]["launch"]["module"] = "poc.gateway.no_such_module"
@@ -867,18 +1659,31 @@ def test_task_context_requires_identity():
         TaskContext(task_id="")
     with pytest.raises(ValueError):
         TaskContext(task_id="t", actor=" ")
+    with pytest.raises(EvidenceError):  # the evidence schema's own identity rule, not a copy of it
+        TaskContext(task_id="t", agent=5)  # type: ignore[arg-type]
+
+
+def test_the_gateway_imports_nothing_from_the_sandbox():
+    """The defaults it shared with the runner live in poc.evidence, so the gateway image
+    carries no poc/sandbox module."""
+    code = "import sys, poc.gateway, poc.gateway.__main__; print(sorted(m for m in sys.modules if m.startswith('poc.sandbox')))"
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO_ROOT, env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True, text=True, timeout=60, check=True,
+    ).stdout
+    assert out.strip() == "[]"
 
 
 # -- transport: MCP streamable HTTP on one TCP port (the GatewayRoute shape) ---------
 
 
-def _start_gateway_process(log: Path, task_id: str) -> tuple[subprocess.Popen[str], int]:
+def _start_gateway_process(log: Path, task_id: str, *extra: str) -> tuple[subprocess.Popen[str], int]:
     proc = subprocess.Popen(
         [
             sys.executable, "-m", "poc.gateway",
             "--evidence-log", str(log), "--task-id", task_id,
             "--actor", ACTOR, "--agent", AGENT,
-            "--host", "127.0.0.1", "--port", "0",
+            "--host", "127.0.0.1", "--port", "0", *extra,
         ],
         cwd=REPO_ROOT,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
@@ -918,11 +1723,15 @@ def test_req4_gateway_serves_the_task_over_tcp_streamable_http(log):
         proc.communicate(timeout=15)
 
     assert [t.name for t in listing.tools] == ["demo-echo__echo"]
-    assert ok.structured_content == {"text": "over tcp", "served_by": APPROVED}
+    assert [b.text for b in ok.content] == ["over tcp"]
     assert_denied(denied, MCP_SERVER_NOT_CATALOGUED)
-    assert [(r.task_id, r.decision, r.reason) for r in tool_calls(log)] == [
-        ("task-gw-tcp", DECISION_ALLOW, None),
-        ("task-gw-tcp", DECISION_DENY, MCP_SERVER_NOT_CATALOGUED),
+    assert [
+        (r.task_id, r.decision, r.reason, r.detail.get("stage"), r.detail.get("structured_dropped"))
+        for r in tool_calls(log)
+    ] == [
+        ("task-gw-tcp", DECISION_ALLOW, None, None, None),
+        ("task-gw-tcp", DECISION_ALLOW, None, STAGE_RESULT, True),  # structured content dropped and recorded
+        ("task-gw-tcp", DECISION_DENY, MCP_SERVER_NOT_CATALOGUED, None, None),
     ]
 
 
@@ -939,3 +1748,185 @@ def test_gateway_cli_refuses_an_invalid_catalogue(tmp_path, log):
     )
     assert proc.returncode == 2
     assert "error:" in proc.stderr
+
+
+def _run_gateway_cli(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "poc.gateway", *args],
+        cwd=REPO_ROOT,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(lambda: json.dumps(_schema_doc(lambda s: s["properties"].update(text={"$ref": "#/nope"}))).encode(), id="dangling-ref"),
+        pytest.param(lambda: json.dumps(_schema_doc(lambda s: s.update({"x-unknown": {"$ref": 5}}))).encode(), id="non-string-ref"),
+        *UNPARSEABLE_CATALOGUES,
+    ],
+)
+def test_req4_gateway_cli_refuses_an_unloadable_catalogue_with_exit_2_not_a_traceback(tmp_path, log, raw):
+    bad = tmp_path / "catalogue.json"
+    bad.write_bytes(raw())
+    proc = _run_gateway_cli("--catalogue", str(bad), "--evidence-log", str(log), "--task-id", "t")
+    assert proc.returncode == 2, proc.stderr[-2000:]
+    assert proc.stderr.startswith("error: ")
+    assert "Traceback" not in proc.stderr
+    assert not log.exists()
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+@pytest.mark.parametrize("pin", ["0" * 64, "not-a-digest"])
+def test_req4_gateway_cli_refuses_a_catalogue_that_is_not_the_pinned_one(log, pin):
+    proc = _run_gateway_cli("--catalogue-sha256", pin, "--evidence-log", str(log), "--task-id", "t")
+    assert proc.returncode == 2, proc.stderr[-2000:]
+    assert "pinned" in proc.stderr and "Traceback" not in proc.stderr
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_gateway_cli_serves_the_pinned_catalogue_and_denies_nan_on_the_wire(tmp_path, log):
+    """Over real streamable HTTP: started with the right pin, and a raw JSON-RPC body
+    carrying NaN (which the SDK's own client would never send) is denied and recorded."""
+    catalogue = tmp_path / "catalogue.json"
+    catalogue.write_text(json.dumps(with_numeric_bounds(catalogue_doc())))
+    pin = hashlib.sha256(catalogue.read_bytes()).hexdigest()
+    proc, port = _start_gateway_process(log, "task-gw-nan", "--catalogue", str(catalogue), "--catalogue-sha256", pin)
+    meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "0"}, "io.modelcontextprotocol/clientCapabilities": {}}
+    body = (
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"demo-echo__echo",'
+        '"arguments":{"text":"hi","count":NaN},"_meta":' + json.dumps(meta) + "}}"
+    ).encode()
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/mcp",
+        data=body,
+        headers={
+            "content-type": "application/json",
+            "accept": "application/json, text/event-stream",
+            "mcp-protocol-version": "2026-07-28",
+            "mcp-method": "tools/call",
+            "mcp-name": "demo-echo__echo",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            text = response.read().decode()
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=15)
+
+    payload = json.loads(next(line[5:] for line in text.splitlines() if line.startswith("data:")) if "data:" in text else text)
+    assert payload["error"]["code"] == GATEWAY_DENIED, payload
+    assert payload["error"]["data"]["reason"] == MCP_ARGUMENTS_INVALID
+    [record] = tool_calls(log)
+    assert (record.task_id, record.decision, record.reason) == ("task-gw-nan", DECISION_DENY, MCP_ARGUMENTS_INVALID)
+    assert record.detail["catalogue_sha256"] == pin
+
+
+# -- dependencies (N10): one hash-pinned set ------------------------------------------
+
+LOCKFILE = REPO_ROOT / "requirements-lock.txt"
+IMAGE_LOCKFILE = REPO_ROOT / "poc" / "agent" / "requirements.txt"
+_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9A-Za-z.+!-]+)")
+_HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})")
+
+
+def _canonical(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
+    """name -> (version, hashes). Every requirement must be an exact pin with hashes."""
+    pins: dict[str, tuple[str, set[str]]] = {}
+    current: str | None = None
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip() if not raw.lstrip().startswith("--hash") else raw.strip()
+        if not line:
+            continue
+        if line.startswith("--hash"):
+            assert current is not None, f"{path.name}: hash before any requirement: {raw!r}"
+            hashes = _HASH.findall(line)
+            assert hashes and line.rstrip(" \\") == f"--hash=sha256:{hashes[0]}", f"{path.name}: {raw!r}"
+            pins[current][1].update(hashes)
+            continue
+        match = _PIN.fullmatch(line.rstrip(" \\").strip())
+        assert match, f"{path.name}: not an exact pin: {raw!r}"
+        current = _canonical(match.group(1))
+        assert current not in pins, f"{path.name}: {current} pinned twice"
+        pins[current] = (match.group(2), set())
+    assert all(hashes for _, hashes in pins.values()), f"{path.name}: a pin without hashes"
+    return pins
+
+
+def test_the_host_lockfile_pins_every_declared_dependency_exactly():
+    lock = _read_lock(LOCKFILE)
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    declared = [Requirement(r) for r in project["project"]["dependencies"] + project["dependency-groups"]["test"]]
+    for requirement in declared:
+        name = _canonical(requirement.name)
+        assert name in lock, f"{name} is declared in pyproject.toml but not pinned in requirements-lock.txt"
+        assert requirement.specifier.contains(lock[name][0]), f"{name}=={lock[name][0]} is outside {requirement}"
+
+
+def test_the_host_lockfile_and_the_image_lockfile_pin_the_same_runtime_set():
+    lock, image = _read_lock(LOCKFILE), _read_lock(IMAGE_LOCKFILE)
+    for name, (version, hashes) in image.items():
+        assert name in lock, f"{name} is in the image lock only"
+        assert lock[name][0] == version, f"{name}: image pins {version}, host pins {lock[name][0]}"
+        assert hashes <= lock[name][1], f"{name}: an image wheel hash is not in requirements-lock.txt"
+    # The host lock adds the test group's dependency closure and nothing else.
+    assert set(lock) - set(image) == _test_group_closure() - set(image)
+
+
+def _test_group_closure() -> set[str]:
+    """The test group and everything it requires on this platform, from installed metadata."""
+    from packaging.markers import default_environment
+
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    environment = {**default_environment(), "extra": ""}
+    pending = [Requirement(r) for r in project["dependency-groups"]["test"]]
+    seen: set[str] = set()
+    while pending:
+        requirement = pending.pop()
+        name = _canonical(requirement.name)
+        if name in seen or (requirement.marker is not None and not requirement.marker.evaluate(environment)):
+            continue
+        seen.add(name)
+        pending.extend(Requirement(r) for r in importlib.metadata.requires(requirement.name) or ())
+    return seen
+
+
+# poc/gateway/upstream.py reuses these mcp.client.stdio internals: name -> parameters it relies on.
+_STDIO_INTERNALS = {
+    "_aclose_all": ["streams"],
+    "_create_platform_compatible_process": ["command", "args", "env", "errlog", "cwd"],
+    "_drain_stdout": ["process"],
+    "_get_executable_command": ["command"],
+    "_parse_line": ["line"],
+    "_stop_server_process": ["process"],
+    "get_default_environment": [],
+}
+
+
+def test_the_sdk_internals_the_upstream_transport_reuses_are_still_there():
+    """Fails with a clear message, rather than at the first upstream call, when an SDK
+    change removes or reshapes a private helper, or the installed SDK is not the locked one."""
+    import mcp.client.stdio as stdio
+
+    for name, parameters in _STDIO_INTERNALS.items():
+        helper = getattr(stdio, name, None)
+        assert callable(helper), f"mcp.client.stdio.{name} is gone: poc/gateway/upstream.py must be updated"
+        actual = list(inspect.signature(helper).parameters)
+        assert actual == parameters, f"mcp.client.stdio.{name}{inspect.signature(helper)} changed: update upstream.py"
+    locked = _read_lock(LOCKFILE)
+    for dist in ("mcp", "mcp-types"):
+        installed = importlib.metadata.version(dist)
+        assert installed == locked[dist][0], (
+            f"{dist} {installed} is installed but requirements-lock.txt pins {locked[dist][0]}: upstream.py mirrors "
+            f"the locked SDK's stdio_client; install from the lockfile"
+        )
+

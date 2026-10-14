@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ..evidence.schema import DECISION_DENY
+from ..evidence.schema import DECISION_DENY, DEFAULT_ACTOR, DEFAULT_AGENT
 from .substrate import AdmissionRefused, RunResult, SandboxHandle, SandboxSubstrate, TaskSpec
 
 if TYPE_CHECKING:
     from ..evidence import EvidenceWriter
 
-DEFAULT_ACTOR = "platform-operator"
-DEFAULT_AGENT = "agent-task"
 STATUS_REFUSED = "refused"  # outcome status of a task whose admission was refused
 
 

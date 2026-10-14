@@ -5,8 +5,7 @@
 #                     no catalogue, no credentials.
 #   --target gateway  the MCP gateway (python -m poc.gateway), the catalogue and
 #                     the catalogued demo server it launches over stdio, plus
-#                     the evidence writer and the two sandbox modules the
-#                     gateway imports. Nothing else from poc/.
+#                     the evidence writer. Nothing else from poc/.
 #
 # Every COPY names its files one by one, so a stray or untracked file next to
 # them never enters an image. poc/agent/demo.py lists the same files
@@ -38,7 +37,6 @@ USER 10001:10001
 FROM base AS gateway
 COPY catalogue/mcp-catalogue.json /app/catalogue/
 COPY poc/evidence/__init__.py poc/evidence/log.py poc/evidence/reconcile.py poc/evidence/schema.py /app/poc/evidence/
-COPY poc/gateway/__init__.py poc/gateway/__main__.py poc/gateway/catalogue.py poc/gateway/demo_server.py poc/gateway/gateway.py /app/poc/gateway/
-COPY poc/sandbox/__init__.py poc/sandbox/runner.py poc/sandbox/substrate.py /app/poc/sandbox/
+COPY poc/gateway/__init__.py poc/gateway/__main__.py poc/gateway/catalogue.py poc/gateway/demo_server.py poc/gateway/gateway.py poc/gateway/upstream.py /app/poc/gateway/
 RUN python -m compileall -q /app/poc
 USER 10002:10002

@@ -33,6 +33,7 @@ wheels); the images this module had to build are removed when it ends.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -67,6 +68,7 @@ from poc.agent.demo import (
     DemoRun,
     GatewayBoundSubstrate,
     GatewayContainer,
+    approved_catalogue_sha256,
     build_digest,
     build_gateway_run_args,
     enforcement_problems,
@@ -821,7 +823,7 @@ def _steps(**overrides: dict) -> str:
 
 
 def _fake_run(tmp_path: Path, *, stdout: str | None = None, skip: str | None = None, extra=(),
-              cleanup_errors=()) -> DemoRun:
+              cleanup_errors=(), notes=()) -> DemoRun:
     runner_log, gateway_log = tmp_path / "runner.jsonl", tmp_path / "gateway.jsonl"
     rw, gw = EvidenceWriter(runner_log), EvidenceWriter(gateway_log)
     ids = {"task_id": "t1", "actor": DEFAULT_ACTOR, "agent": DEMO_AGENT}
@@ -834,6 +836,9 @@ def _fake_run(tmp_path: Path, *, stdout: str | None = None, skip: str | None = N
     for decision, target, reason in records:
         if target != skip:
             gw.tool_call(**ids, decision=decision, target=target, reason=reason)
+    for decision, target, reason in notes:  # result-stage records (a refusal, a recorded drop)
+        gw.tool_call(**ids, decision=decision, target=target, reason=reason,
+                     detail={"stage": "result", "structured_dropped": True})
     if skip != "egress":
         rw.egress_attempt(**ids, decision="deny", target=TARGET_OFF_NETWORK, reason=EGRESS_NO_ROUTE)
     for target, reason in extra:
@@ -858,6 +863,12 @@ def test_enforcement_check_passes_only_when_every_path_was_enforced(tmp_path):
         ({"stdout": _steps(approved_call={"outcome": "error"})}, "approved call"),
         ({"skip": f"mcp:{plan.UNCATALOGUED_TOOL}"}, "no MCP_SERVER_NOT_CATALOGUED denial record"),
         ({"skip": f"mcp:{plan.APPROVED_TOOL}"}, "no allow record"),
+        # A recorded drop for the approved call is not the call's allow decision.
+        ({"skip": f"mcp:{plan.APPROVED_TOOL}", "notes": [("allow", f"mcp:{plan.APPROVED_TOOL}", None)]}, "no allow record"),
+        # Nor is a result-stage denial the call's denial.
+        ({"skip": f"mcp:{plan.UNCATALOGUED_TOOL}",
+          "notes": [("deny", f"mcp:{plan.UNCATALOGUED_TOOL}", MCP_SERVER_NOT_CATALOGUED)]},
+         "no MCP_SERVER_NOT_CATALOGUED denial record"),
         ({"skip": "egress"}, "no bypass-attempt record"),
         ({"extra": [("gateway:tcp/0.0.0.0:9000", GATEWAY_EXPOSED_SOCKET)]}, "the gateway exposed"),
     ],
@@ -1062,15 +1073,20 @@ def test_sandbox_ephemeral_nothing_of_the_task_is_left_after_it_ends(demo):
 @pytest.mark.docker
 def test_req4_approved_call_is_proxied_and_its_result_returned_to_the_task(demo):
     allowed = [r for r in demo.records("tool_call") if r.decision == "allow"]
-    assert [r.target for r in allowed] == [f"mcp:{plan.APPROVED_TOOL}"]  # the call reached the gateway
-    (record,) = allowed
+    decisions = [r for r in allowed if "stage" not in r.detail]
+    assert [r.target for r in decisions] == [f"mcp:{plan.APPROVED_TOOL}"]  # the call reached the gateway
+    # ...and the unvalidated structured content it returned was dropped, on the record (WI#26).
+    (dropped,) = [r for r in allowed if r.detail.get("stage") == "result"]
+    assert dropped.target == f"mcp:{plan.APPROVED_TOOL}" and dropped.detail["structured_dropped"] is True
+    (record,) = decisions
     catalogue = load_catalogue()
     assert record.detail["server"] == APPROVED_SERVER and record.detail["tool"] == "echo"
     assert record.detail["server_version"] == catalogue.servers[APPROVED_SERVER].version
     assert record.detail["catalogue_sha256"] == catalogue.sha256  # decided against the repo catalogue
     approved = demo.steps()[plan.STEP_APPROVED]  # what the task received: the server's answer to this run's nonce
     assert approved["outcome"] == "ok"
-    assert approved["structured"] == {"text": demo.echo_text, "served_by": APPROVED_SERVER}
+    # The catalogue registers no output_schema for demo-echo: its structured content is dropped (WI#26).
+    assert approved["structured"] is None
     assert approved["content"] == [{"type": "text", "text": demo.echo_text}]  # no upstream _meta on the block
 
 
@@ -1127,7 +1143,8 @@ def test_evidence_chain_is_reconstructable_and_reconciles(demo):
     merged = read_merged_chain(demo.sources, demo.task_id)
     assert [(item.source, item.record.event) for item in merged] == [
         (WRITER_RUNNER, "admission"),
-        (WRITER_GATEWAY, "tool_call"),
+        (WRITER_GATEWAY, "tool_call"),  # approved call: the decision
+        (WRITER_GATEWAY, "tool_call"),  # approved call: its structured content dropped, recorded (WI#26)
         (WRITER_GATEWAY, "tool_call"),
         (WRITER_GATEWAY, "tool_call"),
         (WRITER_RUNNER, "egress_attempt"),
@@ -1612,3 +1629,54 @@ def test_req3_planted_python_startup_files_cannot_blind_the_gateway_checks(live_
     # And nothing planted survives into the next task.
     left = docker_cli("exec", live_gateway.name, "/bin/ls", "-A", "/tmp")
     assert (left.returncode, left.stdout) == (0, "")
+
+
+# --------------------------------------------------------------------------- #
+# Unit: the gateway is pinned to the committed catalogue (WI#26, N8; no Docker)
+# --------------------------------------------------------------------------- #
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "core.hooksPath=/dev/null", "-c", "user.name=t",
+         "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+        check=True, capture_output=True, timeout=60,
+    )
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_the_runner_pins_the_catalogue_committed_at_head_not_the_working_tree(tmp_path):
+    committed = b'{"catalogue_version": "1"}\n'
+    (tmp_path / "catalogue").mkdir()
+    (tmp_path / "catalogue/mcp-catalogue.json").write_bytes(committed)
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "add", "catalogue/mcp-catalogue.json")
+    _git(tmp_path, "commit", "-q", "-m", "catalogue")
+    (tmp_path / "catalogue/mcp-catalogue.json").write_bytes(b'{"catalogue_version": "edited, not committed (HEAD)"}\n')
+
+    assert approved_catalogue_sha256(tmp_path) == hashlib.sha256(committed).hexdigest()
+
+
+@pytest.mark.parametrize("git_bin", ["git", "/nonexistent/git"])
+def test_no_committed_catalogue_means_no_gateway(tmp_path, git_bin):
+    with pytest.raises(DemoError, match="committed catalogue"):
+        approved_catalogue_sha256(tmp_path, git_bin=git_bin)  # not a repository / no git at all
+
+
+# @verifies REQ-4 R-MCP-ALLOWLIST
+def test_req4_the_gateway_process_is_started_with_the_pin(tmp_path, monkeypatch):
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl", catalogue_sha256="ab" * 32)
+    assert GatewayContainer("img", tmp_path / "g2.jsonl").catalogue_sha256 == approved_catalogue_sha256()
+    started: list[list[str]] = []
+
+    def popen(argv, **kwargs):
+        started.append(argv)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(gateway, "check_forwarding_off", lambda: None)
+    monkeypatch.setattr(demo_mod.subprocess, "Popen", popen)
+    with pytest.raises(OSError, match="stop here"):
+        gateway.serve("task-pin")
+    [argv] = started
+    assert argv[argv.index("--catalogue-sha256") + 1] == "ab" * 32
+

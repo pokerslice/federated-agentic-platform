@@ -308,12 +308,19 @@ Implemented for REQ-4 R-MCP-ALLOWLIST (WI#9), using the official `mcp` SDK (2.x)
 **Catalogue** (`catalogue/mcp-catalogue.json`, loaded by `poc/gateway/catalogue.py`)
 is the allowlist. It has a `catalogue_version`, and each server entry has an `id`,
 a `version`, a `launch` entry (`stdio` transport: `python -m <module> <args>`) and its
-registered `tools` (name, optional title, description, `input_schema`). The loader is
-strict and fails closed: an unknown key, an unsupported transport, an invalid JSON Schema
-or a duplicate (entry or JSON key), a `NaN`/`Infinity` constant or a number that
-overflows to infinity (`1e400`), or a qualified tool name over 128 characters is a
-`CatalogueError`, and the gateway refuses to serve. An input schema may only use local
-references (`$ref`/`$dynamicRef` starting with `#`). Its root `$schema`, if present,
+registered `tools` (name, optional title, description, `input_schema`, optional
+`output_schema`). The loader is strict and fails closed: an unknown key, an unsupported
+transport, an invalid JSON Schema or a duplicate (entry or JSON key), a `NaN`/`Infinity`
+constant or a number that overflows to infinity (`1e400`), an integer outside the signed
+64-bit range, nesting deeper than 64 levels, or a qualified tool name over 128 characters
+is a `CatalogueError`, and the gateway refuses to serve (exit status 2). Every way the
+bytes can fail to parse (too deep for the parser, too many digits, ...) ends as
+`CatalogueError`, never as a traceback. A schema (input or output; both follow the same
+rules) may only use local references (`$ref`/`$dynamicRef` whose value is a string starting
+with `#`), and each must resolve to a schema inside it when the catalogue is loaded: a
+dangling reference, a non-string reference or one that lands on a non-schema value fails
+the load, not a later call. These checks walk the whole schema, `enum` and `const` values
+included, so a property literally named `$ref` is rejected too. Its root `$schema`, if present,
 must be `https://json-schema.org/draft/2020-12/schema` (a trailing `#` is allowed),
 and no `$schema` may appear below the root, so the whole schema is read as Draft
 2020-12. In that dialect the identifier keywords are `$id`, `$anchor` and
@@ -324,8 +331,12 @@ could change what a `#` reference resolves to. The guarantee that does not depen
 on them is the validator: it resolves references against an empty registry, so
 validating arguments never fetches a schema from a URL or file, and a reference
 that resolves outside the schema fails and the call is denied
-(`MCP_POLICY_ERROR`). The catalogue bytes alone define the argument rules. Every decision records the catalogue's sha256 digest. It registers exactly one server, `demo-echo`
-(`poc/gateway/demo_server.py`, mock only).
+(`MCP_POLICY_ERROR`), except a reference to one of jsonschema's bundled
+metaschemas, which always resolves offline (nothing is fetched). The load checks
+reject both forms of reference anyway. The catalogue bytes alone define the argument
+rules. Every decision records the catalogue's sha256 digest, and the gateway can be
+pinned to one (`--catalogue-sha256`, below). It registers exactly one server, `demo-echo`
+(`poc/gateway/demo_server.py`, mock only), with no `output_schema`.
 
 **Naming.** The task sees each tool as `<server id>__<tool>`, for example
 `demo-echo__echo`. Server ids are lowercase labels without `_`, so the first `__`
@@ -342,13 +353,13 @@ tool is registered for that server, and the arguments validate against the regis
 | `MCP_TARGET_MALFORMED` | name is not `<server>__<tool>`, is over 128 characters, or is not valid Unicode text (checked before the name is parsed) |
 | `MCP_SERVER_NOT_CATALOGUED` | no such server in the catalogue |
 | `MCP_TOOL_NOT_REGISTERED` | server catalogued, tool not registered for it |
-| `MCP_ARGUMENTS_INVALID` | arguments violate the registered input schema (the message names the rule and its schema path, never a value or property key the task sent) |
+| `MCP_ARGUMENTS_INVALID` | arguments contain `NaN` or `Infinity` anywhere (checked first: jsonschema's numeric bounds let `NaN` through), or violate the registered input schema (the message names the rule and its schema path, never a value or property key the task sent) |
 | `MCP_POLICY_ERROR` | the decision itself failed (an unexpected error while checking); the call is denied |
 
 **Evidence.** Every decision is one `tool_call` record written through `EvidenceWriter`:
 decision `allow`/`deny`, target `mcp:<requested name>`, a reason code on every denial, and
-detail `{server, tool, catalogue_version, catalogue_sha256, server_version?}` (plus
-`message` on a denial). Every task-chosen string in a record or error message is bounded
+detail `{server, tool, catalogue_version, catalogue_sha256, server_version?, session, seq}`
+(plus `message` on a denial). Every task-chosen string in a record or error message is bounded
 (target name 200 characters, server/tool 128, message 300) and unpaired surrogates are
 written as `\udXXX` escapes, so a task can neither grow the log without bound nor make a
 record unwritable. When the recorded target is not `mcp:` plus the requested name
@@ -357,19 +368,58 @@ verbatim (it was cut or escaped), the detail adds `name_altered: true` and `name
 names never leave indistinguishable records. The allow
 record is written *before* the call is proxied. If it cannot be written, the call is not
 made (`-32012`, `MCP_EVIDENCE_UNAVAILABLE`). A denial stands even if its record cannot be
-written. These records sit between the runner's admission and outcome records, and the
+written. Records are numbered so that a lost one is detectable: `session` is a random id
+per gateway instance and `seq` counts 1, 2, 3, ... per task, and a record whose write
+failed still uses up its number. Reconciliation (`python -m poc.evidence`) requires every
+number from 1 to the highest seen, exactly once, per task and session; a hole, a repeat or
+a malformed number is an `evidence_gap` finding. A record lost after the session's last
+written one leaves no hole to find: the gateway also counts failed writes
+(`evidence_write_failures`), logs each at ERROR and prints the total to stderr on shutdown.
+Writes run in a worker thread (each one `fsync`s), not on the gateway's event loop. Each
+write is shielded from cancellation, so a task that cancels its request or drops its
+connection cannot stop a decision it triggered from being recorded. Records are written one
+at a time per gateway: number, timestamp and write happen under one lock, so number order,
+timestamp order and file order agree (`EvidenceWriter` likewise takes a record's timestamp
+under its own lock). Every way a record can fail to encode is an `EvidenceError` raised
+before the file is touched. These records sit between the runner's admission and outcome records, and the
 chain reconciles.
 
 **Controlled metadata (SAD §7).** `tools/list` is answered from the catalogue alone. The
 gateway never sends `tools/list` to a server. It proxies with a bare `tools/call` request,
 because `ClientSession.call_tool` would list the server's tools to validate the result.
 The SDK's connection handshake (`server/discover` / `initialize`) still runs, but the
-server info and instructions it returns are never forwarded to the task. Only content, structured content and the error
-flag of a result go back to the task: upstream `_meta`, annotations and server
-instructions are dropped, and resource-link/embedded-resource blocks are refused
-(`-32011`, `MCP_UPSTREAM_RESULT_REJECTED`). Upstream failures and timeouts return `-32011`
-`MCP_UPSTREAM_ERROR`. They are not recorded as a second event; the write-ahead allow
-record is the evidence.
+server info and instructions it returns are never forwarded to the task. Upstream results
+are bounded and checked before any of them goes back. These are **refused** (`-32011`,
+`MCP_UPSTREAM_RESULT_REJECTED`; the task gets the error, never a partial or rewritten
+success):
+
+- a result that does not parse as a tool result: a content block of a type MCP does not
+  define, a malformed body. A spec-shaped `InputRequiredResult` (no `content`) parses as
+  itself and is refused below;
+- any upstream message (one stdout line) over 1 MiB (`max_result_bytes`). The gateway
+  stops reading at the limit, so an upstream cannot make it buffer more (the SDK's own
+  stdio reader has no limit; `poc/gateway/upstream.py` is that transport with one);
+- a result whose `resultType` is not `complete`, such as `input_required` (named in the
+  record only when it is one of the protocol's own result types; any other value is
+  described, never quoted);
+- a resource-link or embedded-resource block (they carry their own metadata);
+- an image or audio block whose mime type is not one of `image/png`, `image/jpeg`,
+  `image/gif`, `image/webp`, `audio/wav`, `audio/mpeg`, `audio/ogg`, or whose data is not
+  base64;
+- structured content that fails the tool's registered `output_schema` (or contains
+  `NaN`/`Infinity`, or is missing although an output schema is registered).
+
+Each refusal is recorded as a second `tool_call` record for the call: `deny`,
+`MCP_UPSTREAM_RESULT_REJECTED`, detail `stage: result` and the rule that refused it (never
+upstream values). Structured content is **validated, or dropped and recorded**: it reaches
+the task only once validated against a registered `output_schema`. Without one, as for
+`demo-echo`, or on an error result, it is dropped, and the drop is recorded as a second
+`tool_call` record for the call: `allow`, detail `stage: result`, `structured_dropped: true`
+and why. Of the rest, only content payloads and the error flag
+go back: upstream `_meta`, annotations and server instructions are dropped. Upstream failures
+and timeouts return `-32011` `MCP_UPSTREAM_ERROR` (an upstream error code is passed on only
+if it fits in 32 bits; the upstream's error message never is). They are not recorded as a
+second event; the write-ahead allow record is the evidence.
 
 **Upstreams.** Each allowed call starts a fresh stdio server process, which ends with the
 call. No session state is shared between calls or tasks. The process gets the SDK's
@@ -377,7 +427,11 @@ minimal default environment plus `PYTHONPATH` (and any operator-set `upstream_en
 receives no credentials and nothing the task sent other than the tool arguments.
 
 **Transport to the task: MCP streamable HTTP over one TCP port** (`/mcp`):
-`python -m poc.gateway --evidence-log LOG --task-id ID [--host H] [--port 8080]`. This
+`python -m poc.gateway --evidence-log LOG --task-id ID [--catalogue-sha256 HEX] [--host H] [--port 8080]`.
+With `--catalogue-sha256` the gateway serves the catalogue only if its bytes have exactly that
+SHA-256 (64 lowercase hex digits); anything else exits 2 before the bytes are parsed. The demo
+runner always passes the digest of `catalogue/mcp-catalogue.json` as committed at `HEAD`
+(`git cat-file blob`), so a catalogue edited but not committed is never served. This
 matches the WI#8 route: TCP only, gateway pinned in the sandbox's `/etc/hosts`, and the
 sandbox connects to `http://$SANDBOX_GATEWAY_HOST:$SANDBOX_GATEWAY_PORT/mcp`. No name
 lookup and no datagrams are needed, so a gateway call adds nothing to the egress
@@ -407,14 +461,21 @@ user, with its filesystem view: there is no process isolation between the gatewa
 the servers it launches yet. The WI#11 demo container isolates both from the host, not
 from each other; per-server isolation remains open (WI#13).
 Until then, keep every catalogue `launch.module` inside the `poc.*` namespace. Only `tools/*` is exposed; resources, prompts and completion
-requests get method-not-found.
+requests get method-not-found. Info, not fixed: over streamable HTTP the SDK checks any
+`Mcp-Param-*` request headers against the tool's input schema before the gateway's handler
+runs, and can answer 400 without the call reaching the gateway, so no evidence record is
+written. This only matters for a schema that declares `x-mcp-header`; no catalogued schema
+does. The upstream transport reuses private helpers of `mcp.client.stdio`, which is why
+`mcp` is held below 2.4 and pinned exactly by the lockfile.
 
 Tests are in `tests/test_sandbox.py`, `tests/test_egress.py`, `tests/test_gateway.py`,
 `tests/test_demo.py` and `tests/test_infra.py`. Tests marked `docker` need a running daemon, and tests marked
 `azure` need an active `az login` session (read-only calls only). Both kinds run by default
 and fail rather than skip when what they need is missing. `tests/test_gateway.py` needs no
-Docker, but one test binds a local TCP port. Setup: `python3 -m venv .venv &&
-.venv/bin/pip install pytest "mcp>=2.3,<3" jsonschema uvicorn`, then `.venv/bin/pytest -q`.
+Docker, but one test binds a local TCP port. Setup: the dependencies are declared in
+`pyproject.toml` (`dependencies` plus the `test` group) and pinned, with hashes, in
+`requirements-lock.txt`: `python3 -m venv .venv && .venv/bin/pip install --require-hashes
+--only-binary=:all: -r requirements-lock.txt`, then `.venv/bin/pytest -q`.
 
 ## Agent stub and end-to-end demo (`poc/agent/`, `poc/run-demo.sh`)
 
@@ -452,7 +513,8 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   that goes backwards within one file is an `out_of_order` finding. Each file now has a
   single writer, so no file is appended to from both sides of the Docker Desktop VM. A line
   that cannot be read (not UTF-8, not JSON, nested too deeply, an unpaired surrogate) is a
-  `malformed_record` finding in either file, never a crash. The merge assumes the host clock
+  `malformed_record` finding in either file, never a crash. A hole in the gateway's record
+  numbering (a record whose write failed) is an `evidence_gap` finding. The merge assumes the host clock
   (runner) and the Docker VM clock (gateway) agree to well under the second between
   admission and the first tool call. A larger skew shows up as false `out_of_order`
   findings: it fails loudly and is never silently accepted.
@@ -540,8 +602,9 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   Live resources from a concurrent run are never touched.
 - **Images** (`poc/agent/Dockerfile`, targets `agent` and `gateway`). Each `COPY` names its
   files one by one: the agent image holds `poc/agent/{__init__,__main__,plan,stub}.py`. The
-  gateway image holds the catalogue, `poc/gateway`, `poc/evidence` and the two `poc/sandbox`
-  modules it imports. The `.dockerignore` allows exactly those files, so stray or untracked
+  gateway image holds the catalogue, `poc/gateway` and `poc/evidence`, and nothing from
+  `poc/sandbox`: the defaults it shared with the runner live in `poc/evidence/schema.py`.
+  The `.dockerignore` allows exactly those files, so stray or untracked
   files cannot enter. The base image is `python:3.12-slim`, pinned by digest. There is no
   `# syntax=` frontend directive. Wheels are installed with `--require-hashes` from
   `poc/agent/requirements.txt`, which pins a sha256 for every Linux x86_64/aarch64 wheel. The

@@ -26,6 +26,7 @@ from poc.evidence.__main__ import main as cli_main  # noqa: E402
 from poc.evidence.reconcile import (  # noqa: E402
     DUPLICATE_ADMISSION,
     DUPLICATE_OUTCOME,
+    EVIDENCE_GAP,
     MALFORMED_RECORD,
     MISSING_ADMISSION,
     MISSING_OUTCOME,
@@ -543,3 +544,135 @@ def test_parser_errors_json_may_raise_become_malformed_records(two_logs, monkeyp
     monkeypatch.setattr(log_module.json, "loads", loads)
     findings = reconcile_sources(two_logs, expected_task_ids=["task-1"])
     assert [(f.code, f.source, f.line) for f in findings] == [(MALFORMED_RECORD, WRITER_GATEWAY, 3)]
+
+
+# --- Every write failure is an EvidenceError, raised before the file is touched (WI#26) ---
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"target": "mcp:demo-echo__echo\ud800"}, id="unpaired-surrogate"),
+        pytest.param({"target": "t", "detail": {"note": "\udfff"}}, id="surrogate-in-detail"),
+        pytest.param({"target": "t", "detail": {"n": float("nan")}}, id="nan-in-detail"),
+        pytest.param({"target": "t", "detail": {"bad": object()}}, id="not-serialisable"),
+    ],
+)
+def test_a_record_that_cannot_be_encoded_is_an_evidence_error_and_writes_nothing(writer, log_path, kwargs):
+    with pytest.raises(EvidenceError):
+        writer.tool_call(task_id="task-1", actor=ACTOR, agent=AGENT, decision="deny", reason="R", **kwargs)
+    assert not log_path.exists() or log_path.read_bytes() == b""
+
+
+def test_a_record_nested_too_deeply_to_serialise_is_an_evidence_error(writer, log_path):
+    detail: dict = {}
+    node = detail
+    for _ in range(100_000):
+        node["x"] = {}
+        node = node["x"]
+    with pytest.raises(EvidenceError):
+        writer.outcome(task_id="task-1", actor=ACTOR, agent=AGENT, detail=detail)
+    assert not log_path.exists() or log_path.read_bytes() == b""
+
+
+# --- Numbered records: a lost write leaves a hole that reconciles as evidence_gap (WI#26) ---
+
+
+def numbered_task(log_path: Path, task_id: str, numbers: list, session: object = "s-1") -> None:
+    """A complete task whose tool_call records carry the given detail.seq values."""
+    records = [raw(task_id, "admission", target="sandbox:docker", ts=ts(0))]
+    for i, seq in enumerate(numbers, start=1):
+        records.append(
+            raw(task_id, "tool_call", decision="allow", target="mcp:demo-echo__echo", ts=ts(i),
+                detail={"server": "demo-echo", "session": session, "seq": seq})
+        )
+    records.append(raw(task_id, "outcome", detail={"status": "completed"}, ts=ts(len(numbers) + 1)))
+    write_raw(log_path, records)
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.parametrize(
+    ("numbers", "expected"),
+    [
+        pytest.param([1, 2, 3], [], id="complete"),
+        pytest.param([3, 1, 2], [], id="complete-in-any-order"),
+        pytest.param([1, 3], ["1 record(s) were never written (seq 2)"], id="hole"),
+        pytest.param([2, 3], ["(seq 1)"], id="first-record-lost"),
+        pytest.param([1, 2, 2], ["repeated"], id="repeat"),
+    ],
+)
+def test_req5_reconcile_reports_a_lost_numbered_record(log_path, numbers, expected):
+    numbered_task(log_path, "task-1", numbers)
+    findings = reconcile_file(log_path, expected_task_ids=["task-1"])
+    assert codes(findings) == [EVIDENCE_GAP] * len(expected)
+    for finding, text in zip(findings, expected):
+        assert text in finding.message and finding.task_id == "task-1"
+
+
+@pytest.mark.parametrize(
+    ("seq", "session"),
+    [(True, "s-1"), (0, "s-1"), (-1, "s-1"), ("1", "s-1"), (1.0, "s-1"), (None, "s-1"), (1, ""), (1, None), (1, 7)],
+)
+def test_a_malformed_record_number_is_an_evidence_gap(log_path, seq, session):
+    numbered_task(log_path, "task-1", [seq], session=session)
+    assert codes(reconcile_file(log_path, expected_task_ids=["task-1"])) == [EVIDENCE_GAP]
+
+
+def test_a_forged_huge_record_number_is_reported_without_enumerating_it(log_path):
+    numbered_task(log_path, "task-1", [1, 10**18])
+    [finding] = reconcile_file(log_path, expected_task_ids=["task-1"])
+    assert finding.code == EVIDENCE_GAP
+    assert f"{10**18 - 2} record(s)" in finding.message and "seq 2, 3, 4, 5, 6, ..." in finding.message
+
+
+def test_sessions_and_tasks_are_numbered_independently_and_unnumbered_records_are_skipped(log_path):
+    numbered_task(log_path, "task-1", [1, 2])
+    numbered_task(log_path, "task-2", [1])
+    write_raw(log_path, [raw("task-3", "admission", target="sandbox:docker", ts=ts(0)),
+                         raw("task-3", "tool_call", decision="allow", target="mcp:x", ts=ts(1), detail={"server": "x"}),
+                         raw("task-3", "outcome", ts=ts(2))])
+    assert reconcile_file(log_path) == []
+    numbered_task(log_path.with_name("other.jsonl"), "task-1", [1], session="s-1")
+    numbered_task(log_path.with_name("other.jsonl"), "task-1", [1], session="s-2")
+    # Two gateway sessions for one task each start at 1: chain findings, but no gap and no repeat.
+    assert EVIDENCE_GAP not in codes(reconcile_file(log_path.with_name("other.jsonl")))
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req5_a_hole_in_the_gateway_log_is_found_in_a_split_chain(two_logs):
+    runner = EvidenceWriter(two_logs[WRITER_RUNNER])
+    gateway = EvidenceWriter(two_logs[WRITER_GATEWAY])
+    ids = dict(task_id="task-1", actor=ACTOR, agent=AGENT)
+    runner.admission(**ids, target="sandbox:docker", ts=ts(1))
+    gateway.tool_call(**ids, decision="deny", target="mcp:x", reason="R", detail={"session": "g", "seq": 2}, ts=ts(2))
+    runner.outcome(**ids, detail={"status": "completed"}, ts=ts(3))
+    findings = reconcile_sources(two_logs, expected_task_ids=["task-1"])
+    assert codes(findings) == [EVIDENCE_GAP]
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req5_concurrent_writers_never_write_a_timestamp_out_of_file_order(two_logs):
+    """The timestamp is taken under the writer's lock with the append: threads racing on
+    one writer cannot leave a later line with an earlier timestamp (a false out_of_order)."""
+    import threading
+
+    runner, gateway = EvidenceWriter(two_logs[WRITER_RUNNER]), EvidenceWriter(two_logs[WRITER_GATEWAY])
+    ids = dict(task_id="task-1", actor=ACTOR, agent=AGENT)
+    runner.admission(**ids, target="sandbox:docker")
+    start = threading.Barrier(8)
+
+    def burst():
+        start.wait()
+        for _ in range(40):
+            gateway.tool_call(**ids, decision="deny", target="mcp:x", reason="R")
+
+    threads = [threading.Thread(target=burst) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    runner.outcome(**ids, detail={"status": "completed"})
+    stamps = [r.ts for r in read_records(two_logs[WRITER_GATEWAY])]
+    assert len(stamps) == 320 and stamps == sorted(stamps)
+    assert reconcile_sources(two_logs, expected_task_ids=["task-1"]) == []
+

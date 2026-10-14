@@ -3,10 +3,13 @@ name = "lf-federated-agentic-ai-poc"
 version = "0.1.0"
 description = "PoC for the Federated Agentic AI Platform SAD: sandboxed agent execution + approved-MCP-only integration"
 requires-python = ">=3.12"
-# Every distribution poc/ imports directly, not only the top-level ones.
+# Every distribution poc/ imports directly, not only the top-level ones. These
+# are the compatible ranges; the exact, hash-pinned set to install is
+# requirements-lock.txt (host) and poc/agent/requirements.txt (demo images).
+# mcp stays below 2.4: poc/gateway/upstream.py reuses mcp.client.stdio internals.
 dependencies = [
-    "mcp>=2.3,<3",
-    "mcp-types>=2.3,<3",
+    "mcp>=2.3,<2.4",
+    "mcp-types>=2.3,<2.4",
     "anyio>=4.9",
     "starlette>=0.48",
     "jsonschema>=4.20",
@@ -15,7 +18,10 @@ dependencies = [
 ]
 
 [dependency-groups]
-test = ["pytest>=8"]
+test = [
+    "pytest>=8",
+    "packaging>=24",  # tests/test_gateway.py parses the lockfile and pyproject requirements with it
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

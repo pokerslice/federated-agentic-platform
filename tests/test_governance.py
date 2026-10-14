@@ -34,6 +34,7 @@ REQUIRED_PROTECTED = {
     "forge.env",
     # test-runner config and the suite (how work is graded)
     "pyproject.toml",
+    "requirements-lock.txt",  # the exact dependency set the suite runs on (WI#26)
     "pytest.ini",
     ".pytest.ini",
     "tox.ini",
@@ -72,6 +73,7 @@ EXISTING_PROTECTED_FILES = (
     "board.env",
     "forge.env",
     "pyproject.toml",
+    "requirements-lock.txt",
     ".claude/CLAUDE.md",
     ".gitignore",
 )

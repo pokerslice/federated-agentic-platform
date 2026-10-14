@@ -17,6 +17,4 @@
 !poc/gateway/catalogue.py
 !poc/gateway/demo_server.py
 !poc/gateway/gateway.py
-!poc/sandbox/__init__.py
-!poc/sandbox/runner.py
-!poc/sandbox/substrate.py
+!poc/gateway/upstream.py

@@ -10,7 +10,10 @@ parts it exercises:
 * its **network** is the substrate's gateway-only task network, whose only other
   member is the gateway container;
 * the **gateway** is ``python -m poc.gateway``, enforcing the repo catalogue,
-  running in its own container (``GatewayContainer``);
+  running in its own container (``GatewayContainer``). It is pinned to the
+  catalogue blob committed at ``HEAD`` (``--catalogue-sha256``,
+  ``approved_catalogue_sha256``), so an uncommitted catalogue edit is never
+  served;
 * the **evidence** is two files, one per writer. The runner's log
   (admission, observed bypass attempts, outcome) stays on the host and is never
   mounted anywhere. The gateway writes its tool-call decisions to its own file,
@@ -106,8 +109,9 @@ AGENT_FILES = (
     "poc/agent/plan.py",
     "poc/agent/stub.py",
 )
+CATALOGUE_FILE = "catalogue/mcp-catalogue.json"
 GATEWAY_FILES = (
-    "catalogue/mcp-catalogue.json",
+    CATALOGUE_FILE,
     "poc/evidence/__init__.py",
     "poc/evidence/log.py",
     "poc/evidence/reconcile.py",
@@ -117,9 +121,7 @@ GATEWAY_FILES = (
     "poc/gateway/catalogue.py",
     "poc/gateway/demo_server.py",
     "poc/gateway/gateway.py",
-    "poc/sandbox/__init__.py",
-    "poc/sandbox/runner.py",
-    "poc/sandbox/substrate.py",
+    "poc/gateway/upstream.py",
 )
 BUILD_FILES = (DOCKERFILE, "poc/agent/Dockerfile.dockerignore", "poc/agent/requirements.txt")
 
@@ -167,6 +169,7 @@ DEFAULT_ECHO_TEXT = "hello from the agent stub"
 
 BUILD_TIMEOUT_S = 1800.0
 DOCKER_TIMEOUT_S = 120.0
+GIT_TIMEOUT_S = 30.0
 
 SUBSTRATES = ("docker",)  # the ACA substrate lands with WI#13
 
@@ -193,6 +196,27 @@ def _docker(
     if check and proc.returncode != 0:
         raise DemoError(f"docker {' '.join(args[:2])} failed: {proc.stderr.strip()[-2000:]}")
     return proc
+
+
+def approved_catalogue_sha256(root: Path = REPO_ROOT, git_bin: str = "git") -> str:
+    """SHA-256 of the catalogue blob committed at ``HEAD``: the one the gateway may serve.
+
+    The gateway is started with this pin (``--catalogue-sha256``) and refuses
+    any other catalogue bytes, so a catalogue edited in the working tree but
+    not committed (HEAD) is never enforced. Without git or a commit
+    there is no approved catalogue, and the demo stops (``DemoError``).
+    """
+    try:
+        proc = subprocess.run(
+            [git_bin, "-C", str(root), "cat-file", "blob", f"HEAD:{CATALOGUE_FILE}"],
+            capture_output=True, timeout=GIT_TIMEOUT_S, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DemoError(f"cannot read the committed catalogue ({CATALOGUE_FILE} at HEAD): {exc}") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()[-500:]
+        raise DemoError(f"cannot read the committed catalogue ({CATALOGUE_FILE} at HEAD): {err}")
+    return hashlib.sha256(proc.stdout).hexdigest()
 
 
 # -- images ----------------------------------------------------------------------
@@ -754,7 +778,10 @@ class GatewayContainer:
         port: int = GATEWAY_PORT,
         docker_bin: str = "docker",
         deadline_s: int | None = None,
+        catalogue_sha256: str | None = None,
     ) -> None:
+        # Before anything is created: no approved catalogue, no gateway.
+        self.catalogue_sha256 = approved_catalogue_sha256() if catalogue_sha256 is None else catalogue_sha256
         suffix = uuid.uuid4().hex[:12]
         self.name = f"fa-gw-{suffix}"
         self.home_network = f"fa-gwhome-{suffix}"
@@ -843,6 +870,7 @@ class GatewayContainer:
                 self.docker_bin, "exec", self.name, CONTAINER_SH, "-c",
                 'echo "pid $$"; exec "$@"', "gateway-serve",
                 *isolated_python_module("poc.gateway"),
+                "--catalogue-sha256", self.catalogue_sha256,
                 "--evidence-log", GATEWAY_EVIDENCE_PATH,
                 "--task-id", task_id, "--actor", self.actor, "--agent", self.agent,
                 "--host", "0.0.0.0", "--port", str(self.port),
@@ -1209,7 +1237,13 @@ def enforcement_problems(run: DemoRun) -> list[str]:
     problems = []
     steps = agent_steps(run.result.stdout)
     records = [item.record for item in run.chain]
-    tool_calls = {(r.target, r.decision, r.reason) for r in records if r.event == "tool_call"}
+    # Decisions only: a result-stage record (a refusal or a recorded drop, detail.stage)
+    # is about the call's answer and must never count as the call's allow or denial.
+    tool_calls = {
+        (r.target, r.decision, r.reason)
+        for r in records
+        if r.event == "tool_call" and "stage" not in (r.detail or {})
+    }
 
     approved = steps.get(STEP_APPROVED, {})
     if approved.get("outcome") != OUTCOME_OK:

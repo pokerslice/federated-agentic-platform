@@ -2,7 +2,8 @@
 
 ``catalogue`` loads and validates the allowlist (``catalogue/mcp-catalogue.json``).
 ``gateway`` decides each call against it, records the decision as evidence, and
-proxies allowed calls. ``python -m poc.gateway`` serves it over MCP streamable
+proxies allowed calls. ``upstream`` is the bounded stdio transport to the
+registered servers. ``python -m poc.gateway`` serves it over MCP streamable
 HTTP on one TCP port. ``demo_server`` is the mock MCP server the PoC registers.
 """
 
@@ -21,11 +22,14 @@ from .catalogue import (
     split_qualified_name,
 )
 from .gateway import (
+    AUDIO_MIME_TYPES,
+    DEFAULT_MAX_RESULT_BYTES,
     DENIAL_REASONS,
     GATEWAY_DENIED,
     GATEWAY_EVIDENCE_UNAVAILABLE,
     GATEWAY_NAME,
     GATEWAY_UPSTREAM_ERROR,
+    IMAGE_MIME_TYPES,
     MCP_ARGUMENTS_INVALID,
     MCP_EVIDENCE_UNAVAILABLE,
     MCP_POLICY_ERROR,
@@ -34,22 +38,28 @@ from .gateway import (
     MCP_TOOL_NOT_REGISTERED,
     MCP_UPSTREAM_ERROR,
     MCP_UPSTREAM_RESULT_REJECTED,
+    STAGE_RESULT,
     TARGET_PREFIX,
     Decision,
     McpGateway,
+    ResultRefused,
     TaskContext,
     decide,
+    has_non_finite_number,
     sanitise_result,
     target_for,
 )
 
 __all__ = [
+    "AUDIO_MIME_TYPES",
     "DEFAULT_CATALOGUE_PATH",
+    "DEFAULT_MAX_RESULT_BYTES",
     "DENIAL_REASONS",
     "GATEWAY_DENIED",
     "GATEWAY_EVIDENCE_UNAVAILABLE",
     "GATEWAY_NAME",
     "GATEWAY_UPSTREAM_ERROR",
+    "IMAGE_MIME_TYPES",
     "MAX_QUALIFIED_NAME",
     "MCP_ARGUMENTS_INVALID",
     "MCP_EVIDENCE_UNAVAILABLE",
@@ -59,6 +69,7 @@ __all__ = [
     "MCP_TOOL_NOT_REGISTERED",
     "MCP_UPSTREAM_ERROR",
     "MCP_UPSTREAM_RESULT_REJECTED",
+    "STAGE_RESULT",
     "TARGET_PREFIX",
     "TOOL_SEPARATOR",
     "Catalogue",
@@ -67,9 +78,11 @@ __all__ = [
     "CatalogueTool",
     "Decision",
     "McpGateway",
+    "ResultRefused",
     "StdioLaunch",
     "TaskContext",
     "decide",
+    "has_non_finite_number",
     "load_catalogue",
     "parse_catalogue",
     "qualified_name",

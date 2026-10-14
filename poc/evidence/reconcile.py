@@ -7,6 +7,17 @@ A log reconciles when every task chain is exactly::
 and every record is schema-conformant. Anything else is a ``Finding``. The log
 order (line order of the append-only file) is the chain order.
 
+**Lost records** (``evidence_gap``). A writer that numbers its records lets
+the check see one that was never written. The MCP gateway puts
+``detail.session`` (a random id per gateway instance) and ``detail.seq`` (1, 2,
+3, ... per task within that session) on every ``tool_call`` record, and a
+record whose write failed still uses up its number. Every number from 1 to the
+highest one seen must then be present exactly once per task and session; a
+missing, repeated or malformed number is an ``evidence_gap`` finding. A record
+lost *after* the last one written leaves nothing to compare against, so the
+gateway also counts its failed writes (see ``poc.gateway``). Records without
+``detail.seq`` (other writers, older logs) are not numbered and are skipped.
+
 A task id is *known* once its admission has been recorded. If the caller also
 supplies ``expected_task_ids`` (e.g. the set of tasks the runner launched), the
 known set is narrowed to those ids and any expected task missing from the log
@@ -50,6 +61,12 @@ DUPLICATE_ADMISSION = "duplicate_admission"
 DUPLICATE_OUTCOME = "duplicate_outcome"
 OUT_OF_ORDER = "out_of_order"
 WRONG_WRITER = "wrong_writer"
+EVIDENCE_GAP = "evidence_gap"
+
+SEQ_KEY = "seq"  # detail key of a numbered record
+SESSION_KEY = "session"  # detail key of the numbering's session
+_MAX_LISTED_GAPS = 5  # missing numbers named in one finding
+_MAX_SESSION_TEXT = 64  # a session id is quoted in a finding up to this length
 
 # Writers of a multi-source chain and the only event types each may write.
 WRITER_RUNNER = "runner"
@@ -136,7 +153,10 @@ def reconcile(
         elif first_outcome is not None and pos > first_outcome:
             findings.append(Finding(OUT_OF_ORDER, f"{rec.event} record follows the task's outcome", tid, line, src))
 
-    # Pass 3: per-task completeness.
+    # Pass 3: numbered records (a record whose write failed leaves a hole).
+    findings.extend(_sequence_findings(ordered, sources))
+
+    # Pass 4: per-task completeness.
     seen = {rec.task_id for _, rec in ordered}
     tasks = seen | expected if expected is not None else seen
     for tid in sorted(tasks):
@@ -145,6 +165,55 @@ def reconcile(
         if tid not in outcomes:
             findings.append(Finding(MISSING_OUTCOME, "task has no terminal outcome record", tid))
 
+    return findings
+
+
+def _sequence_findings(
+    ordered: Sequence[tuple[int | None, EvidenceRecord]], sources: Sequence[str | None]
+) -> list[Finding]:
+    """``evidence_gap`` findings for numbered ``tool_call`` records (see the module doc)."""
+    findings: list[Finding] = []
+    numbered: dict[tuple[str, str], list[int]] = {}
+    for pos, (line, rec) in enumerate(ordered):
+        detail = rec.detail
+        if rec.event != EVENT_TOOL_CALL or detail is None or (SEQ_KEY not in detail and SESSION_KEY not in detail):
+            continue
+        seq, session = detail.get(SEQ_KEY), detail.get(SESSION_KEY)
+        # type() is not isinstance(): a JSON true must not count as 1.
+        if type(seq) is not int or seq < 1 or not isinstance(session, str) or not session:
+            findings.append(
+                Finding(EVIDENCE_GAP, "tool_call record has a malformed sequence number", rec.task_id, line, sources[pos])
+            )
+            continue
+        numbered.setdefault((rec.task_id, session), []).append(seq)
+    for (tid, session), seqs in sorted(numbered.items()):
+        label = session[:_MAX_SESSION_TEXT]
+        unique = sorted(set(seqs))
+        if len(unique) != len(seqs):
+            findings.append(
+                Finding(EVIDENCE_GAP, f"gateway session {label!r}: {len(seqs) - len(unique)} repeated record number(s)", tid)
+            )
+        # Count, and name the first few holes, without materialising 1..max:
+        # a forged seq of 10**18 must not cost memory.
+        missing = unique[-1] - len(unique)
+        if missing:
+            holes: list[int] = []
+            expected = 1
+            for seq in unique:
+                while expected < seq and len(holes) < _MAX_LISTED_GAPS:
+                    holes.append(expected)
+                    expected += 1
+                if len(holes) >= _MAX_LISTED_GAPS:
+                    break
+                expected = seq + 1
+            listed = ", ".join(str(h) for h in holes) + (", ..." if missing > len(holes) else "")
+            findings.append(
+                Finding(
+                    EVIDENCE_GAP,
+                    f"gateway session {label!r}: {missing} record(s) were never written (seq {listed})",
+                    tid,
+                )
+            )
     return findings
 
 
