@@ -1,7 +1,10 @@
 // Internal, VNet-injected Container Apps environment (workload profiles,
-// Consumption profile only, no zone redundancy). It hosts the gateway app and
-// the per-task sandbox jobs (WI#13). There is no public endpoint: `internal: true`
-// puts ingress on an internal load balancer inside the infrastructure subnet.
+// Consumption profile only, no zone redundancy). main.bicep deploys it twice
+// (WI#24): `cae-lf-agent-poc` on snet-aca-infra will host the gateway app (the tree
+// contract allows at most one app with ingress, only there); `cae-lf-sandbox` on
+// snet-aca-sandbox hosts only the per-task sandbox jobs (WI#13). There is no public
+// endpoint: `internal: true` puts ingress on an internal load balancer inside the
+// environment's own subnet.
 //
 // Logs go to Log Analytics through a diagnostic setting (destination
 // 'azure-monitor'), not through the 'log-analytics' destination, which needs

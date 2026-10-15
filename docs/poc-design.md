@@ -742,17 +742,22 @@ removes only the images it built.
 
 ## Azure runtime (`infra/`)
 
-Authored in WI#12. This section covers the network, environment and identity half of the
-ACA substrate. The sandbox jobs, the gateway app and the ACA adapter are WI#13's.
+Authored in WI#12; WI#17 added the private registry, and WI#24 split the sandbox jobs into
+their own environment, subnet, NSG and registry (option S2 of the WI#19 decision record
+below). This section covers the network, environment and identity half of the ACA
+substrate. The sandbox jobs, the gateway app and the ACA adapter are WI#13's; the firewall,
+routes, DNS resolver policy, flow logs and probe job are WI#16's.
 
 **Templates.** `infra/main.bicep` is subscription-scoped. It creates the one resource group
-and deploys five modules into it:
+and deploys seven module deployments into it (`containerAppsEnv.bicep` twice):
 
 | Module | Creates |
 |---|---|
-| `modules/network.bicep` | VNet `vnet-lf-agent-poc` (10.40.0.0/16); subnet `snet-aca-infra` (10.40.0.0/24, delegated to `Microsoft.App/environments`); subnet `snet-private-endpoints` (10.40.1.0/27, no delegation, private-endpoint network policies `Enabled`); NSG `nsg-lf-aca-infra` on both subnets |
-| `modules/containerAppsEnv.bicep` | ACA environment `cae-lf-agent-poc`: VNet-injected, `internal: true`, Consumption workload profile, no zone redundancy, mTLS between apps; diagnostic setting to Log Analytics |
-| `modules/acr.bicep` | ACR (Premium, public network access disabled, no trusted-service bypass, export policy disabled, admin user disabled), named `acrlfagentpoc<uniqueString>`; AcrPull for both identities; its private endpoint `pe-<registry>` (group `registry`) in `snet-private-endpoints`, on static IPs 10.40.1.4 (login server) and 10.40.1.5 (data endpoint); private DNS zone `privatelink.azurecr.io` linked to the VNet (no auto-registration) and the endpoint's DNS zone group (WI#17) |
+| `modules/network.bicep` | VNet `vnet-lf-agent-poc` (10.40.0.0/16) with three subnets, each with its own NSG: `snet-aca-infra` (10.40.0.0/24, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-infra`); `snet-private-endpoints` (10.40.1.0/27, no delegation, private-endpoint network policies `Enabled`, NSG `nsg-lf-private-endpoints`); `snet-aca-sandbox` (10.40.2.0/26, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-sandbox`) |
+| `modules/containerAppsEnv.bicep` (gateway) | ACA environment `cae-lf-agent-poc` on `snet-aca-infra`: VNet-injected, `internal: true`, Consumption workload profile, no zone redundancy, mTLS between apps; diagnostic setting to Log Analytics. It will host the gateway app (WI#13); the templates allow at most one app with ingress, and only here |
+| `modules/containerAppsEnv.bicep` (sandbox) | ACA environment `cae-lf-sandbox` on `snet-aca-sandbox`, with the same settings and the same diagnostic setting. It hosts only the sandbox jobs (WI#13) |
+| `modules/gatewayDns.bicep` | Private DNS zone named after the gateway environment's default domain, a wildcard A record (`*`, TTL 3600) to the gateway environment's static IP, and a VNet link (no auto-registration), so sandbox jobs resolve the gateway app's name across environments. Deployed after `acr.bicep` (`dependsOn`), whose zone links the same VNet |
+| `modules/acr.bicep` | Two Premium registries, both with public network access disabled, no trusted-service bypass, export policy disabled and admin user disabled. The gateway registry `acrlfagentpoc<uniqueString>`: anonymous pull off, AcrPull for both identities, private endpoint `pe-<registry>` on 10.40.1.4 (login server) and 10.40.1.5 (data endpoint) (WI#17). The sandbox registry `acrlfsandbox<uniqueString>`: **anonymous pull on**, no role assignment, private endpoint on 10.40.1.6 and 10.40.1.7 (WI#24). Both endpoints (group `registry`) sit in `snet-private-endpoints`, and their DNS zone groups write into the one private DNS zone `privatelink.azurecr.io`, linked to the VNet (no auto-registration). The sandbox endpoint is created after the gateway endpoint and its zone group (`dependsOn`), not in parallel: same subnet, same zone |
 | `modules/logAnalytics.bicep` | Workspace `log-lf-agent-poc`: PerGB2018, 30-day retention, 1 GB/day cap, local (shared-key) auth disabled |
 | `modules/identities.bicep` | User-assigned identities `id-lf-sandbox-pull` and `id-lf-gateway` |
 
@@ -762,60 +767,132 @@ are set only in `infra/constants.bicep`, and every template imports them from th
 VNet link; no other resource may use it.
 `tests/test_infra.py::test_region_is_single_sourced` fails if any other template
 hardcodes them or defaults a location. ACA also creates a platform-managed
-infrastructure resource group, `rg-lf-agent-poc-aca-infra`. It belongs to the
-environment and is deleted with it.
+infrastructure resource group per environment, `rg-lf-agent-poc-aca-infra` and
+`rg-lf-agent-poc-aca-sandbox-infra`. Each belongs to its environment and is deleted with it.
 
-**Egress (subnet NSG).** `DenyAllOutbound` (priority 4096) overrides Azure's default
-`AllowVnetOutBound` and `AllowInternetOutBound`. Egress is limited to the gateway path,
-the registry's private endpoint, and the ACA platform service tags in the table. The
-gateway path is intra-subnet, because the internal-only gateway app and its internal load
-balancer live in the environment's subnet. The platform tags are tenant-wide, so this NSG
-is **not** gateway-only (see the residual risks below):
+**Egress (one NSG per subnet).** Every NSG ends in `DenyAllOutbound` and `DenyAllInbound`
+(priority 4096), which override Azure's default `AllowVnetOutBound`, `AllowInternetOutBound`,
+`AllowVnetInBound` and `AllowAzureLoadBalancerInBound`. The rules are written against subnet
+prefixes or /32s, and no subnet inherits another's allowances. Task code runs in
+`snet-aca-sandbox`, so its NSG is the one that bounds what a misbehaving agent can reach:
 
-| Priority | Outbound rule | Destination | Why |
+| Priority | Sandbox outbound rule (`nsg-lf-aca-sandbox`) | Destination | Why |
 |---|---|---|---|
-| 100 | `AllowGatewayPathIntraSubnet` | ACA subnet, any port | the gateway path (sandbox job to gateway app); ACA also needs it internally |
-| 150/151 | `AllowAcrRegistryEndpointOutbound`, `AllowAcrDataEndpointOutbound` | 10.40.1.4, 10.40.1.5 :443 (the registry private endpoint's two static IPs) | image pulls through the registry's private endpoint (WI#17) |
-| 200 | `AllowAzureDnsOutbound` | `168.63.129.16:53` | ACA platform: Azure DNS (also resolves `privatelink.azurecr.io`) |
+| 100 | `AllowSandboxIntraSubnetOutbound` | sandbox subnet, any port | ACA requires intra-subnet traffic |
+| 110 | `AllowGatewayOutbound` | the gateway destination, TCP 443 | the gateway path (see *Static IP* below) |
+| 150/151 | `AllowSandboxAcrRegistryEndpointOutbound`, `AllowSandboxAcrDataEndpointOutbound` | 10.40.1.6, 10.40.1.7 :443 | anonymous image pulls through the sandbox registry's private endpoint |
+| 200 | `AllowSandboxAzureDnsOutbound` | `168.63.129.16:53` | ACA platform: Azure DNS. Documentary only: NSGs do not filter `168.63.129.16` (see below), so this does not confine DNS to port 53 |
+| 210/211 | `AllowSandboxPlatformMcr*` | `MicrosoftContainerRegistry`, `AzureFrontDoor.FirstParty` :443 | ACA platform: system images |
+| 4096 | `DenyAllOutbound` | `*` | default deny |
+
+The sandbox NSG has **no** `AzureActiveDirectory`, `AzureMonitor`, `Internet` or
+`AzureCloud` rule. Sandbox images are pulled anonymously from their own registry, so the
+subnet needs no Entra egress for the pull. The two image-tag rules are load-bearing: the NSG
+checks the real destination IP before any route hands the flow on, so they are pinned
+exactly and never widened to `Internet`. Inbound, the sandbox NSG allows its own subnet
+(100), `AzureLoadBalancer` probes (110) and nothing else.
+
+| Priority | Gateway outbound rule (`nsg-lf-aca-infra`) | Destination | Why |
+|---|---|---|---|
+| 100 | `AllowIntraSubnetOutbound` | gateway subnet, any port | ACA environment-internal traffic |
+| 150/151 | `AllowAcrRegistryEndpointOutbound`, `AllowAcrDataEndpointOutbound` | 10.40.1.4, 10.40.1.5 :443 | image pulls through the gateway registry's private endpoint (WI#17) |
+| 200 | `AllowAzureDnsOutbound` | `168.63.129.16:53` | ACA platform: Azure DNS (also resolves `privatelink.azurecr.io`). Documentary only, as above |
 | 210/211 | `AllowPlatformMcr*` | `MicrosoftContainerRegistry`, `AzureFrontDoor.FirstParty` :443 | ACA platform: system images |
 | 220 | `AllowPlatformEntraIdOutbound` | `AzureActiveDirectory` :443 | managed-identity tokens |
 | 230 | `AllowPlatformAzureMonitorOutbound` | `AzureMonitor` :443 | `azure-monitor` log destination |
 | 4096 | `DenyAllOutbound` | `*` | default deny |
 
-There is no `AzureContainerRegistry.<region>` rule and no `Storage.<region>` rule. Either
-would open every tenant's registries or storage accounts in the region to task code. The
-registry is Premium with public network access disabled and no trusted-service bypass, so
-its only path is the private endpoint. The endpoint serves both the login server and the
-regional data endpoint (`<registry>.swedencentral.data.azurecr.io`), so image layers come
-through it too, not from blob storage behind a public endpoint. The `privatelink.azurecr.io`
-zone, linked to the VNet, resolves both names to the endpoint's private IPs. The registry's
-export policy is disabled, so no export pipeline can copy its artifacts out.
+Inbound, the gateway NSG allows its own subnet (100), `AzureLoadBalancer` probes (110) and
+`AllowSandboxToGatewayInbound` (140: from `snet-aca-sandbox` to the gateway destination,
+TCP 443 only). The intra-subnet outbound rule was renamed from `AllowGatewayPathIntraSubnet`:
+the gateway path no longer runs inside this subnet.
 
-The endpoint has a static IP for each of its two members (`ipConfigurations`: member
-`registry` on 10.40.1.4, member `registry_data_swedencentral` on 10.40.1.5). `main.bicep`
-derives both from `privateEndpointSubnetPrefix` in one place (`cidrHost(prefix, 3)` and
-`cidrHost(prefix, 4)`, the first two addresses Azure does not reserve), so they always
-lie inside that subnet. It passes the same values to the NSG rules and the endpoint. The
-443 rules target exactly these two addresses, not the whole /27. A private endpoint that
-someone creates in that subnet outside the template, to any target in any tenant, is
-therefore not reachable from task code.
+The private-endpoint NSG (`nsg-lf-private-endpoints`) is inbound-only:
+`AllowAcrRegistryEndpointInbound`/`AllowAcrDataEndpointInbound` (120/121: `snet-aca-infra`
+to 10.40.1.4/.5, TCP 443) and
+`AllowSandboxAcrRegistryEndpointInbound`/`AllowSandboxAcrDataEndpointInbound` (130/131:
+`snet-aca-sandbox` to 10.40.1.6/.7, TCP 443), then deny-all in both directions. Each ACA
+subnet therefore reaches only its own registry's endpoint, from both sides. The 120/121
+rules used to sit in the shared NSG; they moved here, where they apply. The private-endpoint
+subnet has private-endpoint network policies `Enabled`, so its NSG applies to the endpoints.
 
-Inbound allows intra-subnet traffic, `AzureLoadBalancer` probes, and
-`AllowAcrRegistryEndpointInbound`/`AllowAcrDataEndpointInbound` (priorities 120/121: ACA
-subnet to the endpoint's two IPs, TCP 443 only). The private-endpoint subnet has private-endpoint network policies `Enabled`,
-so the NSG applies to the endpoint. `DenyAllInbound` (priority 4096) blocks everything else.
-The environment has no public endpoint. Both subnets carry the same NSG. Its rules are
-written against the subnet prefixes, so the private-endpoint subnet gets no egress of its
-own: the source of every Allow rule is the ACA subnet, except the inbound load-balancer
-probe rule, whose destination is the ACA subnet.
-`tests/test_infra.py` pins this exact rule set, including each rule's priority,
-protocol, source and destination ports and prefixes, in both directions. Adding,
-removing, widening, narrowing or renaming any rule fails the tests, and so does a rule
-declared as a separate child `securityRules` resource.
+**Static IP (second deployment pass).** The gateway destination is main's
+`gatewayDestinationPrefix`: `<gatewayStaticIp>/32` once the `gatewayStaticIp` parameter is
+set, otherwise the whole gateway subnet (10.40.0.0/24). The parameter is empty by default,
+because the gateway environment's static IP exists only after the first deployment. The
+operator reads it from the `containerAppsEnvironmentStaticIp` output and deploys again with
+`LF_POC_GATEWAY_STATIC_IP=<ip> infra/deploy.sh --apply`, and keeps it set on every later run.
+The address is checked twice:
+
+- `infra/deploy.sh`, before any deployment call: a strict dotted quad (four octets 0-255, no
+  leading zeros), inside the gateway subnet (read from `main.bicep`'s `infraSubnetPrefix`
+  default, not repeated in the script). It then decides, read-only and always with
+  `--subscription`, whether the gateway environment exists, from structured answers only,
+  never from error text: `az group exists` must answer exactly `true` or `false`; if `true`,
+  `az resource list --query "length([?name=='cae-lf-agent-poc'])"` must answer exactly `0`
+  or `1`; only on `1` does `az resource show ... --query properties.staticIp` read the
+  deployed static IP, which must itself be a valid address. Any other answer or a non-zero
+  exit stops the script. A mismatch with the deployed static IP stops it, dry run or not.
+  With the environment deployed and the variable unset, `--apply` refuses (it would widen
+  both rules back to the whole subnet) and a dry run warns, then previews without the
+  parameter. With the environment not deployed (no resource group, or no environment in
+  it), the variable must be unset (the address cannot be known yet) and the run is a first
+  pass.
+- `main.bicep`: `gatewayDestinationPrefix` first requires the canonical form (the address
+  must equal the network of its own /32, so no leading zeros, CIDR or other spellings), then
+  compares the address's network under the gateway subnet's mask with that subnet's network
+  (`parseCidr`). Either failure reaches ARM's `fail()` with its own message, so the
+  deployment, and even a what-if, fails instead of producing a sandbox allow rule to, for
+  example, a public address. Evidence: read-only what-ifs on 2026-10-15 showed 10.40.0.200
+  accepted and 203.0.113.10 and 10.40.2.5 rejected with the guard's message (before the
+  canonical check was added); `test_gateway_static_ip_guard_evaluates_offline` evaluates the
+  current guard offline with `bicep snapshot` (in-subnet, empty, public, sandbox- and
+  private-endpoint-subnet addresses, leading zeros, a CIDR); and the `azure`-marked test run
+  with `LF_POC_GATEWAY_STATIC_IP=10.40.0.200` exercises the non-empty branch live.
+
+Until the /32 pass, the tree contract pins that the templates declare at most one container
+app with ingress, and only in the gateway environment, so in the templates the interim
+prefix reaches only the gateway; apps created outside the templates fall under the Azure
+Policy residual. WI#13 gates task dispatch on the /32 pass read back, re-checked at every
+dispatch (decision record below). Load-balancer address translation may mean the NSG sees a
+node address rather than the static IP (unverified); the first deploy's flow logs (WI#16)
+settle whether the /32 matches. If it matches only at the source, the documented fallback
+is TCP 443 and 31443 (the port ACA's internal load balancer forwards 443 to, as the NSG may
+see it after DNAT) from `snet-aca-sandbox` to `snet-aca-infra` only: never `*` ports and
+never the `VirtualNetwork` tag.
+
+There is no `AzureContainerRegistry.<region>` rule and no `Storage.<region>` rule in any
+NSG. Either would open every tenant's registries or storage accounts in the region to task
+code. Both registries are Premium with public network access disabled and no trusted-service
+bypass, so each one's only path is its private endpoint. Each endpoint serves both the login
+server and the regional data endpoint (`<registry>.swedencentral.data.azurecr.io`), so image
+layers come through it too, not from blob storage behind a public endpoint. The
+`privatelink.azurecr.io` zone, linked to the VNet, resolves all four names to the endpoints'
+private IPs. Both export policies are disabled, so no export pipeline can copy artifacts out.
+
+Each endpoint has a static IP for each of its two members (`ipConfigurations`: member
+`registry` and member `registry_data_swedencentral`). `main.bicep` derives all four from
+`privateEndpointSubnetPrefix` in one place. Bicep's `cidrHost(prefix, i)` is 0-based over the
+prefix's usable hosts (index 0 is .1), and Azure reserves .0 to .3 of every subnet, so indexes
+3 and 4 are 10.40.1.4/.5 (gateway registry) and indexes 5 and 6 are 10.40.1.6/.7 (sandbox
+registry). The live what-if resolves the gateway pair to .4/.5 and the sandbox pair to .6/.7.
+The same values go to the NSG rules and the endpoints. The 443 rules target exactly these
+addresses, not the whole /27, so a private endpoint that someone creates in that subnet
+outside the template, to any target in any tenant, is not reachable from task code.
+
+The environments have no public endpoint.
+`tests/test_infra.py` pins each NSG's exact rule set, including each rule's priority,
+protocol, source and destination ports and prefixes, in both directions, and which NSG each
+subnet carries. Adding, removing, widening, narrowing or renaming any rule fails the tests,
+and so does a rule declared as a separate child `securityRules` resource. Independently of
+the exact rule set, no Allow rule of the sandbox NSG may name `Internet`, `AzureCloud`,
+`AzureActiveDirectory`, `AzureMonitor`, `AzureContainerRegistry`, `Storage` (or a regional
+form of any of these), `*` or `0.0.0.0/0`.
 
 **No stored credentials.** The templates have no secure parameters, no `list*()` calls,
-and no keys or connection strings in any output. The ACR admin user is off, so
-images are pulled with managed identity and AcrPull. Logs reach the workspace through a
+and no keys or connection strings in any output. The admin user is off on both registries,
+so gateway images are pulled with managed identity and AcrPull, and sandbox images
+anonymously (no credential at all). Logs reach the workspace through a
 diagnostic setting (destination `azure-monitor`), which avoids the `log-analytics`
 destination and its workspace shared key, so the workspace can keep local auth disabled.
 
@@ -844,50 +921,69 @@ diagnostics, never the compiled template. The tree checks are:
 
 - the resource types, the number of declarations of each, their API versions and the
   top-level keys each resource may carry equal an explicit allowlist. So a public IP,
-  NAT gateway, route table, peering, child subnet or second NSG fails, and so do a newer
-  API version, a `condition` that could switch a resource off, and a `kind`, `zones` or
-  `identity` key;
+  NAT gateway, route table, peering, child subnet, fourth NSG, container app, or a registry
+  token, scope map, cache rule or credential set fails, and so do a newer API version, a
+  `condition` that could switch a resource off, and a `kind`, `zones` or `identity` key.
+  Both registries use API version 2025-04-01, the first GA version with
+  `anonymousPullEnabled`. Verified: Bicep 0.38.5's `RegistryProperties` type for it lists
+  exactly the previous 2023-07-01 properties plus `anonymousPullEnabled`; other parts of the
+  schema, child types and service-side defaults were not compared;
 - every module deployment carries its template inline (no `templateLink`), evaluates its
   expressions in its own (inner) scope, and deploys in `Incremental` mode, so nothing is
   deployed that the tree check did not see;
-- NSG rules exist only inline in the one NSG, pinned exactly (above). The values the
+- NSG rules exist only inline in the three NSGs, each pinned exactly (above). The values the
   rule expressions depend on are pinned too: the subnet prefixes, which are main's
-  `infraSubnetPrefix` and `privateEndpointSubnetPrefix` parameters with their pinned
-  defaults, and the endpoint's two IPs, which are main's `registryEndpointIp` and
-  `registryDataEndpointIp` variables (pinned to `cidrHost` of the private-endpoint prefix,
-  host indexes 3 and 4) passed unchanged to the network module. The VNet has exactly two subnets, `snet-aca-infra` then
-  `snet-private-endpoints` (names resolved from what `main.bicep` passes, order pinned).
-  The ACA subnet's properties are pinned, so it cannot attach a route table or NAT gateway
-  by id. The private-endpoint subnet is pinned to exactly its prefix, the one NSG and
-  private-endpoint network policies `Enabled`, with no delegation. The VNet's address
-  space and keys are pinned, so it cannot set custom DNS servers;
-- every role assignment is AcrPull, scoped to the registry, for exactly the two
-  identities. The identity lookup is pinned to the PoC resource group, so it cannot
-  resolve a same-named identity in another group;
-- the environment has exactly the expected properties: internal, injected into the one
-  pinned subnet, mTLS between apps on, no zone redundancy, the Consumption workload
-  profile only, app logs sent with the `azure-monitor` destination (no workspace shared
-  key), and the platform resource group `rg-lf-agent-poc-aca-infra`. Its subnet must be
-  wired from the network module's output for the subnet named `snet-aca-infra`, selected
-  by name rather than by position, not from a literal id, another output or the
-  private-endpoint subnet;
-- the one diagnostic setting is on the environment and sends to the PoC workspace
-  only: exactly `ContainerAppConsoleLogs` and `ContainerAppSystemLogs`, both enabled,
-  and no storage account, event hub, partner or other sink;
-- the registry is Premium and has exactly these properties: admin user off,
+  `infraSubnetPrefix`, `privateEndpointSubnetPrefix` and `sandboxSubnetPrefix` parameters
+  with their pinned defaults; the four endpoint IPs, which are main's variables pinned to
+  `cidrHost` of the private-endpoint prefix, host indexes 3 to 6; and the gateway
+  destination, main's one derivation from `gatewayStaticIp` (a /32 of it, else the gateway
+  subnet), all passed unchanged to the network module. The VNet has exactly three subnets,
+  `snet-aca-infra`, `snet-private-endpoints`, `snet-aca-sandbox` (names resolved from what
+  `main.bicep` passes, order pinned), each bound to its own NSG. The two ACA subnets'
+  properties are pinned, so neither can attach a route table or NAT gateway by id, and both
+  stay delegated to `Microsoft.App/environments`. The private-endpoint subnet is pinned to
+  exactly its prefix, its NSG and private-endpoint network policies `Enabled`, with no
+  delegation. The VNet's address space and keys are pinned, so it cannot set custom DNS
+  servers;
+- every role assignment is AcrPull, scoped to the gateway registry (never the sandbox
+  registry), for exactly the two identities. The identity lookup is pinned to the PoC
+  resource group, so it cannot resolve a same-named identity in another group;
+- exactly two environments, `cae-lf-agent-poc` and `cae-lf-sandbox`, each with exactly the
+  expected properties: internal, injected into its pinned subnet, mTLS between apps on, no
+  zone redundancy, the Consumption workload profile only, app logs sent with the
+  `azure-monitor` destination (no workspace shared key), and its own platform resource
+  group (`rg-lf-agent-poc-aca-infra`, `rg-lf-agent-poc-aca-sandbox-infra`). Each subnet
+  must be wired from the network module's output for the subnet of that name
+  (`snet-aca-infra`, `snet-aca-sandbox`), selected by name rather than by position, not
+  from a literal id, another output or another subnet;
+- at most one container app with ingress, in the gateway environment, and none in any
+  other environment (today there is none; WI#13 adds the gateway);
+- the gateway environment's private DNS: exactly one zone besides `privatelink.azurecr.io`,
+  named from the gateway environment module's default-domain output (not the sandbox
+  environment's), holding exactly one wildcard A record (TTL 3600) to the gateway
+  environment's static-IP output and one VNet link to the PoC VNet without
+  auto-registration. Its module declares nothing else;
+- one diagnostic setting per environment, each on its environment and sending to the PoC
+  workspace only: exactly `ContainerAppConsoleLogs` and `ContainerAppSystemLogs`, both
+  enabled, and no storage account, event hub, partner or other sink;
+- exactly two registries, told apart by the `acr.bicep` parameter that names them (the
+  gateway registry's `name`, the sandbox registry's `sandboxName`, each with its pinned
+  name from main). Both are Premium and have exactly these properties: admin user off,
   `publicNetworkAccess` `Disabled`, `networkRuleBypassOptions` `None`,
   `dataEndpointEnabled` false, zone redundancy `Disabled` and exactly the policy
-  `exportPolicy` `disabled`. Anything else fails, for example anonymous pull, a network
+  `exportPolicy` `disabled`. `anonymousPullEnabled` is explicitly `false` on the gateway
+  registry and `true` on the sandbox registry. Anything else fails, for example a network
   rule set or another policy;
-- the registry's private link: exactly one private endpoint, declared with the registry,
-  whose one connection targets exactly that registry with group `registry` (no manual
-  connection). Its subnet is wired from the network module's output for
-  `snet-private-endpoints`, selected by name. Its `ipConfigurations` are exactly the two
-  members (`registry`, `registry_data_<location>`) on main's two endpoint IPs, passed
-  unchanged (the same values the NSG rules use). Exactly one private DNS zone,
-  `privatelink.azurecr.io`, with one VNet link to exactly the PoC VNet (wired from the
-  network module's VNet id output) and auto-registration off. The endpoint's DNS zone
-  group writes into exactly that zone;
+- the registries' private link: exactly one private endpoint per registry, declared with
+  the registries, whose one connection targets exactly that registry with group `registry`
+  (no manual connection). Both subnets are wired from the network module's output for
+  `snet-private-endpoints`, selected by name. Each endpoint's `ipConfigurations` are exactly
+  its two members (`registry`, `registry_data_<location>`) on main's two endpoint IPs for
+  that registry, passed unchanged (the same values the NSG rules use). Exactly one
+  `privatelink.azurecr.io` zone, with one VNet link to exactly the PoC VNet (wired from the
+  network module's VNet id output) and auto-registration off. Each endpoint's DNS zone
+  group writes into exactly that zone. The sandbox endpoint `dependsOn` the gateway endpoint
+  and its zone group, and the gateway DNS module `dependsOn` the registries' module;
 - the workspace has local (shared-key) auth off, the `PerGB2018` SKU, a retention of at
   least 30 days, and no other property, so `publicNetworkAccessForIngestion`/`Query`
   stay unset;
@@ -928,41 +1024,65 @@ recorded for it, so the check (not Bicep) is what rejects it. Decoy cases copy a
 weaken the copy and point `main.bicep` at it. The original module file is left unchanged,
 so a check that read it on its own would still pass. Decoys cover:
 
-- the registry: admin user on, SKU changed, `publicNetworkAccess` `Enabled`, trusted-service
-  bypass `AzureServices`, export policy `enabled`, a network rule set, dedicated data endpoints, identity lookup in
-  another resource group, the registry or its private endpoint moved to `global`;
+- the registries: on the gateway registry, admin user on, SKU changed, `publicNetworkAccess`
+  `Enabled`, trusted-service bypass `AzureServices`, export policy `enabled`, a network rule
+  set, dedicated data endpoints, anonymous pull on, identity lookup in another resource
+  group, the registry or its private endpoint moved to `global`; on the sandbox registry,
+  admin user on, `publicNetworkAccess` `Enabled`, trusted-service bypass `AzureServices`,
+  export policy `enabled`. Non-decoy edits add a scope map, or a token with a push scope
+  map, to the sandbox registry, and scope AcrPull to the sandbox registry;
 - the private link: the endpoint pointed at another registry, another group id, a manual
   connection, its `ipConfigurations` removed, a third IP configuration, a changed member
   name, the DNS zone renamed, placed in a region, or with auto-registration on, and
-  the zone group pointed at another zone;
+  the zone group pointed at another zone; the sandbox endpoint pointed at the gateway
+  registry, or its zone group at another zone;
 - the workspace: local auth on, SKU changed, short retention, public query access,
   another region, a `listKeys()` output, a connection-string value;
-- the environment: zone-redundant, a dedicated workload profile, the `log-analytics`
+- the environments: zone-redundant, a dedicated workload profile, the `log-analytics`
   destination, a custom domain, a `customerId` or `daprAIInstrumentationKey` property, a
   system-assigned identity, a newer API version, the diagnostic setting behind
-  `if (false)`;
+  `if (false)`; and, with only the sandbox environment's module repointed, external, mTLS
+  off or console logs off. The environment module is deployed twice, so a decoy names the
+  module it repoints (by default every reference to the module file);
+- ingress: a second app with ingress in the gateway environment, an app with ingress in the
+  sandbox environment;
+- the gateway DNS: auto-registration on, a second record, a literal record IP, a record
+  that is not the wildcard;
 - a federated credential on an identity;
 - the network: the `AzureContainerRegistry.SwedenCentral` rule re-added, a
   `Storage.SwedenCentral` rule added, a 443 rule widened to any port, the whole VNet or
   back to the whole private-endpoint subnet, a rule to an extra endpoint IP, the inbound
-  443 rule opened to any source, a third subnet, the private-endpoint
-  subnet's network policies `Disabled` or its NSG detached.
+  443 rule opened to any source, a fourth subnet, the private-endpoint
+  subnet's network policies `Disabled` or its NSG detached; on the sandbox NSG, an
+  `Internet`, `AzureCloud.SwedenCentral`, `AzureActiveDirectory` or `AzureMonitor` rule, a
+  rule to the gateway registry's endpoint, the gateway rule widened to the VNet or to any
+  port, DNS on any port; the gateway NSG reaching the sandbox registry's endpoint or
+  accepting the whole VNet on 443; an outbound Allow on the private-endpoint NSG; the
+  private-endpoint or gateway NSG on the sandbox subnet, the private-endpoint NSG on the
+  gateway subnet; the sandbox subnet not delegated; the sandbox endpoint created in parallel
+  with the gateway endpoint (its `dependsOn` removed).
 
-Wiring cases change `main.bicep`: a foreign subnet id literal, a second subnet output
-wired instead, the environment on the private-endpoint subnet, the private endpoint in the
-ACA subnet or a foreign subnet, the DNS zone linked to a foreign VNet or to the NSG id
-output, an endpoint IP derived from the ACA prefix (outside the private-endpoint subnet),
-a literal endpoint IP passed to the registry module, a shared platform resource group, a
-subnet prefix that is not main's parameter, a changed prefix default (both subnets), a
-module in another resource group. Edits of the scratch `infra/` that are not decoys remove
-the private endpoint (with its zone group) or the DNS zone's VNet link, swap the two
-subnets' order or their names, or swap the endpoint's two IPs. Source cases
-cover a `#disable-next-line` directive, a `bicepconfig.json` that silences a warning, and
-modules placed outside `infra/`. Bicep only ever emits an inline template, inner scope
-and `Incremental` mode for a local module, so `templateLink`, outer scope and `Complete`
-mode are synthetic edits of the compiled tree. The coverage test derives from these
-tables that every check has a case, and that only the inline-deployment check rests on
-synthetic edits alone.
+Wiring cases change `main.bicep`: a foreign subnet id literal, a second subnet output wired
+instead, the environment on the private-endpoint subnet, the private endpoint in the ACA
+subnet or a foreign subnet, the DNS zone linked to a foreign VNet or to the NSG id output,
+an endpoint IP derived from the ACA prefix (outside the private-endpoint subnet), a literal
+endpoint IP passed to the registry module, a shared platform resource group, a subnet prefix
+that is not main's parameter, a changed prefix default (all three subnets), a module in
+another resource group. WI#24 adds: each environment on the other's subnet, the sandbox
+environment sharing the gateway's platform resource group, the gateway destination widened
+to a /24 of the static IP, ignoring the static IP, the subnet guard removed or checked
+against the VNet range instead of the gateway subnet, or a literal passed to the network
+module, the gateway DNS module deployed in parallel with the registries' module, the sandbox
+endpoint IP equal to the gateway's, and the gateway DNS zone or record wired from the
+sandbox environment, the record from the environment id, or the zone linked to a foreign
+VNet. Edits of the scratch `infra/` that are not decoys remove the private endpoint (with
+its zone group) or the DNS zone's VNet link, swap the two subnets' order or their names, or
+swap the endpoint's two IPs. Source cases cover a `#disable-next-line` directive, a
+`bicepconfig.json` that silences a warning, and modules placed outside `infra/`. Bicep only
+ever emits an inline template, inner scope and `Incremental` mode for a local module, so
+`templateLink`, outer scope and `Complete` mode are synthetic edits of the compiled tree.
+The coverage test derives from these tables that every check has a case, and that only the
+inline-deployment check rests on synthetic edits alone.
 
 A meta-test, `test_no_module_file_assertions_outside_the_tree`, scans every test source
 under `tests/`, including subfolders. It is a guard against mistakes, not a proof: the
@@ -1008,38 +1128,71 @@ the diff, then update `BICEP_VERSION`, that API version and `MUTATION_WARNINGS` 
 
 `deploy.sh` is run against a stub `az` on `PATH` that records its arguments. With no
 arguments the only deployment call is the what-if; `--apply` adds `deployment sub create
---confirm-with-what-if` for the same deployment. The script's output must carry the
+--confirm-with-what-if` for the same deployment. The stub also answers the read-only
+gateway-environment lookup (`group exists`, `resource list`, `resource show`), and those are
+the only `group`/`resource` calls allowed, always with `--subscription`. Without
+`LF_POC_GATEWAY_STATIC_IP`, with no resource group or with the group but no environment, the
+run is a first pass with no parameters; with a matching value, both calls get the same
+`--parameters gatewayStaticIp=<ip>`. Stopped before any deployment call: a
+`ParentResourceNotFound` error, errors that merely mention a not-found token, a `group
+exists` answer other than exactly `true`/`false`, a count other than exactly `0`/`1` (`2`,
+`[]`, empty, `01`), and a deployed environment reporting an empty or `None` static IP.
+Refused before any `az` call: a CIDR, an octet of 999 or 256, leading zeros, three octets,
+trailing whitespace, a public address, a sandbox-subnet or private-endpoint-subnet address.
+Refused before any deployment call: a value that differs from the deployed static IP, a
+value set while the environment does not exist, `--apply` with the environment deployed and
+the variable unset (a dry run then warns), and a failed lookup. `--help` shows the
+variable. The script's output must carry the
 stub's canned answers, so a stub that silently stops answering fails the test. No real
 `az` is involved.
 
-The what-if contract is accepted both before the first deploy (every change is
-`Create`) and on an already-deployed resource group (`NoChange`/`Modify`, plus `Ignore`
-for resources that are not in the template). Every change must fall inside
-`rg-lf-agent-poc`. A `Delete` or `Unsupported` change fails, and so does a created or
-managed resource type outside the allowlist. The NSG contract, the diagnostic setting,
-the AcrPull assignments, the environment (internal, mTLS, zone redundancy, workload
-profile, logs destination, its subnet equal to the VNet's subnet named `snet-aca-infra`, its platform
-resource group), the registry SKU name and admin user, the workspace SKU name, and the
-absence of `identity` blocks are re-checked against the resolved values. So are the two
-subnets (selected by name, since a read-back need not keep the declared order; their
-prefixes, the NSG on both, the private-endpoint subnet's network policies), the
-endpoint IPs (the pinned 10.40.1.4/10.40.1.5, inside the private-endpoint prefix, and the
-NSG rules' destinations), the registry's public network access, trusted-service bypass,
-export policy and every other pinned property, and the private link (the endpoint's one
-connection to exactly the registry with group `registry`, in the private-endpoint subnet,
-with exactly the two members on those IPs; the `privatelink.azurecr.io` zone linked to the
-PoC VNet without auto-registration; the zone group writing into that zone). Only private DNS
-zones and their links may be `global`. Negative cases cover each of these, including a
-re-added `AzureContainerRegistry` or added `Storage` rule. SKUs are
-compared by name only, because a deployed read-back carries extra fields such as
-`lastSkuUpdate`. The live
-what-if payload does not include the workspace's `features`, so it cannot show
-`disableLocalAuth`. The what-if check tests that setting only when the payload includes
-it. Until then the tree check is the only evidence for it, and live evidence comes after
-deployment (WI#16/WI#17). These positive and negative cases run without a login against
-a synthetic what-if payload.
-The `azure`-marked test applies the same contract to the live read-only subscription
-what-if.
+The what-if contract is accepted both before the first deploy (every change is `Create`) and
+on an already-deployed resource group (`NoChange`/`Modify`, plus `Ignore` for resources that
+are not in the template). Every change must fall inside `rg-lf-agent-poc`. A `Delete` change
+fails, and so does a created or managed resource type outside the allowlist. An
+`Unsupported` change fails with one exception. Before the first deploy, what-if cannot name
+the gateway DNS zone, its record or its link, because their names come from the gateway
+environment's default domain, which does not exist yet. The live what-if reports exactly
+those three as `Unsupported` (reason `aka.ms/WhatIfUnidentifiableResource`; the resource id
+is the unevaluated `[resourceId('<subscription>', 'rg-lf-agent-poc', '<type>',
+reference(...cae-lf-agent-poc...).defaultDomain, ...)]`). That answer is accepted only when
+all three appear, each matches that reason and that module path, its id's first three
+arguments are this subscription, this resource group and exactly the named resource's type,
+its name comes from the gateway environment's default domain (not the sandbox one), a
+payload type (when present) is that resource's type, and the gateway environment itself is
+`Create`. Negative cases cover an id in another resource group, an id of another type, a
+payload of another type, an id named from the sandbox environment, a reason from another
+module, and an `Unsupported` entry once the environment exists. On a deployed resource group
+they must resolve, and the zone name and record IP are compared with the gateway
+environment's read-back `defaultDomain` and `staticIp` (the record must also lie inside the
+gateway subnet). Until the first deploy the tree contract is the only check on that module.
+With the second pass, the contract takes the static IP and requires both gateway rules on
+its /32 (inside the gateway subnet) and, once deployed, the record on that address. The
+`azure`-marked test passes `LF_POC_GATEWAY_STATIC_IP` through when it is set. The NSG
+contract, the diagnostic setting, the AcrPull assignments (on the gateway registry), both
+environments (internal, mTLS, zone redundancy, workload profile, logs destination, each
+one's subnet equal to the VNet's subnet of its pinned name, its platform resource group),
+both registries' SKU name and admin user, the workspace SKU name, and the absence of
+`identity` blocks are re-checked against the resolved values. So are the three subnets
+(selected by name, since a read-back need not keep the declared order; their prefixes, each
+one's own NSG, the ACA subnets' delegation, the private-endpoint subnet's network policies),
+each NSG's rule set, the endpoint IPs (the pinned 10.40.1.4 to 10.40.1.7, inside the
+private-endpoint prefix, and the NSG rules' destinations), each registry's public network
+access, trusted-service bypass, export policy, anonymous pull and every other pinned
+property, and the private link (one endpoint per registry with its one connection to exactly
+that registry with group `registry`, in the private-endpoint subnet, with exactly its two
+members on its IPs; the `privatelink.azurecr.io` zone linked to the PoC VNet without
+auto-registration; each zone group writing into that zone). Only private DNS zones and their
+links may be `global`. Negative cases cover each of these, including a re-added
+`AzureContainerRegistry` or added `Storage` rule, every sandbox-NSG and sandbox-registry
+case above, and the `Unsupported` exception used outside its exact shape. SKUs are compared
+by name only, because a deployed read-back carries extra fields such as `lastSkuUpdate`. The
+live what-if payload does not include the workspace's `features`, so it cannot show
+`disableLocalAuth`. The what-if check tests that setting only when the payload includes it.
+Until then the tree check is the only evidence for it, and live evidence comes after
+deployment (WI#16/WI#17). These positive and negative cases run without a login against a
+synthetic what-if payload. The `azure`-marked test applies the same contract to the live
+read-only subscription what-if.
 
 The already-deployed state is **simulated**: nothing has been deployed, so the live
 what-if only ever returns the first-deploy answer, and the deployed variant is derived
@@ -1048,14 +1201,27 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
 
 **Residual risks and requirements for WI#13.**
 
-- **On ACA, this NSG alone does NOT satisfy R-EGRESS-GATEWAY's gateway-only
-  property** (open; WI#16). An NSG applies to the whole subnet, so the platform
-  allowances above (`AzureActiveDirectory`, `AzureMonitor`, `AzureFrontDoor.FirstParty`,
-  `MicrosoftContainerRegistry`, Azure DNS at `168.63.129.16`) are reachable from task code
-  in a sandbox too. They are tenant-wide service tags, so each is an exfiltration channel:
-  for example ingestion into an attacker-owned App Insights resource, or DNS tunnelling.
-  **The templates alone do not deliver gateway-only egress on ACA.** The WI#19 decision
-  record below sets out how WI#16 separates the platform's needs from task code.
+- **On ACA, the NSGs alone do NOT satisfy R-EGRESS-GATEWAY's gateway-only property** (open;
+  WI#16). An NSG applies to the whole subnet. WI#24 moved task code to its own subnet, whose
+  NSG no longer allows `AzureActiveDirectory` or `AzureMonitor`, but
+  `MicrosoftContainerRegistry`, `AzureFrontDoor.FirstParty` and Azure DNS at `168.63.129.16`
+  (on any port: NSGs do not filter it) stay reachable from task code. They are tenant-wide
+  (Front Door fronts many services), so they remain channels: DNS tunnelling, or SNI and
+  domain-fronting tricks inside those ranges. The gateway subnet keeps the Entra and Azure
+  Monitor tags. **The templates alone do not deliver gateway-only egress on ACA.** WI#16
+  adds the firewall, routes, DNS resolver policy and flow logs (WI#19 decision record
+  below), and nothing here records a bypass attempt as a security event yet: that record
+  comes from WI#16's flow logs and firewall log.
+- **Anonymous pull through a private endpoint is unverified** (WI#19 S2). The docs do not
+  say how anonymous pull behaves through a private endpoint with public access disabled.
+  WI#13's first deploy must show a real anonymous pull of a sandbox image through the
+  sandbox endpoint, and a refused pull of the gateway image from the sandbox subnet. If it
+  does not work, fall back to S1 with the operator's explicit acceptance of the Entra
+  residual; never enable public network access.
+- **Task code can pull every image in the sandbox registry.** Anonymous pull is
+  registry-wide. Only images every task may read go there, referenced by digest, never
+  gateway or MCP-server images. The registry has no tokens or scope maps (pinned): a token
+  with push rights would let one task poison the images later tasks run.
 - **ACR data path: closed in the templates; unproven until WI#13 deploys.** The Basic registry served image layers from blob
   storage, which the `AzureContainerRegistry` tag most likely did not cover, so pulls would
   have failed, and a `Storage.SwedenCentral` rule would have opened every storage account in
@@ -1064,11 +1230,19 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   rule is gone (it also allowed a push to an attacker's registry), and pulls, layers
   included, go to the private endpoint's two IPs on 443 only. Nothing has been deployed,
   so a real pull through the endpoint is still to be shown (WI#13).
-- **WI#13 first-deploy acceptance items for the registry.**
-  - Confirm both A records in the `privatelink.azurecr.io` zone: the login server
-    (`<registry>` -> 10.40.1.4) and the data endpoint (`<registry>.swedencentral.data` ->
-    10.40.1.5). Confirm that the endpoint accepted the two `memberName` values
-    (`registry`, `registry_data_swedencentral`); what-if does not validate them.
+- **WI#13 first-deploy acceptance items for the registries.**
+  - Confirm all four A records in the `privatelink.azurecr.io` zone: each registry's login
+    server and data endpoint (`<registry>.swedencentral.data`), on 10.40.1.4/.5 (gateway
+    registry) and 10.40.1.6/.7 (sandbox registry). Confirm that both endpoints accepted the
+    two `memberName` values (`registry`, `registry_data_swedencentral`); what-if does not
+    validate them.
+  - Confirm the gateway DNS zone's name equals the gateway environment's `defaultDomain`
+    and its wildcard record its `staticIp`, and run the static-IP second pass.
+  - (WI#16 flow logs, WI#13 first call) Which destination and port the NSGs see for
+    sandbox-to-gateway traffic: the static IP on 443, or a node address and/or port 31443
+    after the internal load balancer's DNAT. If the /32 on 443 does not match, use the
+    documented fallback (TCP 443 and 31443, `snet-aca-sandbox` to `snet-aca-infra` only),
+    never `*` ports or `VirtualNetwork`.
   - Read back `dataEndpointEnabled`. The template requests `false`, but ACR may enable
     dedicated data endpoints itself once a private endpoint exists. If it reads back
     `true`, the deployed-state what-if fails and a redeploy shows `Modify`. Re-pin it
@@ -1086,10 +1260,12 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     WI#17, done). It replaced the Basic registry and its public endpoint.
   - WI#13 must not run ACA jobs before both WI#16 and WI#17 have landed. The WI#19
     decision record proposes one exception, the probe job, for operator decision.
-- **Registry cost and deployment.** Premium costs about USD 50 a month (Basic was about
-  USD 5), plus about USD 7 a month for the private endpoint and its traffic, and under
-  USD 1 for the private DNS zone. Nothing is deployed by this change. Deployment stays
-  operator-gated (`infra/deploy.sh --apply`).
+- **Registry cost and deployment.** Premium costs about USD 50 a month per registry (Basic
+  was about USD 5), plus about USD 7 a month for each private endpoint and its traffic,
+  and under USD 1 per private DNS zone. WI#24 adds about USD 57 a month for the sandbox
+  registry and its endpoint, plus the second environment's internal load balancer.
+  Nothing is deployed by these changes. Deployment stays operator-gated
+  (`infra/deploy.sh --apply`).
 - **Getting images into the registry.** With public network access disabled and no
   trusted-service bypass, nothing outside the VNet can push: not the operator's machine,
   not `az acr build` on shared ACR Tasks agents, not `az acr import`. WI#13 has to choose a
@@ -1104,8 +1280,8 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     identity attachable in the ACA environment. The AcrPull-for-exactly-two-identities pin
     stays; a push identity is a separate, reviewed pin;
   - the build agent, jump host or ACR Tasks agent pool gets its own subnet and its own NSG,
-    never the ACA subnet, the private-endpoint subnet or the current NSG, whose rules are
-    written per prefix;
+    never an ACA subnet, the private-endpoint subnet or any existing NSG, whose rules are
+    written per prefix. The sandbox registry needs its own push path too (WI#13);
   - no runtime `az acr update` toggles of public network access or the trusted-service
     bypass, not even temporarily for a push.
 - **Out-of-template registry changes are not controlled (open; WI#16 or later).** The
@@ -1116,16 +1292,23 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   only the endpoint's two IPs, so an extra private endpoint in the private-endpoint subnet
   is unreachable from task code, but nothing stops it from being created. Only Azure Policy
   (deny/audit on the resource group) controls these at runtime.
-- The intra-subnet rule also covers other replicas in the environment. Sandbox jobs must
-  not listen on any port. The gateway is the only app with ingress.
-- `id-lf-sandbox-pull` holds AcrPull on the whole registry. The registry is reachable
-  only through its private endpoint, which is reachable from the ACA subnet, so task code
-  can still reach the registry's login server. A token for that identity would let task
-  code pull every image in the registry. WI#13 must attach it to sandbox jobs for image
-  pull only (ACA `identitySettings` lifecycle `None`), so task code never gets a token for
-  it, and must pin that lifecycle with a test.
+- The sandbox subnet's intra-subnet rule covers other sandbox replicas and the sandbox
+  environment's platform components. Sandbox jobs must not listen on any port. The templates
+  allow at most one app with ingress, in the gateway environment (pinned; apps created
+  outside the templates fall under the Azure Policy residual). WI#13, which adds the
+  gateway, tightens the pin to exactly one.
+- `id-lf-sandbox-pull` holds AcrPull on the whole gateway registry. Since WI#24 the sandbox
+  subnet cannot reach that registry's endpoint at all; under S2 WI#13 removes the identity
+  and its AcrPull (sandbox jobs carry no identity). If WI#13 falls back to S1, the following
+  holds: task code can reach the gateway registry's login server. A token for that identity
+  would let task code pull every image in the registry. WI#13 must attach it to sandbox jobs
+  for image pull only (ACA `identitySettings` lifecycle `None`), so task code never gets a
+  token for it, and must pin that lifecycle with a test.
 - Showing NSG-level egress denial (the ACA acceptance criterion) needs VNet flow logs.
-  They are not provisioned here.
+  They are not provisioned here (WI#16).
+- **The second pass is a standing operator obligation.** Every deployment after it must pass
+  `LF_POC_GATEWAY_STATIC_IP`, or the sandbox-to-gateway rules widen back to the gateway
+  subnet (a what-if then shows `Modify` on both NSGs).
 - **Pins that WI#13 must update in the same PR** (the tree contract fails otherwise, and
   it must be updated deliberately rather than loosened). WI#17 updated its own pins: the
   registry SKU and exact property set (`EXPECTED_REGISTRY_SKU`,
@@ -1133,7 +1316,14 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   resource-type, count and apiVersion allowlists, the two subnets by name and in order
   (`EXPECTED_SUBNET_NAMES`, also in the what-if), the NSG rule set, the type-scoped `global`
   exception in `_check_placement` (`GLOBAL_LOCATION_TYPES`) and `EXPECTED_MAIN_PARAMS`
-  (`privateEndpointSubnetPrefix`). Main's outputs did not change.
+  (`privateEndpointSubnetPrefix`). WI#17 left main's outputs unchanged; WI#24 added outputs
+  (below). WI#24 updated its pins:
+  the inventory, apiVersion (registries to 2025-04-01) and NSG rule sets
+  (`EXPECTED_NSG_RULES`, per NSG), three subnets, two environments (`ENVIRONMENTS`), two
+  registries (`REGISTRIES`), four endpoint IPs, the gateway destination, the gateway DNS
+  check, the ingress pin, `EXPECTED_MAIN_PARAMS` (`sandboxSubnetPrefix`, `gatewayStaticIp`)
+  and `EXPECTED_MAIN_OUTPUTS` (sandbox environment, subnet, NSG and registry ids and names,
+  and the private-endpoint NSG id).
   - WI#13 (gateway app and sandbox jobs): `_check_identities` forbids any `identity` block
     today. Replace that with the precise rule: `UserAssigned` only, the gateway app with
     exactly `id-lf-gateway`, the sandbox jobs with exactly `id-lf-sandbox-pull` (image
@@ -1145,10 +1335,20 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     `secrets`, `secretRef` and `keyVaultUrl`, so ACA secrets of any kind (including Key
     Vault references) fail until a deliberate, reviewed exception is added. The
     resource-type, apiVersion and environment property allowlists, `EXPECTED_MAIN_PARAMS`
-    and `EXPECTED_MAIN_OUTPUTS` also need the new app and job types.
+    and `EXPECTED_MAIN_OUTPUTS` also need the new app and job types. The gateway app must
+    land in `cae-lf-agent-poc` (the ingress pin allows at most one there) and the jobs in
+    `cae-lf-sandbox`; under S2, `id-lf-sandbox-pull`, its AcrPull and the
+    "two identities" pin go away.
 - The workspace's 1 GB daily ingestion cap (cost) means logs above the cap are dropped
   for the rest of the day. That is a pre-existing design choice, not pinned as a security
   property here.
+- **Sandbox console logs share the capped workspace with the gateway** (open; WI#16 and
+  WI#13). Both environments' diagnostic settings send `ContainerAppConsoleLogs` and
+  `ContainerAppSystemLogs` to `log-lf-agent-poc` (kept as the story asked). Task code
+  controls its own console output, so one hostile task can exhaust the 1 GB/day cap and blind
+  the gateway environment's logging for the rest of the day. WI#16: send the sandbox
+  environment's logs to a separate capped workspace with an alert on the cap. WI#13: the
+  evidence sink (bypass and audit records) must not depend on the shared workspace.
 
 ### Decision record: platform egress vs task-code egress (WI#19)
 
@@ -1163,8 +1363,10 @@ marked in one of three ways:
 - **(inference)**: it is reasoning from those sources;
 - **(unverified)**: no fetched source settles it, and a named acceptance check must.
 
-Until WI#16 lands, the *Egress (subnet NSG)* table above and *Technology choices* below
-describe what is built today, not this recommendation.
+Until WI#16 lands, the *Egress (one NSG per subnet)* tables above and *Technology choices*
+below describe what is built today, not this recommendation. WI#24 built this record's
+topology half (environments, subnets, NSGs, gateway DNS, sandbox registry); the firewall,
+routes, DNS policy, flow logs and probe job remain WI#16's.
 
 **Finding: inside one environment, the subnet is the only documented boundary.**
 - A workload profiles environment's subnet "hosts infrastructure components and user app
@@ -1302,9 +1504,12 @@ need for the endpoint.
     - the gateway environment's static IP as a /32 on TCP 443;
     - the sandbox registry endpoint's two IPs on 443;
     - `MicrosoftContainerRegistry` and `AzureFrontDoor.FirstParty` on 443;
-    - `168.63.129.16` on 53 only (not any port). Whether NSGs govern `168.63.129.16` on
-      other ports, or `169.254.169.254`, from an ACA container is unverified; the
-      host-local check below settles it;
+    - `168.63.129.16` on 53, as a documentary rule only. Azure NSGs do not filter
+      `168.63.129.16` or `169.254.169.254` unless a rule names the `AzurePlatformDNS`,
+      `AzurePlatformIMDS` or `AzurePlatformLKM` service tag, and the wireserver ports are
+      never filtered. So no NSG rule here limits DNS to port 53 or blocks IMDS; the
+      host-local check below and WI#16's explicit-Deny probe settle what an ACA container
+      can actually reach;
     - `DenyAllOutbound`.
 
     It has **no** `AzureActiveDirectory`, `AzureMonitor`, `Internet` or `AzureCloud` rule.
@@ -1321,16 +1526,17 @@ need for the endpoint.
     NSG sees a node address rather than the static IP (unverified). The first deploy's flow
     logs show which destination each NSG actually sees, and the /32 is pinned where it
     matches. If it matches only at the source, this rule becomes `snet-aca-sandbox` to
-    `snet-aca-infra` on TCP 443.
+    `snet-aca-infra` on TCP 443 and 31443 (the internal load balancer's post-DNAT port)
+    only: never `*` ports, never the `VirtualNetwork` tag.
   - **Private-endpoint subnet NSG (its own):** inbound from `snet-aca-infra` to .4/.5 on
     443, and from `snet-aca-sandbox` to the sandbox registry's .6/.7 on 443. Nothing else.
   - **Pinning the static IP.** `main.bicep` already outputs
     `containerAppsEnvironmentStaticIp`, so a second deployment pass can pin it. Until that
-    pass runs, two things hold: the tree contract pins that the gateway environment hosts
-    exactly one app with ingress (the gateway), and the sandbox rule may target the gateway
-    prefix. That pin sees templates only; apps created outside them fall under the
-    existing Azure Policy residual. Task dispatch is gated on the /32 pass (see the
-    rollout).
+    pass runs, two things hold: the tree contract pins that the templates declare at most
+    one app with ingress, in the gateway environment (WI#24 as built; WI#13 tightens it to
+    exactly one, the gateway), and the sandbox rule may target the gateway prefix. That pin
+    sees templates only; apps created outside them fall under the existing Azure Policy
+    residual. Task dispatch is gated on the /32 pass (see the rollout).
 - **Firewall rule collections.** Application rules only, HTTPS 443, one set per source
   subnet. Each gateway collection takes the source `snet-aca-infra`.
 
@@ -1469,7 +1675,10 @@ from inside a running sandbox job):
     endpoint on the same `azureedge.net` edge class; if none can be made, the host stays
     unverified and is dropped unless the observation shows the platform needs it.
 - **Host-local endpoints:** an IMDS token request (`169.254.169.254`) and a wireserver GET
-  (`168.63.129.16` on 80 and 32526) must both fail.
+  (`168.63.129.16` on 80 and 32526) must both fail. Default NSG rules cannot make them fail
+  (see the sandbox NSG above), so WI#16's probe plan first tests explicit Deny rules for the
+  `AzurePlatformIMDS` and `AzurePlatformLKM` tags on the sandbox NSG (not `AzurePlatformDNS`,
+  which the platform needs), and whether ACA honours them.
 - **Evidence:** VNet flow logs on `snet-aca-sandbox` show NSG-dropped attempts, for
   example a raw connection to an arbitrary internet IP. The firewall log shows the attempts
   that reach the firewall.
@@ -1498,9 +1707,12 @@ from inside a running sandbox job):
 - Task code can generate DNS, firewall and flow log entries at will. They go to a workspace
   with a 1 GB/day cap, so one task could exhaust the cap and blind every log for the rest
   of the day. WI#16 sends these logs to a separate, capped workspace with an alert on the
-  cap; an uncapped one would let task code drive unbounded ingestion cost. That protects
-  the main workspace's app logs, but one task can still exhaust the separate cap and
-  blind the DNS, firewall and flow-log tables for the rest of the day. The alert detects
+  cap; an uncapped one would let task code drive unbounded ingestion cost. That keeps these
+  logs from consuming the main workspace's cap, but it does not by itself protect the main
+  workspace's app logs: the sandbox environment's console logs go there too (see the
+  shared-workspace residual under *Azure runtime*), so WI#16 also moves those to a separate
+  capped workspace. One task can still exhaust a separate cap and blind the DNS, firewall
+  and flow-log tables for the rest of the day. The alert detects
   this; it does not prevent it, so the residual stands either way. Raw VNet flow logs in
   their storage account are not subject to the Log Analytics cap, so they remain as
   evidence when it trips.
@@ -1535,7 +1747,10 @@ from inside a running sandbox job):
   accept it explicitly.
 
 **Effect on other items.**
-- **WI#16** must be re-refined from this record before it is drained. It gains:
+- **WI#16** must be re-refined from this record before it is drained. WI#24 has since
+  built the second environment, its subnet and private DNS zone, the per-subnet NSGs, the
+  static-IP second pass and the S2 sandbox registry (see *Azure runtime* above). The
+  original list was:
   - the second environment, its subnet and its private DNS zone (the gateway environment's
     default domain, wildcard A record to the static IP, linked to the VNet);
   - the two firewall subnets (no NSG on them; the "one NSG per subnet" rule above covers
@@ -1547,9 +1762,9 @@ from inside a running sandbox job):
   - the probe job and the Block-first observation;
   - under S2, the sandbox registry.
 
-  The tree contract forbids all of these today (a second NSG, a third subnet, public IPs,
+  The tree contract forbade all of these (a second NSG, a third subnet, public IPs,
   route tables, extra resource types), so its allowlists widen on purpose, with mutation
-  cases.
+  cases; WI#24 did so for the environment, subnet, NSGs, DNS zone and registry.
 - **WI#13 under S2.**
   - Sandbox jobs carry no identity at all, which replaces lifecycle `None`.
   - `id-lf-sandbox-pull` and the "AcrPull for exactly two identities" pin go away: one
@@ -1582,16 +1797,18 @@ from inside a running sandbox job):
   and input to SAD open decision #1 on runtime topology):
   - **Docker** (dev/test): a per-task `--internal` network whose only other member is
     the gateway is the egress control. Fast, free, offline — what `pytest` runs against.
-  - **ACA Jobs** (production-shaped; as built today, with WI#16 changing the topology
+  - **ACA Jobs** (production-shaped; as built today, with WI#16 adding the firewall
     per the WI#19 decision record above): one Container Apps Job execution per agent
-    task in a VNet-injected internal ACA environment; the gateway is an
-    internal-only ACA app in the same environment; the subnet NSG limits egress to
-    the gateway path, the registry's private endpoint and the ACA platform service
+    task in the internal sandbox environment `cae-lf-sandbox`, on its own subnet; the
+    gateway is an internal-only ACA app in the separate gateway environment. The
+    sandbox subnet's NSG limits egress to its own subnet, the gateway (443), the
+    anonymous-pull sandbox registry's private endpoint, DNS and the two ACA image
     tags, which on its own is not gateway-only (see *Azure runtime*, residual risks;
     Azure Firewall is to close it in WI#16). Managed identity, no stored credentials. Subscription:
     `development-platfrom-st`, dedicated resource group.
 - **Bicep** for all Azure resources (a subscription-scoped `main.bicep` that creates
-  the one RG, and RG-scoped modules for VNet + NSG, ACA environment, ACR, Log
+  the one RG, and RG-scoped modules for the VNet and its per-subnet NSGs, the two ACA
+  environments, the gateway environment's private DNS, the two registries, Log
   Analytics and managed identities; see *Azure runtime* above). `infra/**` is a
   gated path in `.claude/gate.json`.
 - **pytest** acceptance tests drive the runner end-to-end and assert on the
