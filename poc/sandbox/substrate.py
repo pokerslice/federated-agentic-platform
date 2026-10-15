@@ -14,11 +14,15 @@ Outcome vocabulary recorded in ``RunResult.outcome``:
     completed        the task exited 0 and stayed within every limit
     failed           the task exited non-zero and stayed within every limit
     killed:<limit>   the task exceeded a limit and was terminated; <limit> is one of
-                     memory | pids | cpu | time (first by LIMIT_PRECEDENCE)
+                     memory | pids | cpu | probe | time (first by LIMIT_PRECEDENCE);
+                     ``probe`` means the substrate lost sight of the sandbox's
+                     counters for too long and stopped it rather than run blind
 
 Blocked egress (R-EGRESS-GATEWAY) is reported in ``RunResult.egress_attempts``:
 each ``EgressAttempt`` is something the substrate itself observed (kernel
-counters, neighbour table), never something the task reported.
+counters, neighbour table), never something the task reported. Whether the
+substrate actually saw the whole run is ``RunResult.egress_observed``: an empty
+``egress_attempts`` means "no attempt" only when it is True.
 """
 
 from __future__ import annotations
@@ -36,10 +40,13 @@ LIMIT_MEMORY = "memory"
 LIMIT_PIDS = "pids"
 LIMIT_CPU = "cpu"
 LIMIT_TIME = "time"
+# Not a resource: the substrate's own observation failed (too many consecutive
+# probes missing or incomplete), so the task was stopped rather than run unobserved.
+LIMIT_PROBE = "probe"
 
 # When several limits trip in one run, the most specific resource cause wins:
 # a fork bomb that is finally stopped by the wall clock is reported as `pids`.
-LIMIT_PRECEDENCE: tuple[str, ...] = (LIMIT_MEMORY, LIMIT_PIDS, LIMIT_CPU, LIMIT_TIME)
+LIMIT_PRECEDENCE: tuple[str, ...] = (LIMIT_MEMORY, LIMIT_PIDS, LIMIT_CPU, LIMIT_PROBE, LIMIT_TIME)
 
 OUTCOME_COMPLETED = "completed"
 OUTCOME_FAILED = "failed"
@@ -52,6 +59,9 @@ EGRESS_NOT_GATEWAY_PROTOCOL = "EGRESS_NOT_GATEWAY_PROTOCOL"  # datagrams: name l
 # Target for attempts whose destination address the kernel does not retain.
 TARGET_OFF_NETWORK = "off-network"
 TARGET_UDP = "udp"
+# Target of the one aggregate record for on-network addresses beyond the
+# per-address cap (its ``count`` is how many addresses it stands for).
+TARGET_ON_NETWORK_MORE = "on-network:more"
 
 # Env names the substrate owns; a task spec may not override them.
 RESERVED_ENV_PREFIX = "SANDBOX_"
@@ -107,6 +117,19 @@ def credential_env_names(names: Iterable[str]) -> list[str]:
 
 class SandboxError(RuntimeError):
     """The substrate could not admit, run, inspect or tear down a sandbox."""
+
+
+class PostRunError(SandboxError):
+    """The task ran to a ``RunResult``, but a step after it failed: recording the
+    outcome in the evidence log, or tearing the sandbox down.
+
+    ``result`` keeps the completed result, so the failure never loses it; the
+    step's own error is the ``__cause__``.
+    """
+
+    def __init__(self, message: str, result: RunResult) -> None:
+        super().__init__(shown(message))
+        self.result = result
 
 
 class AdmissionRefused(SandboxError):
@@ -256,11 +279,31 @@ class EgressAttempt:
 
 
 @dataclass(frozen=True)
+class EgressObservation:
+    """What a substrate observed of a run so far (for a run that raised).
+
+    attempts         blocked attempts seen up to the last complete probe.
+    last_probe_seq   the sequence number of that probe; None if none was taken.
+    limits_exceeded  limits already found exceeded before the run raised.
+    """
+
+    attempts: tuple[EgressAttempt, ...]
+    last_probe_seq: int | None
+    limits_exceeded: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class RunResult:
     """Structured record of a task run; ``outcome`` is the recorded task outcome.
 
     ``stdout``/``stderr`` hold at most the substrate's per-stream output cap;
     ``*_discarded_bytes`` count what the task wrote beyond it (0 = complete).
+
+    ``egress_observed`` is True only if the substrate's *final* observation of
+    the sandbox was complete, so ``egress_attempts`` covers the whole run. It is
+    False -- the default, for a substrate that does not observe egress -- when
+    the final probe was missing or incomplete (``egress_attempts`` then holds
+    what was seen up to ``last_probe_seq``, the last complete probe).
     """
 
     task_id: str
@@ -275,6 +318,8 @@ class RunResult:
     stdout_discarded_bytes: int = 0
     stderr_discarded_bytes: int = 0
     egress_attempts: tuple[EgressAttempt, ...] = ()
+    egress_observed: bool = False
+    last_probe_seq: int | None = None
 
     @property
     def killed(self) -> bool:
@@ -336,3 +381,11 @@ class SandboxSubstrate(ABC):
     @abstractmethod
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
         """List sandboxes this substrate owns, optionally for one task id."""
+
+    def observed_egress(self, handle: SandboxHandle) -> EgressObservation | None:
+        """Egress observed so far for an admitted task whose ``run`` raised.
+
+        Called before teardown. None (the default) if the substrate observes
+        nothing; it must not raise.
+        """
+        return None

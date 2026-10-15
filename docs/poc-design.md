@@ -47,7 +47,7 @@ infra/
 
 | SAD control | PoC realisation |
 |---|---|
-| Ephemeral sandbox per task (§6) | `docker run --rm` per task, fresh short-lived task id |
+| Ephemeral sandbox per task (§6) | one `docker run` per task, removed at teardown (or, after a runner crash, by the next start-up reaper), fresh short-lived task id |
 | Non-root, no host access (§6) | non-root UID, `--read-only`, `--cap-drop=ALL`, no mounts |
 | CPU/mem/time/step limits (§6) | `--cpus --memory --pids-limit` + runner wall-clock kill |
 | Default-deny egress (§6) | Docker: internal network containing only sandbox + gateway. ACA: VNet-injected internal environment + subnet NSG limiting egress to the gateway path, the registry's private endpoint (443) and the ACA platform service tags (not gateway-only yet; see *Azure runtime*, residual risks; to be closed by WI#16) |
@@ -61,8 +61,9 @@ infra/
 ## Sandbox runner (`poc/sandbox/`)
 
 Implemented for R-SANDBOX-EPHEMERAL and R-SANDBOX-LIMITS (WI#7), hardened at
-admission for R-IMAGE-ALLOWLIST (WI#25). Docker substrate only; the ACA adapter plugs
-into the same interface in a later story.
+admission for R-IMAGE-ALLOWLIST (WI#25), and made robust and observable at run time
+(WI#15: OOM, probe and teardown handling, unobserved-egress marker). Docker substrate
+only; the ACA adapter plugs into the same interface in a later story.
 
 **Minimum engine: Docker Engine 26.0.2** (`MIN_ENGINE_VERSION`). Admission asks the
 engine for its own version (`docker version`, `Server.Version`) on every task. It
@@ -96,9 +97,17 @@ engine.
 | `teardown(handle)` | destroys the sandbox; idempotent; returns only once it is gone |
 | `inspect(task_id=None) -> [SandboxInfo]` | the operator's sandbox inventory |
 
-`SandboxRunner.run_task(spec)` drives admit → run → teardown, with teardown in
-`finally`, so the sandbox is gone whether the task completed, failed, was killed,
-or the substrate raised. If admission is refused (`AdmissionRefused`), nothing was
+`SandboxRunner.run_task(spec)` drives admit → run → teardown. Teardown always runs,
+so the sandbox is gone whether the task completed, failed, was killed, or the
+substrate raised. A teardown that fails after an error never replaces that error: it
+is added to it as a note (admission's own cleanup of a half-made sandbox does the
+same). If the task ran to a `RunResult` but recording its outcome or the teardown then
+fails, the runner raises `PostRunError` with the result in `.result`, so the failure
+is loud and the result is not lost (a chain left without its outcome is a
+reconciliation finding). The demo still reads any `SandboxError` after a result as a
+teardown failure; telling `PostRunError`'s two causes apart there is board item #31. When `run` itself raises, the runner records the blocked
+egress the substrate observed until then (`SandboxSubstrate.observed_egress`) before
+the `error` outcome. If admission is refused (`AdmissionRefused`), nothing was
 created. Given an evidence writer, the runner records the refusal as that task's
 chain: an `admission` denial whose `target` names what was refused (the image
 reference, `env:<NAME>`, `engine:<version>`, `engine:unreachable`) and whose
@@ -162,8 +171,23 @@ full-width `２６` never pass.
 
 **Recorded outcome** (`RunResult.outcome`): `completed` (exit 0, within limits) ·
 `failed` (non-zero exit, within limits) · `killed:<limit>` with `<limit>` one of
-`memory | pids | cpu | time`. When several limits trip, the most specific resource
-wins (memory > pids > cpu > time); all of them are listed in `limits_exceeded`.
+`memory | pids | cpu | probe | time`. `probe` is not a resource: the runner lost sight
+of the sandbox's counters for too long (below) and stopped the task rather than let
+it run unobserved. When several limits trip, the most specific cause wins
+(memory > pids > cpu > probe > time); all of them are listed in `limits_exceeded`.
+
+**Unobserved egress** (`RunResult.egress_observed`, `last_probe_seq`). An empty
+`egress_attempts` means "no attempt" only if the substrate's final probe of the
+sandbox was complete. When it was missing or incomplete, the outcome record carries
+`"egress_not_observed": true` and `"last_probe_seq": <n>`, the supervisor's number
+for the last complete probe, up to which the recorded attempts are complete. A run
+whose final probe was complete carries neither key. An `error` outcome always carries
+both: the run was not observed to its end. When the substrate reports what it
+observed until the error (`observed_egress`; `DockerSubstrate` does), the attempts are
+recorded, `last_probe_seq` is filled in and any limit already found exceeded is listed
+in `limits_exceeded`; otherwise `last_probe_seq` is `null`. The demo's
+`GatewayBoundSubstrate` does not pass `observed_egress` through yet (board item #31), so
+its `error` outcomes carry the marker with `last_probe_seq: null` and no attempts.
 
 **Limits** (`Limits`): `cpus` (rate cap: throttles, does not kill) ·
 `memory_mb` (swap disabled; breach = OOM kill) · `pids` (whole sandbox, including
@@ -177,15 +201,27 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   script replaces its CMD, and `--no-healthcheck` disables any HEALTHCHECK it
   declares. `--` ends the options before the image id. PID 1 is the supervisor for
   every allowlisted image.
-- One `docker run --detach --rm` container per task, named `fa-sbx-<task_id>` and
+- One `docker run --detach` container per task, named `fa-sbx-<task_id>` and
   labelled `fa.sandbox=1` and `fa.task-id=<task_id>`. The task id is also in the
-  environment as `SANDBOX_TASK_ID`, and the hostname is `sbx-<task_id[:12]>`.
+  environment as `SANDBOX_TASK_ID`, and the hostname is `sbx-<task_id[:12]>`. It is
+  deliberately not started with `--rm`: its record must outlive PID 1 so `run` can read
+  how the sandbox ended (`State.OOMKilled`). Teardown removes it with
+  `docker rm --force --volumes`.
 - Isolation is set by the container runtime before any task code runs:
   `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, no bind or
   volume mounts, `--network none` unless a gateway is registered (see *Gateway-only
-  egress* below), `--cpus/--memory/--memory-swap/--pids-limit`. The only writable path is
-  a private tmpfs `/work` (`noexec,nosuid,nodev`, 16 MiB), so nothing written
-  outlives the container.
+  egress* below), `--cpus/--memory/--memory-swap/--pids-limit`, and `--ipc private`
+  and `--cgroupns private` whatever the daemon's defaults. The writable paths are a
+  private tmpfs `/work` (`noexec,nosuid,nodev`, 16 MiB) and the container's own
+  `/dev/shm` (tmpfs) and `/dev/mqueue` (its private IPC namespace), so nothing written
+  outlives the container: the next task's `/dev/shm` and `/dev/mqueue` are empty
+  (tested). `/dev/shm` is sized at half the memory limit (`--shm-size`), so filling it
+  alone cannot use up the sandbox's memory and OOM-kill the supervisor; the 16 MiB
+  workdir still can when `memory_mb` is small, and that is detected (below).
+  *Why `--ipc private`, not `--ipc none`:* `none` would also remove
+  `/dev/shm`, which POSIX shared memory and semaphores (Python `multiprocessing`
+  among them) need, and it adds no isolation that a fresh, unshared namespace per task
+  lacks.
 - Two non-root uids. PID 1 is a supervisor shell (`supervisor.sh`) running as uid
   10000. The task is `docker exec`'d as uid 10001, so with no `CAP_KILL` it cannot
   signal or tamper with the supervisor.
@@ -195,15 +231,80 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   `cpu.stat`) to the container log, using shell builtins only, so this still works
   when the task has exhausted its pids. Any breach, or the wall clock running out,
   kills the whole container.
+- Probes fail closed. A probe is complete only if it carries the cgroup counters the
+  breach check reads (`memory.events oom_kill`, `pids.events max`, `cpu.stat
+  usage_usec`), the sandbox's task count (`pids.current`) and the IPv4 egress counters. Admission fails, and removes the
+  sandbox, unless its baseline probe is complete, so an unreadable cgroup file can
+  never read as "within limits". During the run, a probe that is incomplete or does
+  not answer within `probe_timeout_s` (5 s) is a missed probe. Three consecutive
+  missed probes (`MAX_MISSED_PROBES`) stop the task as `killed:probe`.
+- Probe answers must be fresh. The supervisor numbers its probes itself, one per
+  `SIGUSR1` it handles, so the answer to the k-th signal carries a number of at least
+  k. The runner counts the signals it sends and accepts a probe as the answer only if
+  its number is above the count sent *before* this signal. A late answer to an earlier
+  signal that timed out is therefore never taken for the current one (nor for the
+  final one), and it does not reset the missed-probe count. If signals coalesced and
+  the supervisor's numbering fell behind, no answer qualifies: the probes miss and the
+  task is stopped as `killed:probe` (fail closed). Every complete probe read, late or
+  not, is still folded into the accumulated view, so no kernel counter or neighbour
+  entry it carries is lost. Each probe read is incremental: `docker logs --timestamps
+  --since <t>`, where `<t>` is the daemon's own timestamp of the previous probe's
+  `@@end` line, so the probe cursor never depends on the host clock and the log is
+  never rescanned from the start.
+- "Observed" stays true after the outcome is recorded. A process the task backgrounded
+  can outlive the task command, and the outcome is written before teardown. So when
+  the command exits, the final probe must show the sandbox at rest: `pids.current` no
+  higher than at the baseline (the supervisor and its deadline sleep). Otherwise the
+  runner kills every process of the agent uid (`docker exec --user 10001
+  /bin/sh -c 'kill -KILL -1'`, which cannot reach the supervisor's uid) and probes
+  again until the sandbox is at rest. If that cannot be shown within
+  `probe_timeout_s` -- agent processes survived the kill, or no complete answer came
+  -- the outcome is `killed:probe` and marked `egress_not_observed` (tested with a backgrounded egress
+  attempt, and with a backgrounded fork bomb at the pids limit). The kill exec and
+  every probe signal are themselves bounded by `probe_timeout_s` (a task can stop the
+  kill exec's shell, which runs as its uid), so settling ends within about three
+  times `probe_timeout_s`. The signal count is raised before each signal is sent, so
+  a CLI that times out after delivering one can only make later answers miss, never
+  let a late answer pass for a fresh one.
+- A sandbox that stops by itself is recognised. If the supervisor (PID 1) is
+  OOM-killed (for example by pages the task wrote to `/dev/shm`, which no process
+  owns and killing the task does not free), the container stops and no probe can
+  answer. After every run the runner reads the engine's `State.OOMKilled`; if it is
+  true, the outcome is `killed:memory` (tested with a real supervisor OOM kill). A
+  sandbox that stops by itself without an OOM kill is never a plain completion: it is
+  `killed:probe` (the runner lost its view of it), plus `time` if the wall clock had
+  run out by then.
+- Window: the probe that detects a breach is taken just before the kill. Egress the
+  task attempts between that probe and the kill (one `docker kill` round trip) is not
+  observed.
+- The task's `docker exec` client runs in its own session. When it exits, or when
+  `run` fails, its whole process group is killed, so neither a stray client nor a
+  host-side process it left behind holding its output pipes can outlive the run or
+  hang it. A pipe still held by a process outside that group is left to its reader
+  thread rather than closed under it.
+- Readiness fails fast: if the container stops before the supervisor prints
+  `@@ready`, admission fails at once instead of waiting out `ready_timeout_s`.
+- Teardown is idempotent (a second call finds nothing and returns). A daemon or CLI
+  error in one round is retried until `teardown_timeout_s`, with backoff from 0.1 s
+  to 1 s between rounds.
 - Self-destruct: the supervisor exits `timeout_s + 30s` after admission, even if the
-  runner itself dies, and `--rm` then removes the container.
+  runner itself dies. The stopped container (no process, its tmpfs gone) and its task
+  network are then removed by the next substrate's first admission (`reap_stale`):
+  sandbox containers that are not running and stopped more than 300 s ago
+  (`REAP_AFTER_S`), and task networks older than that whose sandbox is gone. Ages are
+  measured on the engine's clock (`docker info` `SystemTime`), never the host's, and a
+  resource must carry both the label and the platform's name for its task
+  (`fa-sbx-<task_id>`, `fa-net-<task_id>`). A running sandbox, or anything younger, is
+  never touched, so a concurrent runner is not disturbed. A failing reaper never
+  blocks an admission. `reap_stale(task_ids=...)` limits a pass to given tasks.
 - The image must provide a POSIX `/bin/sh` (with `trap` and `read`) and `sleep`.
   There is no default image: a task, or the substrate's `image=`, must name an
   allowlisted one. The test suites run their tasks in `alpine:3.20` (pinned by index
   digest) against a test-owned allowlist. That image is not a platform workload, so
-  it is not on `catalogue/images.json`. The probe
-  needs cgroup v2 with a private cgroup namespace, which is Docker's default on
-  cgroup v2 hosts and on Docker Desktop.
+  it is not on `catalogue/images.json`. The probe needs cgroup v2; the cgroup
+  namespace is pinned private (`--cgroupns private`), so the supervisor's
+  `/sys/fs/cgroup` is the sandbox's own cgroup. A host where those counters are not
+  readable fails admission (above).
 
 **Image allowlist** (R-IMAGE-ALLOWLIST, WI#25; `catalogue/images.json`,
 `poc/sandbox/images.py`). This is a protected path, changed only in tracked work and
@@ -279,12 +380,18 @@ admission on the Docker substrate. Still open:
   against an admission-time baseline become `RunResult.egress_attempts`. Given an
   `EvidenceWriter`, `SandboxRunner` records each one as an `egress_attempt` denial
   (`EGRESS_NO_ROUTE` / `EGRESS_NOT_GATEWAY` / `EGRESS_NOT_GATEWAY_PROTOCOL`)
-  between the task's admission and outcome records.
+  between the task's admission and outcome records. Per-address records are capped:
+  the first 16 on-network addresses (`MAX_NEIGHBOUR_TARGETS`, in address order) get
+  one record each, and any further ones a single aggregate record (target
+  `on-network:more`, `count` = how many), so an address scan cannot turn into an
+  unbounded run of evidence writes. The subnet's gateway address (the IPAM gateway, or
+  the subnet's first host address, where a host bridge address would sit) always gets
+  its own record, cap or not.
 - Known limits: off-network attempts are counted, but the kernel keeps no address
   for them (target `off-network`). A name lookup is recorded as datagram traffic
   (target `udp`), not by name. Datagrams a task sends to its own loopback are also
-  counted. If the runner crashes, the task network is left behind (the container
-  still self-destructs).
+  counted. If the runner crashes, the stopped sandbox and the task network stay
+  until the next substrate's first admission reaps them (see *Self-destruct*).
 
 **Known limits of admission (WI#25).**
 
@@ -584,7 +691,14 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   - every probe ends its output with a terminator carrying a per-call nonce. Output that is
     empty, cut short or garbled is a failure, never "nothing found";
   - after each task the container's `/tmp` is emptied, and the stop fails unless it is
-    empty, so nothing written during one task is present for the next.
+    empty, so nothing written there during one task is present for the next. The
+    container's `/dev/shm` and `/dev/mqueue` are also writable and are *not* emptied:
+    what a task's gateway or upstreams wrote there survives into the next task served
+    by the same container, until the container is removed. It is inert: both are
+    mounted `noexec`, the host never reads, sources or executes anything from them,
+    and every Python the host starts runs isolated (`-I`), so neither path is ever on
+    `sys.path`. (The sandbox itself has no such residue: each task gets a fresh
+    container with its own IPC namespace.)
 
   Remaining gap: the catalogued upstream servers are started by the gateway code
   (`poc/gateway`), not by the host, and are not isolated this way. Inside one task, a
@@ -594,7 +708,9 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   gateway is stopped, the sandbox is torn down, and the container and networks are removed.
   This is tested by signalling `poc/run-demo.sh` mid-task. SIGKILL cleanup is best effort:
   - the gateway container exits at its deadline and `--rm` removes it;
-  - the sandbox self-destructs;
+  - the sandbox's supervisor exits at its deadline; the stopped container and its task
+    network are removed by the next run's first admission (`reap_stale`, see
+    *Self-destruct* under the sandbox runner);
   - networks are left behind until the next demo run, which first removes stale resources
     by label: gateway containers and home networks past their `fa.gateway.deadline` label,
     and task networks whose sandbox is gone and that are older than 300 s.
@@ -1464,8 +1580,8 @@ from inside a running sandbox job):
   the only launch transport the catalogue accepts today).
 - **Two sandbox substrates behind one interface** (SAD §12's local/central split,
   and input to SAD open decision #1 on runtime topology):
-  - **Docker** (dev/test): one `internal: true` network shared by sandbox and
-    gateway is the egress control. Fast, free, offline — what `pytest` runs against.
+  - **Docker** (dev/test): a per-task `--internal` network whose only other member is
+    the gateway is the egress control. Fast, free, offline — what `pytest` runs against.
   - **ACA Jobs** (production-shaped; as built today, with WI#16 changing the topology
     per the WI#19 decision record above): one Container Apps Job execution per agent
     task in a VNet-injected internal ACA environment; the gateway is an

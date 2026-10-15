@@ -25,9 +25,11 @@ rather than skip, when no daemon is reachable.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -44,17 +46,27 @@ from poc.sandbox import (
     ADMISSION_IMAGE_NOT_ALLOWLISTED,
     ADMISSION_IMAGE_NOT_PINNED,
     ADMISSION_IMAGE_NOT_RESOLVED,
+    EGRESS_NO_ROUTE,
+    EGRESS_NOT_OBSERVED,
+    LAST_PROBE_SEQ,
     LIMIT_CPU,
     LIMIT_MEMORY,
     LIMIT_PIDS,
+    LIMIT_PRECEDENCE,
+    LIMIT_PROBE,
     LIMIT_TIME,
     MAX_SHOWN_CHARS,
     OUTCOME_COMPLETED,
     OUTCOME_FAILED,
+    STATUS_ERROR,
     STATUS_REFUSED,
     AdmissionRefused,
+    EgressAttempt,
+    EgressObservation,
     Limits,
+    PostRunError,
     RunResult,
+    SandboxError,
     SandboxHandle,
     SandboxInfo,
     SandboxRunner,
@@ -68,20 +80,34 @@ from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import (
     AGENT_UID,
     MIN_ENGINE_VERSION,
+    OUTPUT_LIMIT_BYTES,
     SANDBOX_LABEL,
     SUPERVISOR_SHELL,
     SUPERVISOR_UID,
     TASK_ID_LABEL,
     DockerSubstrate,
     GatewayRoute,
+)
+from poc.sandbox.docker.adapter import (
+    PLATFORM_LABELS,
+    PROBE_INCOMPLETE,
+    PROBE_MISSED,
+    PROBE_OK,
+    SUPERVISOR_SCRIPT,
+    BoundedReader,
     breaches,
     build_exec_args,
     build_run_args,
+    docker_time,
     engine_version_problem,
     image_config_problem,
+    new_probes,
     parse_probe,
+    probe_is_complete,
+    shm_size_mb,
+    split_log,
+    stale_sandbox_resources,
 )
-from poc.sandbox.docker.adapter import OUTPUT_LIMIT_BYTES, PLATFORM_LABELS, SUPERVISOR_SCRIPT, BoundedReader
 
 SH = ("sh", "-c")
 FLOOD_BYTES = 50 * 1024 * 1024
@@ -292,7 +318,9 @@ def test_run_args_apply_isolation_and_limits():
     flags = argv[:image_at]  # docker options only, not the supervisor script
     pairs = _pairs(flags)
 
-    assert "--rm" in flags
+    # Not --rm: the container record must outlive PID 1 so the runner can read
+    # State.OOMKilled; teardown removes it.
+    assert "--rm" not in flags
     assert "--read-only" in flags
     assert ("--cap-drop", "ALL") in pairs
     assert ("--security-opt", "no-new-privileges") in pairs
@@ -302,13 +330,18 @@ def test_run_args_apply_isolation_and_limits():
     assert ("--memory-swap", "64m") in pairs
     assert ("--pids-limit", "32") in pairs
     assert ("--network", "none") in pairs
+    # IPC and cgroup namespaces are the container's own, whatever the daemon's defaults.
+    assert [v for k, v in pairs if k == "--ipc"] == ["private"]
+    assert [v for k, v in pairs if k == "--cgroupns"] == ["private"]
+    # /dev/shm is at most half the memory limit: filling it cannot use up the sandbox's memory.
+    assert [v for k, v in pairs if k == "--shm-size"] == ["32m"] and shm_size_mb(Limits(memory_mb=8)) == 4
     assert ("--label", f"{TASK_ID_LABEL}={identity.task_id}") in pairs
     assert ("--env", f"SANDBOX_TASK_ID={identity.task_id}") in pairs
     # Never: privileged mode, host mounts/namespaces, added capabilities, devices.
     forbidden = {"--privileged", "-v", "--volume", "--mount", "--cap-add", "--device",
-                 "--pid", "--ipc", "--userns", "--volumes-from"}
+                 "--pid", "--userns", "--volumes-from"}
     assert forbidden.isdisjoint(flags)
-    assert not any(f.startswith(("--privileged", "--network=host", "--pid=host")) for f in flags)
+    assert not any(f.startswith(("--privileged", "--network=", "--pid=", "--ipc=", "--cgroupns=")) for f in flags)
     assert SUPERVISOR_UID != 0 and AGENT_UID != 0 and SUPERVISOR_UID != AGENT_UID
 
 
@@ -513,6 +546,9 @@ def test_isolation_is_set_by_the_runtime_before_the_task_runs(substrate, admitte
     assert any(o.startswith("no-new-privileges") for o in host["SecurityOpt"])
     assert host["NetworkMode"] == "none"
     assert host["PidMode"] in ("", "private")
+    assert host["IpcMode"] == "private" and host["CgroupnsMode"] == "private"
+    assert host["ShmSize"] == 32 * 1024 * 1024  # half of memory_mb=64
+    assert host["AutoRemove"] is False  # teardown removes it, after run() read how it ended
     assert not host.get("Binds")
     assert not host.get("Devices")
     assert container["Mounts"] == []  # no host path or volume mounted
@@ -1364,3 +1400,865 @@ def test_allowlisted_image_declaring_a_volume_is_refused(substrate, committed_im
     mounted = docker_cli("ps", "--all", "--quiet", "--filter", f"label={TASK_ID_LABEL}={task_id}", "--filter", "volume=/data")
     assert mounted.returncode == 0 and mounted.stdout.split() == []
     assert refused_chain(log, refused).target == image_id
+
+
+# --------------------------------------------------------------------------- #
+# Runner robustness and observability (WI#15)
+# --------------------------------------------------------------------------- #
+
+
+class ScriptedDocker:
+    """A stand-in ``docker`` whose answer to each command is a shell snippet (no daemon).
+
+    ``answers`` maps a ``case`` pattern over ``"$1 $2"`` (e.g. ``"'exec '*"``)
+    to a shell snippet. Every call is logged; a command without an answer
+    fails with exit 97.
+    """
+
+    def __init__(self, root: Path, answers: dict[str, str]) -> None:
+        self.root = root
+        self.log = root / "docker-calls.log"
+        self.bin = root / "scripted-docker"
+        arms = "".join(f"  {pattern})\n    {snippet}\n    exit $? ;;\n" for pattern, snippet in answers.items())
+        self.bin.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> '{self.log}'\n"
+            'case "$1 $2" in\n' + arms + "esac\n"
+            'echo "scripted docker: no answer for $1 $2" >&2\n'
+            "exit 97\n"
+        )
+        self.bin.chmod(0o755)
+
+    def calls(self) -> list[str]:
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+
+STATE_GONE_OOM = '{"Status": "exited", "Running": false, "OOMKilled": true, "ExitCode": 137}'
+STATE_EXITED = '{"Status": "exited", "Running": false, "OOMKilled": false, "ExitCode": 0}'
+
+
+def _handle(spec: TaskSpec | None = None) -> SandboxHandle:
+    return SandboxHandle(TaskIdentity.issue(), spec or TaskSpec(("true",)), "docker", "fa-sbx-x")
+
+
+def _pid_gone(pid: int, within_s: float = 5.0) -> bool:
+    give_up = time.monotonic() + within_s
+    while time.monotonic() < give_up:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_probe_limit_ranks_after_the_resources_and_before_the_clock():
+    assert LIMIT_PRECEDENCE == (LIMIT_MEMORY, LIMIT_PIDS, LIMIT_CPU, LIMIT_PROBE, LIMIT_TIME)
+    assert classify_outcome(None, [LIMIT_TIME, LIMIT_PROBE]) == "killed:probe"
+    assert classify_outcome(None, [LIMIT_PROBE, LIMIT_MEMORY]) == "killed:memory"
+
+
+def test_new_probes_lists_every_ended_probe_above_the_last_seen():
+    log = "\n".join(
+        [
+            "@@probe 3 pids.events max 0", "@@end 3",
+            "@@probe 5 pids.events max 1", "@@end 5",
+            "@@probe 6 pids.events max 2",  # still being written: no @@end yet
+        ]
+    )
+    assert new_probes(log, 2) == [(3, {"pids.events": {"max": 0}}), (5, {"pids.events": {"max": 1}})]
+    assert new_probes(log, 3) == [(5, {"pids.events": {"max": 1}})]
+    assert new_probes(log, 5) == []  # nothing newer than 5 has ended yet
+    assert new_probes(log + "\n@@end 6", 5) == [(6, {"pids.events": {"max": 2}})]
+    assert new_probes("@@end 7\n", 0) == [(7, {})]  # an empty probe is listed; completeness is judged apart
+    assert new_probes("@@end ７\n@@end 7\n", 7) == []  # ASCII sequence numbers only
+
+
+def _late_supervisor(tmp_path: Path, extra: dict[str, str] | None = None) -> ScriptedDocker:
+    """A supervisor that answers every signal one signal late: signal k is
+    answered (as probe k-1) only once signal k+1 was sent. Each probe also
+    carries a neighbour entry ``10.0.0.<n>``."""
+    sent = tmp_path / "sent"
+    # Timestamps advance one second per probe and stay valid however many are sent.
+    stamp = '2026-01-01T%02d:%02d:%02dZ'
+    when = '$((n / 3600)) $((n / 60 % 60)) $((n % 60))'
+    probe = "".join(
+        f'printf "{stamp} @@probe %s {line}\\n" {when} "$n"; '
+        for line in ("memory.events oom_kill 0", "pids.events max 0", "cpu.stat usage_usec 1",
+                     "pids.current current 2", "snmp.Ip OutNoRoutes 0", "snmp.Udp OutDatagrams 0")
+    ) + f'printf "{stamp} @@probe %s neigh 10.0.0.%s 1\\n" {when} "$n" "$n"; '
+    return ScriptedDocker(tmp_path, {
+        "'kill '*": f"echo x >> '{sent}'",
+        "'logs '*": f"k=$(cat '{sent}' 2>/dev/null | wc -l); e=$((k > 1 ? k - 1 : 1)); n=1; "
+                    f"while [ $n -le $e ]; do {probe}printf '{stamp} @@end %s\\n' {when} $n; n=$((n+1)); done",
+        **(extra or {}),
+    })
+
+
+def test_a_late_answer_is_never_taken_for_the_current_probe(tmp_path):
+    """Signal k is answered only after signal k+1 was sent: every later probe
+    sees just the late answer to the previous signal, which never counts."""
+    substrate = DockerSubstrate(docker_bin=str(_late_supervisor(tmp_path).bin), probe_timeout_s=0.3)
+    handle = _handle()
+    got = [substrate._probe(handle)[:2] for _ in range(4)]
+    assert got == [(PROBE_OK, 1), (PROBE_MISSED, None), (PROBE_MISSED, None), (PROBE_MISSED, None)]
+    # The late answers are still real kernel data: folded into the view, not discarded.
+    assert set(substrate._egress_latest[handle.ref]["neigh"]) == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+
+
+def test_a_supervisor_answering_late_still_reaches_the_probe_breach(tmp_path):
+    """Stale answers must not reset the missed-probe count, or a starved
+    supervisor would never be stopped."""
+    fake = _late_supervisor(tmp_path, {
+        "'exec '*": "exec sleep 30",
+        "'container inspect'": """echo '{"Status": "running", "Running": true, "OOMKilled": false}'""",
+    })
+    result = _run_substrate(fake, probe_timeout_s=0.2).run(_handle(sh("sleep 30", timeout_s=20)))
+    assert result.outcome == "killed:probe", result
+    assert result.duration_s < 5  # MAX_MISSED_PROBES timeouts of 0.2 s, not the 20 s wall clock
+
+
+def test_a_late_answer_is_never_taken_for_the_final_probe(tmp_path):
+    """A signal sent earlier timed out; its answer arrives only during the final probe."""
+    late = tmp_path / "late"
+    probe = "".join(
+        f"echo '2026-01-01T00:00:00Z @@probe 1 {line}'; "
+        for line in ("memory.events oom_kill 0", "pids.events max 0", "cpu.stat usage_usec 1",
+                     "pids.current current 2", "snmp.Ip OutNoRoutes 0", "snmp.Udp OutDatagrams 0")
+    )
+    fake = ScriptedDocker(tmp_path, {
+        "'exec '*": "exit 0",  # the task command (and the final kill of agent processes)
+        "'kill '*": f"touch '{late}'",
+        "'logs '*": f"[ -f '{late}' ] && {{ {probe}echo '2026-01-01T00:00:01Z @@end 1'; }}; exit 0",
+        "'container inspect'": """echo '{"Status": "running", "Running": true, "OOMKilled": false}'""",
+    })
+    substrate = _run_substrate(fake)
+    handle = _handle()
+    substrate._sent[handle.ref] = 1  # that earlier signal, answered by nobody yet
+    substrate._baseline_pids[handle.ref] = 2
+    result = substrate.run(handle)
+    assert result.egress_observed is False  # probe 1 answered the earlier signal, not the final one
+    assert result.outcome == "killed:probe"  # and with no fresh answer the sandbox never settled
+
+
+def _complete_probe() -> dict[str, dict[str, int]]:
+    return {
+        "memory.events": {"oom": 0, "oom_kill": 0},
+        "pids.events": {"max": 0},
+        "cpu.stat": {"usage_usec": 10},
+        "pids.current": {"current": 2},
+        "snmp.Ip": {"OutNoRoutes": 0},
+        "snmp.Udp": {"OutDatagrams": 0},
+    }
+
+
+@pytest.mark.parametrize(
+    "missing", [None, ("memory.events", "oom_kill"), ("pids.events", "max"), ("cpu.stat", "usage_usec"),
+                ("pids.current", "current"), ("snmp.Ip", "OutNoRoutes"), ("snmp.Udp", "OutDatagrams")]
+)
+def test_a_probe_without_its_cgroup_or_egress_counters_is_incomplete(missing):
+    probe = _complete_probe()
+    if missing is not None:
+        group, key = missing
+        del probe[group][key]
+    assert probe_is_complete(probe) is (missing is None)
+
+
+def test_log_lines_carry_the_daemon_timestamp_used_as_the_probe_cursor():
+    text = (
+        "2026-10-14T04:55:24.940818255Z @@ready\n"
+        "2026-10-14T04:55:25Z @@end 1\n"
+        "no timestamp @@end 9\n"  # dropped: the supervisor's lines always carry one
+        "2026-10-14T04:55:25.1Z\n"  # an empty line has no separator: dropped
+    )
+    assert split_log(text) == [("2026-10-14T04:55:24.940818255Z", "@@ready"), ("2026-10-14T04:55:25Z", "@@end 1")]
+    assert docker_time("2026-10-14T04:55:24.940818255Z") == pytest.approx(1791953724.940818)
+    assert docker_time("2026-10-14T06:55:24+02:00") == docker_time("2026-10-14T04:55:24Z")
+    for bad in ("yesterday", "2026-10-14 04:55:24Z", "2026-10-14T04:55:24Z\n", None, 5):
+        with pytest.raises(ValueError):
+            docker_time(bad)
+
+
+def _stopped(cid: str, task_id: str, finished: str, status: str = "exited", created: str = "2026-01-01T00:00:00Z"):
+    return {
+        "Id": cid, "Name": f"/fa-sbx-{task_id}", "Created": created,
+        "State": {"Status": status, "Running": False, "FinishedAt": finished},
+        "Config": {"Labels": {SANDBOX_LABEL: "1", TASK_ID_LABEL: task_id}},
+    }
+
+
+def _task_net(task_id: str, created: str, name: str | None = None) -> dict:
+    return {"Name": name or f"fa-net-{task_id}", "Created": created,
+            "Labels": {"fa.sandbox-net": "1", TASK_ID_LABEL: task_id}}
+
+
+def test_reaper_picks_only_what_a_crashed_runner_left():
+    now = docker_time("2026-01-15T08:00:00Z")
+    old, young = "2026-01-15T07:00:00Z", "2026-01-15T07:59:00Z"
+    stopped = [
+        _stopped("c-old", "t-old", old),
+        _stopped("c-young", "t-young", young),  # a live runner may still be reading how it ended
+        _stopped("c-never-ran", "t-never", "0001-01-01T00:00:00Z", status="created", created=old),
+        _stopped("c-bad-date", "t-bad", "yesterday"),
+        {**_stopped("c-running", "t-running", old), "State": {"Status": "running", "Running": True}},
+        {**_stopped("c-not-ours", "t-x", old), "Config": {"Labels": {TASK_ID_LABEL: "t-x"}}},
+        {**_stopped("c-misnamed", "t-misnamed", old), "Name": "/someone-else"},  # labels alone do not make it ours
+    ]
+    networks = [
+        _task_net("t-old", old),  # its sandbox is reaped now
+        _task_net("t-orphan", old),  # no sandbox at all
+        _task_net("t-gone", young),  # mid-admission of a live runner
+        _task_net("t-running", old),
+        _task_net("t-young", old),  # its sandbox is kept
+        _task_net("t-renamed", old, name="fa-net-not-its-task"),
+        {"Name": "fa-net-t-orphan2", "Created": old, "Labels": {TASK_ID_LABEL: "t-orphan2"}},  # not a task network
+    ]
+    with_container = {"t-old", "t-young", "t-never", "t-bad", "t-running", "t-x", "t-misnamed"}
+    containers, nets = stale_sandbox_resources(stopped, networks, with_container, now, min_age_s=300)
+    assert containers == ["c-old", "c-never-ran"]
+    assert nets == ["fa-net-t-old", "fa-net-t-orphan"]
+    # Limited to some tasks, nothing else is considered.
+    assert stale_sandbox_resources(stopped, networks, with_container, now, 300, task_ids={"t-orphan"}) == (
+        [], ["fa-net-t-orphan"]
+    )
+
+
+def _run_substrate(fake: ScriptedDocker, **kwargs) -> DockerSubstrate:
+    defaults = {"poll_interval_s": 0.05, "probe_timeout_s": 0.2, "teardown_timeout_s": 1.0}
+    return DockerSubstrate(docker_bin=str(fake.bin), **{**defaults, **kwargs})
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+def test_req2_engine_oom_flag_on_a_stopped_sandbox_is_the_memory_breach(tmp_path):
+    """The sandbox stopped by itself (no probe can answer); the engine says OOMKilled."""
+    fake = ScriptedDocker(tmp_path, {
+        "'exec '*": "exit 137",
+        "'kill '*": "echo 'Error: container is not running' >&2; exit 1",
+        "'container inspect'": f"echo '{STATE_GONE_OOM}'",
+    })
+    result = _run_substrate(fake).run(_handle())
+    assert result.outcome == "killed:memory", result
+    assert result.limits_exceeded == (LIMIT_MEMORY,)
+    assert result.egress_observed is False  # the final probe could not be taken
+
+
+def test_a_sandbox_that_stops_without_an_oom_kill_is_a_probe_breach_not_a_completion(tmp_path):
+    fake = ScriptedDocker(tmp_path, {
+        "'exec '*": "exit 0",
+        "'kill '*": "exit 1",
+        "'container inspect'": f"echo '{STATE_EXITED}'",
+    })
+    result = _run_substrate(fake).run(_handle())
+    assert result.outcome == "killed:probe" and result.limits_exceeded == (LIMIT_PROBE,)  # not memory, not completed
+
+
+def test_a_sandbox_that_stops_after_the_deadline_also_names_the_clock(tmp_path):
+    fake = ScriptedDocker(tmp_path, {
+        "'exec '*": "sleep 2; exit 0",
+        "'kill '*": "exit 1",
+        "'container inspect'": f"echo '{STATE_EXITED}'",
+    })
+    result = _run_substrate(fake, poll_interval_s=5).run(_handle(sh("true", timeout_s=1)))
+    assert result.limits_exceeded == (LIMIT_PROBE, LIMIT_TIME)
+
+
+def _answering(tmp_path: Path, pids_current: int = 2, **answers: str) -> ScriptedDocker:
+    """A running sandbox whose supervisor answers every signal at once (probe k
+    for signal k, all counters present, ``pids.current`` as given)."""
+    sent = tmp_path / "sent"
+    lines = [*(l for l in _PROBE_LINES if not l.startswith("pids.current")), f"pids.current current {pids_current}"]
+    stamp, when = "2026-01-01T%02d:%02d:%02dZ", "$((n / 3600)) $((n / 60 % 60)) $((n % 60))"
+    probe = "".join(f'printf "{stamp} @@probe %s {line}\\n" {when} "$n"; ' for line in lines)
+    base = {
+        "'kill '*": f"echo x >> '{sent}'",
+        "'logs '*": f"k=$(cat '{sent}' 2>/dev/null | wc -l); n=1; "
+                    f"while [ $n -le $k ]; do {probe}printf '{stamp} @@end %s\\n' {when} $n; n=$((n+1)); done",
+        "'container inspect'": """echo '{"Status": "running", "Running": true, "OOMKilled": false}'""",
+    }
+    return ScriptedDocker(tmp_path, {**base, **answers})
+
+
+def _admitted_handle(substrate: DockerSubstrate, spec: TaskSpec | None = None) -> SandboxHandle:
+    """A handle as admission leaves it: baseline task count 2 (supervisor + its sleep)."""
+    handle = _handle(spec)
+    substrate._baseline_pids[handle.ref] = 2
+    return handle
+
+
+def test_run_returns_when_a_host_descendant_of_the_exec_client_holds_the_pipes(tmp_path):
+    """The client exits, but a process it left behind still holds stdout/stderr."""
+    holder = tmp_path / "holder.pid"
+    fake = _answering(tmp_path, **{"'exec '*": f"sleep 60 & echo $! > '{holder}'; echo out; exit 0"})
+    substrate = _run_substrate(fake, teardown_timeout_s=60)
+    started = time.monotonic()
+    result = substrate.run(_admitted_handle(substrate))
+    assert time.monotonic() - started < 10, "run() waited for the pipe holder"
+    assert (result.outcome, result.stdout, result.egress_observed) == (OUTCOME_COMPLETED, "out\n", True)
+    assert _pid_gone(int(holder.read_text()))  # killed with the client's process group
+
+
+def test_a_failed_run_leaves_no_stray_exec_client(tmp_path, monkeypatch):
+    client = tmp_path / "client.pid"
+    fake = ScriptedDocker(tmp_path, {"'exec '*": f"echo $$ > '{client}'; exec sleep 60"})
+    substrate = _run_substrate(fake)
+
+    def broken_check(handle):
+        raise RuntimeError("probe blew up")
+
+    monkeypatch.setattr(substrate, "_check", broken_check)
+    with pytest.raises(RuntimeError, match="probe blew up"):
+        substrate.run(_handle())
+    assert _pid_gone(int(client.read_text()))
+
+
+def _admitting(tmp_path: Path, **answers: str) -> ScriptedDocker:
+    """A scripted engine that passes admission for TEST_IMAGE; ``answers`` add the rest."""
+    inspect = tmp_path / "inspect.json"
+    inspect.write_text(json.dumps([_inspected()]))
+    base = {
+        "'version '*": "echo 29.2.1",
+        "'image inspect'": f"cat '{inspect}'",
+        "'ps '*|'network ls'": "exit 0",
+        "'run '*": "echo cid-1",
+        "'rm '*": "exit 0",
+    }
+    return ScriptedDocker(tmp_path, {**base, **{k.replace("_", " "): v for k, v in answers.items()}})
+
+
+def test_admission_fails_fast_when_the_sandbox_stops_before_it_is_ready(tmp_path):
+    fake = _admitting(tmp_path, **{
+        "'logs '*": "exit 0",
+        "'container inspect'": """echo '{"Status": "exited", "Running": false, "ExitCode": 127}'""",
+    })
+    substrate = DockerSubstrate(image=TEST_IMAGE, docker_bin=str(fake.bin), ready_timeout_s=30)
+    started = time.monotonic()
+    with pytest.raises(SandboxError, match="stopped before it became ready.*exit code 127"):
+        substrate.admit(sh("true"))
+    assert time.monotonic() - started < 10  # not the 30 s ready timeout
+    assert any(c.startswith("rm --force --volumes fa-sbx-") for c in fake.calls())  # torn down
+
+
+def test_a_failed_cleanup_never_replaces_the_admission_error(tmp_path):
+    fake = _admitting(tmp_path, **{
+        "'logs '*": "exit 0",
+        "'container inspect'": """echo '{"Status": "dead", "Running": false, "ExitCode": 1}'""",
+        "'ps '*|'network ls'": "echo 'Cannot connect to the Docker daemon' >&2; exit 1",
+    })
+    substrate = DockerSubstrate(image=TEST_IMAGE, docker_bin=str(fake.bin), teardown_timeout_s=0.3)
+    with pytest.raises(SandboxError, match="stopped before it became ready") as raised:
+        substrate.admit(sh("true"))
+    assert any("tearing down the half-admitted sandbox also failed" in n for n in raised.value.__notes__)
+
+
+def test_teardown_retries_through_daemon_errors(tmp_path):
+    flaky = tmp_path / "ps-calls"
+    fake = ScriptedDocker(tmp_path, {
+        "'rm '*": "exit 0",
+        # The first two inventory calls fail like a daemon hiccup, then the container is gone.
+        "'ps '*": f"echo x >> '{flaky}'; [ $(wc -l < '{flaky}') -gt 2 ] && exit 0; "
+                  "echo 'Cannot connect to the Docker daemon' >&2; exit 1",
+    })
+    DockerSubstrate(docker_bin=str(fake.bin), teardown_timeout_s=10).teardown(_handle())
+    assert [c.split()[0] for c in fake.calls()].count("ps") == 3
+
+
+def test_teardown_backs_off_instead_of_hammering_the_daemon(tmp_path):
+    fake = ScriptedDocker(tmp_path, {"'rm '*": "exit 0", "'ps '*": "echo still-here"})
+    substrate = DockerSubstrate(docker_bin=str(fake.bin), teardown_timeout_s=2)
+    with pytest.raises(SandboxError, match="still present after teardown"):
+        substrate.teardown(_handle())
+    # Fixed 0.1 s polling would make ~20 rounds in 2 s; backoff makes at most 6.
+    assert len(fake.calls()) <= 2 * 6
+
+
+def test_double_teardown_is_a_no_op(tmp_path):
+    fake = FakeDocker(tmp_path)
+    substrate = DockerSubstrate(docker_bin=str(fake.bin), gateway=ROUTE)
+    handle = _handle()
+    substrate.teardown(handle)
+    substrate.teardown(handle)  # nothing left: returns, does not raise
+
+
+class _StubRun(SandboxSubstrate):
+    """A stub substrate whose run/teardown can fail on demand."""
+
+    name = "stub"
+
+    def __init__(
+        self,
+        run_error: BaseException | None = None,
+        teardown_error: bool = False,
+        observation: EgressObservation | None = None,
+        **result: object,
+    ) -> None:
+        self.run_error = run_error
+        self.teardown_error = teardown_error
+        self.observation = observation
+        self.result = result
+        self.torn_down: list[str] = []
+
+    def admit(self, spec: TaskSpec) -> SandboxHandle:
+        identity = TaskIdentity.issue()
+        return SandboxHandle(identity, spec, self.name, f"stub-{identity.task_id}")
+
+    def run(self, handle: SandboxHandle) -> RunResult:
+        if self.run_error is not None:
+            raise self.run_error
+        return RunResult(handle.task_id, self.name, handle.ref, OUTCOME_COMPLETED, 0, (), 0.0, "done", "", **self.result)
+
+    def observed_egress(self, handle: SandboxHandle) -> EgressObservation | None:
+        return self.observation
+
+    def teardown(self, handle: SandboxHandle) -> None:
+        self.torn_down.append(handle.task_id)
+        if self.teardown_error:
+            raise SandboxError("teardown exploded")
+
+    def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
+        return []
+
+
+def test_a_failed_teardown_never_replaces_the_run_error():
+    stub = _StubRun(run_error=RuntimeError("run exploded"), teardown_error=True)
+    with pytest.raises(RuntimeError, match="run exploded") as raised:
+        SandboxRunner(stub).run_task(TaskSpec(("true",)))
+    assert raised.value.__notes__ == ["sandbox teardown also failed: teardown exploded"]
+    assert len(stub.torn_down) == 1
+
+
+def test_a_failed_teardown_after_the_run_keeps_the_result():
+    stub = _StubRun(teardown_error=True)
+    with pytest.raises(PostRunError, match="teardown failed after the task ran") as raised:
+        SandboxRunner(stub).run_task(TaskSpec(("true",)))
+    assert raised.value.result.outcome == OUTCOME_COMPLETED and raised.value.result.stdout == "done"
+    assert isinstance(raised.value.__cause__, SandboxError)
+
+
+class _FailingOutcomeWriter(EvidenceWriter):
+    """Writes the admission, then fails to write any outcome (a full disk, say)."""
+
+    def outcome(self, **kw):
+        raise OSError(28, "No space left on device")
+
+
+def test_an_evidence_write_failure_never_loses_the_completed_result(tmp_path):
+    log = tmp_path / "evidence.jsonl"
+    stub = _StubRun()
+    with pytest.raises(PostRunError, match="recording the task outcome failed") as raised:
+        SandboxRunner(stub, _FailingOutcomeWriter(log)).run_task(TaskSpec(("true",)))
+    result = raised.value.result
+    assert (result.outcome, result.stdout) == (OUTCOME_COMPLETED, "done")
+    assert isinstance(raised.value.__cause__, OSError)
+    assert stub.torn_down == [result.task_id]  # still torn down
+    # The gap is visible: reconciliation finds a chain without an outcome.
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) != []
+
+
+def test_a_failed_error_record_never_replaces_the_run_error(tmp_path):
+    stub = _StubRun(run_error=SandboxError("docker exec failed"))
+    with pytest.raises(SandboxError, match="docker exec failed") as raised:
+        SandboxRunner(stub, _FailingOutcomeWriter(tmp_path / "evidence.jsonl")).run_task(TaskSpec(("true",)))
+    assert any("recording the error outcome also failed" in n for n in raised.value.__notes__)
+    assert len(stub.torn_down) == 1
+
+
+def container_state(ref: str) -> dict:
+    proc = docker_cli("container", "inspect", "--format", "{{json .State}}", ref)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+@pytest.mark.docker
+def test_req2_real_supervisor_oom_kill_is_recorded_as_a_memory_breach(substrate, admitted):
+    """Filling the 16 MiB tmpfs workdir under an 8 MiB limit charges the sandbox's
+    cgroup with pages no process owns, so killing the task frees nothing and the
+    OOM killer also takes the supervisor. (/dev/shm alone no longer can: it is
+    at most half the memory limit.)"""
+    handle = admitted(sh("dd if=/dev/zero of=/work/fill bs=64k count=250", memory_mb=8, timeout_s=30))
+    result = substrate.run(handle)
+    state = container_state(handle.ref)
+    assert state["Running"] is False and state["OOMKilled"] is True  # PID 1 itself is gone
+    assert result.outcome == "killed:memory", result
+    assert result.limits_exceeded == (LIMIT_MEMORY,)
+    assert result.egress_observed is False  # nothing could answer the final probe
+
+
+class _BlindAfterAdmission(DockerSubstrate):
+    """Every probe after the admission baseline goes unanswered."""
+
+    def _probe(self, handle):
+        if handle.ref not in self._egress_baseline:
+            return super()._probe(handle)
+        return PROBE_MISSED, None, None
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.docker
+def test_req2_repeated_missed_probes_kill_the_task_as_a_probe_breach(substrate, tmp_path):
+    blind = _BlindAfterAdmission(image=TEST_IMAGE, poll_interval_s=0.2)
+    log = tmp_path / "evidence.jsonl"
+    runner = SandboxRunner(blind, EvidenceWriter(log), actor=ACTOR, agent=AGENT)
+    result = runner.run_task(sh("echo started; sleep 60; echo never", timeout_s=30))
+    assert result.outcome == "killed:probe", result
+    assert result.limits_exceeded == (LIMIT_PROBE,)
+    assert result.duration_s < 10  # MAX_MISSED_PROBES polls, not the 30 s timeout
+    assert "never" not in result.stdout
+    assert_breach_recorded(log, result, LIMIT_PROBE)
+    assert read_chain(log, result.task_id)[-1].detail["egress_not_observed"] is True
+    assert_gone(substrate, result.task_id)
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+@pytest.mark.docker
+def test_req1_nothing_written_to_dev_shm_or_mqueue_survives_into_the_next_task(substrate, runner):
+    marker = f"m{uuid.uuid4().hex[:12]}"
+    writer = runner.run_task(sh(f"echo secret > /dev/shm/{marker} && touch /dev/mqueue/{marker} && "
+                                f"ls /dev/shm /dev/mqueue"))
+    assert writer.outcome == OUTCOME_COMPLETED, writer
+    assert writer.stdout.split().count(marker) == 2  # both paths were writable in that task
+    reader = runner.run_task(sh("ls -A /dev/shm /dev/mqueue; echo end"))
+    assert reader.outcome == OUTCOME_COMPLETED, reader
+    assert marker not in reader.stdout
+    assert reader.stdout.split() == ["/dev/mqueue:", "/dev/shm:", "end"]  # both empty
+    assert_gone(substrate, writer.task_id)
+
+
+def _without(counters, *groups):
+    return {g: v for g, v in counters.items() if g not in groups}
+
+
+class _BrokenBaseline(DockerSubstrate):
+    def __init__(self, broken: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.broken = broken
+
+    def _probe(self, handle):
+        status, seq, counters = super()._probe(handle)
+        if self.broken == "no-answer":
+            return PROBE_MISSED, None, None
+        drop = ("snmp.Ip", "snmp.Udp", "snmp6") if self.broken == "egress-counters" else ("memory.events",)
+        reduced = _without(counters, *drop)
+        return (PROBE_OK if probe_is_complete(reduced) else PROBE_INCOMPLETE), seq, reduced
+
+
+@pytest.mark.docker
+@pytest.mark.parametrize("broken", ["egress-counters", "cgroup-counters", "no-answer"])
+def test_an_incomplete_baseline_fails_admission_and_leaves_nothing(substrate, broken):
+    sub = _BrokenBaseline(broken, image=TEST_IMAGE, probe_timeout_s=1)
+    before = set(docker_cli("ps", "--all", "--quiet", "--filter", f"label={SANDBOX_LABEL}=1").stdout.split())
+    with pytest.raises(SandboxError, match="no complete baseline probe"):
+        sub.admit(sh("true"))
+    after = set(docker_cli("ps", "--all", "--quiet", "--filter", f"label={SANDBOX_LABEL}=1").stdout.split())
+    assert after <= before  # the half-admitted sandbox was removed
+
+
+@pytest.mark.docker
+def test_probes_tolerate_a_supervisor_sequence_running_ahead(substrate, admitted):
+    handle = admitted(sh("sleep 2"))
+    for _ in range(2):  # signals the runner did not send: the supervisor's count runs ahead
+        assert docker_cli("kill", "--signal", "USR1", handle.ref).returncode == 0
+    result = substrate.run(handle)
+    assert result.outcome == OUTCOME_COMPLETED, result
+    assert result.egress_observed is True
+    assert result.last_probe_seq is not None and result.last_probe_seq >= 4  # baseline 1 + 2 extra + this run's
+
+
+@pytest.mark.docker
+def test_probes_read_only_the_log_since_the_last_probe(substrate, admitted, monkeypatch):
+    calls: list[tuple[str, ...]] = []
+    real = substrate._docker
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(substrate, "_docker", spy)
+    handle = admitted(sh("sleep 2"))
+    assert substrate.run(handle).egress_observed is True
+    reads = [a for a in calls if a[0] == "logs"]
+    since = [a[a.index("--since") + 1] for a in reads if "--since" in a]
+    # Readiness reads the whole (short) log once it starts; every probe read is
+    # incremental, from a daemon timestamp that only moves forward.
+    assert reads[-1][:3] == ("logs", "--timestamps", "--since")
+    assert len(since) >= 3 and since == sorted(since, key=docker_time)
+    assert len(set(since)) >= 2
+
+
+@pytest.mark.docker
+def test_teardown_removes_an_anonymous_volume_left_on_a_sandbox(substrate, tmp_path):
+    """The second layer behind admission's VOLUME refusal: teardown's --volumes."""
+    identity = TaskIdentity.issue()
+    handle = SandboxHandle(identity, sh("true"), "docker", f"fa-sbx-{identity.task_id}")
+    created = docker_cli("create", "--name", handle.ref, "--label", f"{SANDBOX_LABEL}=1",
+                         "--label", f"{TASK_ID_LABEL}={identity.task_id}", "--volume", "/data", TEST_IMAGE, "true")
+    assert created.returncode == 0, created.stderr
+    (mount,) = json.loads(docker_cli("inspect", handle.ref).stdout)[0]["Mounts"]
+    assert mount["Type"] == "volume" and docker_cli("volume", "inspect", mount["Name"]).returncode == 0
+
+    substrate.teardown(handle)
+    substrate.teardown(handle)  # idempotent
+    assert_gone(substrate, identity.task_id)
+    assert docker_cli("volume", "inspect", mount["Name"]).returncode != 0  # the volume went with it
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "3"])
+def test_max_missed_probes_must_be_a_positive_int(value):
+    with pytest.raises(ValueError, match="max_missed_probes"):
+        DockerSubstrate(max_missed_probes=value)
+
+
+# --------------------------------------------------------------------------- #
+# The outcome marker on every record path (stub substrates, no Docker)
+# --------------------------------------------------------------------------- #
+
+
+def _outcome(log: Path, task_id: str):
+    chain = read_chain(log, task_id)
+    assert chain[-1].event == "outcome"
+    return chain
+
+
+@pytest.mark.parametrize("observed", [True, False])
+def test_a_run_result_carries_the_marker_exactly_when_egress_was_not_observed(tmp_path, observed):
+    log = tmp_path / "evidence.jsonl"
+    stub = _StubRun(egress_observed=observed, last_probe_seq=7)
+    result = SandboxRunner(stub, EvidenceWriter(log)).run_task(TaskSpec(("true",)))
+    detail = _outcome(log, result.task_id)[-1].detail
+    if observed:
+        assert EGRESS_NOT_OBSERVED not in detail and LAST_PROBE_SEQ not in detail
+    else:
+        assert (detail[EGRESS_NOT_OBSERVED], detail[LAST_PROBE_SEQ]) == (True, 7)
+
+
+def test_an_error_outcome_is_never_read_as_observed_even_without_an_observation(tmp_path):
+    """A substrate that reports nothing (the base ``observed_egress``) still gets the marker."""
+    log = tmp_path / "evidence.jsonl"
+    stub = _StubRun(run_error=SandboxError("docker exec failed"))
+    with pytest.raises(SandboxError):
+        SandboxRunner(stub, EvidenceWriter(log)).run_task(TaskSpec(("true",)))
+    (task_id,) = stub.torn_down
+    assert _outcome(log, task_id)[-1].detail == {"status": STATUS_ERROR, EGRESS_NOT_OBSERVED: True, LAST_PROBE_SEQ: None}
+    assert reconcile_file(log, expected_task_ids=[task_id]) == []
+
+
+def test_an_error_outcome_keeps_the_attempts_probe_and_limits_seen_before_the_raise(tmp_path):
+    log = tmp_path / "evidence.jsonl"
+    attempt = EgressAttempt("off-network", EGRESS_NO_ROUTE, 3, "kernel:Ip.OutNoRoutes+Ip6.OutNoRoutes")
+    stub = _StubRun(run_error=SandboxError("docker kill timed out"),
+                    observation=EgressObservation((attempt,), 4, (LIMIT_CPU,)))
+    with pytest.raises(SandboxError):
+        SandboxRunner(stub, EvidenceWriter(log)).run_task(TaskSpec(("true",)))
+    (task_id,) = stub.torn_down
+    chain = _outcome(log, task_id)
+    assert [(r.event, r.reason) for r in chain] == [("admission", None), ("egress_attempt", EGRESS_NO_ROUTE),
+                                                    ("outcome", None)]
+    assert chain[-1].detail == {"status": STATUS_ERROR, EGRESS_NOT_OBSERVED: True, LAST_PROBE_SEQ: 4,
+                                "egress_attempts": 1, "limits_exceeded": [LIMIT_CPU]}
+
+
+def test_limits_found_before_the_run_raised_are_kept_for_the_error_outcome(tmp_path, monkeypatch):
+    fake = ScriptedDocker(tmp_path, {"'exec '*": "exec sleep 30"})
+    substrate = _run_substrate(fake)
+    monkeypatch.setattr(substrate, "_check", lambda handle: (PROBE_OK, {LIMIT_CPU}))
+
+    def broken_kill(handle):
+        raise SandboxError("docker kill timed out")
+
+    monkeypatch.setattr(substrate, "_kill", broken_kill)
+    handle = _handle()
+    with pytest.raises(SandboxError, match="docker kill timed out"):
+        substrate.run(handle)
+    assert substrate.observed_egress(handle).limits_exceeded == (LIMIT_CPU,)
+
+
+# --------------------------------------------------------------------------- #
+# Start-up reaper wiring and clock (scripted engine, no Docker)
+# --------------------------------------------------------------------------- #
+
+_PROBE_LINES = ("memory.events oom_kill 0", "pids.events max 0", "cpu.stat usage_usec 1", "pids.current current 2",
+                "snmp.Ip OutNoRoutes 0", "snmp.Udp OutDatagrams 0")
+
+
+def _admittable(tmp_path: Path, **answers: str) -> ScriptedDocker:
+    """A scripted engine on which a whole admission (network none) succeeds."""
+    inspect = tmp_path / "inspect.json"
+    inspect.write_text(json.dumps([_inspected()]))
+    sent = tmp_path / "sent"
+    probe = "".join(f'printf "2026-01-01T00:00:%02dZ @@probe %s {line}\\n" "$n" "$n"; ' for line in _PROBE_LINES)
+    base = {
+        "'version '*": "echo 29.2.1",
+        "'image inspect'": f"cat '{inspect}'",
+        "'info '*": "echo 2026-01-01T00:00:00Z",
+        "'ps '*": "exit 0",
+        "'network ls'": "exit 0",
+        "'run '*": "echo cid-1",
+        "'kill '*": f"echo x >> '{sent}'",
+        "'logs '*": f"echo '2026-01-01T00:00:00Z @@ready'; k=$(cat '{sent}' 2>/dev/null | wc -l); n=1; "
+                    f"while [ $n -le $k ]; do {probe}printf '2026-01-01T00:00:%02dZ @@end %s\\n' $n $n; n=$((n+1)); done",
+        "'container inspect'": """echo '{"Status": "running", "Running": true}'""",
+    }
+    return ScriptedDocker(tmp_path, {**base, **answers})
+
+
+@pytest.mark.parametrize("listing", ["works", "fails"])
+def test_admission_runs_the_start_up_reaper_once_and_never_blocks_on_it(tmp_path, listing):
+    """The reaper is the compensating control for not using --rm: it must run."""
+    answers = {"'ps '*": "echo 'Cannot connect to the Docker daemon' >&2; exit 1"} if listing == "fails" else {}
+    fake = _admittable(tmp_path, **answers)
+    substrate = DockerSubstrate(image=TEST_IMAGE, docker_bin=str(fake.bin))
+    first = substrate.admit(sh("true"))
+    reaps = [c for c in fake.calls() if c.startswith("ps ") and "status=exited" in c]
+    assert len(reaps) == 1  # the first admission listed stopped sandboxes ...
+    second = substrate.admit(sh("true"))
+    assert [c for c in fake.calls() if c.startswith("ps ") and "status=exited" in c] == reaps  # ... the second did not
+    assert first.task_id != second.task_id  # and a failing listing blocked neither
+
+
+def test_the_reaper_ages_resources_on_the_engine_clock_not_the_host_clock(tmp_path):
+    finished = "2029-12-31T23:00:00Z"  # in the host's future: by the host clock, not stale at all
+    containers = tmp_path / "containers.json"
+    containers.write_text(json.dumps([_stopped("c1", "t1", finished)]))
+    networks = tmp_path / "networks.json"
+    networks.write_text(json.dumps([_task_net("t2", finished)]))
+    fake = ScriptedDocker(tmp_path, {
+        "'info '*": "echo 2030-01-01T00:00:00Z",  # the engine's clock: an hour after both
+        "'ps '*": 'case "$*" in *status=exited*) echo c1 ;; *) echo t1 ;; esac',
+        "'container inspect'": f"cat '{containers}'",
+        "'network ls'": "echo n2",
+        "'network inspect'": f"cat '{networks}'",
+        "'rm '*|'network rm'|'network disconnect'": "exit 0",
+    })
+    substrate = DockerSubstrate(docker_bin=str(fake.bin))
+    assert substrate.reap_stale() == (["c1"], ["fa-net-t2"])
+    assert "rm --force --volumes c1" in fake.calls() and "network rm fa-net-t2" in fake.calls()
+    assert substrate.reap_stale(task_ids={"someone-else"}) == ([], [])  # a filtered pass touches nothing else
+
+
+def test_the_reaper_does_nothing_without_the_engine_clock(tmp_path):
+    fake = ScriptedDocker(tmp_path, {"'info '*": "echo 'not a time'"})
+    with pytest.raises(SandboxError, match="not a Docker timestamp"):
+        DockerSubstrate(docker_bin=str(fake.bin)).reap_stale()
+    assert [c.split()[0] for c in fake.calls()] == ["info"]
+
+
+# --------------------------------------------------------------------------- #
+# "Observed" stays true after the outcome is recorded (real engine)
+# --------------------------------------------------------------------------- #
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_a_process_left_behind_cannot_attempt_egress_after_an_observed_outcome(substrate, admitted):
+    """The task command exits at once; a process it backgrounded tries direct
+    egress two seconds later. The outcome may claim "observed, no attempt"
+    only if that attempt can no longer happen."""
+    handle = admitted(sh("(sleep 2; wget -q -T 1 -O- http://1.1.1.1/) >/dev/null 2>&1 & exit 0"))
+    result = substrate.run(handle)
+    assert result.outcome == OUTCOME_COMPLETED, result
+    time.sleep(4)  # well past the moment the background process would have tried
+    status, _ = substrate._check(handle)
+    assert status == PROBE_OK
+    later = substrate._egress_attempts(handle)
+    assert result.egress_observed is True and result.egress_attempts == ()
+    assert later == ()  # it was stopped before it could try: the record missed nothing
+
+
+# --------------------------------------------------------------------------- #
+# Settling is pinned and bounded (scripted engine, no Docker)
+# --------------------------------------------------------------------------- #
+
+_KILL_ALL = "kill -KILL -1"
+
+
+def test_agent_processes_left_running_are_killed_and_an_unsettled_run_is_a_probe_breach(tmp_path):
+    """The final answer shows 4 tasks against a baseline of 2, and they survive the kill."""
+    fake = _answering(tmp_path, pids_current=4, **{"'exec '*": "exit 0"})
+    substrate = _run_substrate(fake)
+    result = substrate.run(_admitted_handle(substrate))
+    assert any(c.endswith(f"fa-sbx-x /bin/sh -c {_KILL_ALL}") and "--user 10001:10001" in c for c in fake.calls())
+    assert result.egress_observed is False  # never "observed" with agent processes alive
+    assert (result.outcome, result.limits_exceeded) == ("killed:probe", (LIMIT_PROBE,))  # not the exit code
+
+
+def test_a_sandbox_back_at_rest_is_observed_without_killing_anything(tmp_path):
+    fake = _answering(tmp_path, pids_current=2, **{"'exec '*": "exit 0"})
+    substrate = _run_substrate(fake)
+    result = substrate.run(_admitted_handle(substrate))
+    assert (result.outcome, result.egress_observed) == (OUTCOME_COMPLETED, True)
+    assert not any(_KILL_ALL in c for c in fake.calls())
+
+
+def test_settling_is_bounded_when_the_task_stalls_the_kill_exec(tmp_path):
+    """A task can SIGSTOP the kill exec's shell (it runs as the agent uid): the
+    exec then never returns, and settling must not wait the CLI's default timeout."""
+    fake = _answering(tmp_path, pids_current=4, **{
+        "'exec '*": f'case "$*" in *"{_KILL_ALL}"*) exec sleep 30 ;; esac; exit 0',
+    })
+    substrate = _run_substrate(fake, probe_timeout_s=0.5)
+    started = time.monotonic()
+    result = substrate.run(_admitted_handle(substrate))
+    assert time.monotonic() - started < 5  # ~3 x probe_timeout_s, not 30 s or 120 s
+    assert (result.outcome, result.egress_observed) == ("killed:probe", False)
+
+
+def test_a_signal_whose_cli_timed_out_after_delivery_still_counts(tmp_path):
+    """The second ``docker kill`` delivers its signal but its CLI hangs past the
+    timeout; the answer to it (probe 2) arrives late, and the third signal is
+    never answered. Probe 2 must not pass for the answer to signal 3."""
+    sent = tmp_path / "sent"
+    stamp = "2026-01-01T00:00:%02dZ"
+    probe = "".join(f'printf "{stamp} @@probe %s {line}\\n" $n $n; ' for line in _PROBE_LINES)
+    fake = ScriptedDocker(tmp_path, {
+        "'kill '*": f"echo x >> '{sent}'; [ $(wc -l < '{sent}') -eq 2 ] && exec sleep 30; exit 0",
+        # Probes answered: one per signal, but never more than two.
+        "'logs '*": f"k=$(cat '{sent}' 2>/dev/null | wc -l); [ $k -gt 2 ] && k=2; n=1; "
+                    f"while [ $n -le $k ]; do {probe}printf '{stamp} @@end %s\\n' $n $n; n=$((n+1)); done",
+        "'container inspect'": """echo '{"Status": "running", "Running": true}'""",
+    })
+    substrate = DockerSubstrate(docker_bin=str(fake.bin), probe_timeout_s=0.5)
+    handle = _handle()
+    got = [substrate._probe(handle)[:2] for _ in range(3)]
+    assert got == [(PROBE_OK, 1), (PROBE_MISSED, None), (PROBE_MISSED, None)]
+    assert substrate._sent[handle.ref] == 3
+
+
+# --------------------------------------------------------------------------- #
+# The probe channel and a stalled settle on the real engine
+# --------------------------------------------------------------------------- #
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+@pytest.mark.docker
+def test_req2_the_task_cannot_write_into_the_supervisors_probe_channel(substrate, admitted):
+    """The probe channel is PID 1's stdout/stderr. The agent uid may not open them
+    (another uid, no CAP_SYS_PTRACE), so it cannot forge a probe or its end."""
+    handle = admitted(sh('for fd in 1 2; do echo "@@end 999" > /proc/1/fd/$fd; echo "rc=$?"; done'))
+    result = substrate.run(handle)
+    assert result.stdout.split() == ["rc=1", "rc=1"], result  # both writes refused
+    assert len(re.findall(r"/proc/1/fd/[12]: (Permission denied|Operation not permitted)", result.stderr)) == 2
+    assert "@@end 999" not in docker_cli("logs", handle.ref).stdout + docker_cli("logs", handle.ref).stderr
+    assert result.outcome == OUTCOME_COMPLETED, result  # and probing was never thrown off
+
+
+@pytest.mark.docker
+def test_a_backgrounded_fork_bomb_at_the_pids_limit_ends_the_run_within_its_bound(substrate, admitted):
+    """The command exits at once, leaving a fork bomb that keeps the pids limit
+    full -- so the kill exec may find no free pid. The run must still end within
+    the settle bound and never record "completed, observed"."""
+    bounded = DockerSubstrate(image=TEST_IMAGE, probe_timeout_s=2)
+    handle = bounded.admit(sh("(while :; do sleep 60 & done) >/dev/null 2>&1 & exit 0", pids=16, timeout_s=60))
+    try:
+        result = bounded.run(handle)
+        assert result.duration_s < 20, result  # final probe + ~3 x probe_timeout_s, not the 60 s budget
+        assert result.killed, result  # pids (the bomb hit the limit) and/or probe (unsettled)
+        if result.egress_observed:
+            # Only possible if the kill went through: a fresh probe must find the
+            # sandbox at rest (the supervisor and its sleep), the bomb gone.
+            status, _ = bounded._check(handle)
+            assert status == PROBE_OK
+            assert bounded._last_answer[handle.ref]["pids.current"]["current"] <= 2
+    finally:
+        bounded.teardown(handle)
+    assert_gone(substrate, handle.task_id)

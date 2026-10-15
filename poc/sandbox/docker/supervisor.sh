@@ -2,11 +2,14 @@
 # which differs from the agent's uid, so the agent (no CAP_KILL) cannot signal it.
 #
 # $1 = self-destruct deadline in seconds. If the runner disappears, the sandbox
-# still exits (and `--rm` removes it) once the deadline sleep ends.
+# still exits once the deadline sleep ends (the stopped container is removed by
+# the next substrate's start-up reaper; see adapter.py ``reap_stale``).
 #
 # On SIGUSR1 it prints the sandbox's own cgroup v2 counters to the container log,
 # framed by a sequence number. The report uses shell builtins only (no fork), so
-# it still works when the agent has exhausted the pids limit.
+# it still works when the agent has exhausted the pids limit. pids.current is
+# the number of tasks in the sandbox: at rest, only the supervisor and its
+# deadline sleep, so anything above that is an agent process still alive.
 #
 # The same report carries the egress observations (R-EGRESS-GATEWAY), read from
 # the sandbox's own network namespace: no-route and datagram counters from
@@ -20,6 +23,9 @@ report() {
       while read -r k v; do echo "@@probe $n $f $k $v"; done < "/sys/fs/cgroup/$f"
     fi
   done
+  if [ -r /sys/fs/cgroup/pids.current ]; then
+    read -r v < /sys/fs/cgroup/pids.current && echo "@@probe $n pids.current current $v"
+  fi
   if [ -r /proc/net/snmp ]; then
     # Lines come in pairs per protocol: a header of names, then the values.
     while read -r proto names && read -r _ values; do

@@ -18,6 +18,7 @@ rather than skip, when no daemon is reachable.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import subprocess
@@ -26,15 +27,18 @@ from pathlib import Path
 
 import pytest
 
-from poc.evidence import EvidenceWriter, read_chain, reconcile_file
+from poc.evidence import EvidenceWriter, read_chain, read_records, reconcile_file
 from poc.evidence.reconcile import reconcile
 from poc.sandbox import (
     EGRESS_NO_ROUTE,
     EGRESS_NOT_GATEWAY,
     EGRESS_NOT_GATEWAY_PROTOCOL,
+    EGRESS_NOT_OBSERVED,
+    LAST_PROBE_SEQ,
     OUTCOME_COMPLETED,
     OUTCOME_FAILED,
     TARGET_OFF_NETWORK,
+    TARGET_ON_NETWORK_MORE,
     TARGET_UDP,
     EgressAttempt,
     Limits,
@@ -57,15 +61,18 @@ from poc.sandbox.docker import (
     DockerSubstrate,
     GatewayBinding,
     GatewayRoute,
+    network_name,
+)
+from poc.sandbox.docker.adapter import PROBE_MISSED, build_run_args, parse_probe
+from poc.sandbox.docker.network import (
+    MAX_NEIGHBOUR_TARGETS,
     build_network_create_args,
-    build_run_args,
     egress_attempts,
     merge_probe,
-    network_name,
-    parse_probe,
+    probe_complete,
     resolve_network_mode,
+    subnet_gateway_addresses,
 )
-from poc.sandbox.docker.network import probe_complete
 
 ACTOR = "user:egress-test"
 AGENT = "agent-misbehaving"
@@ -306,10 +313,41 @@ def test_req3_admission_requires_a_bridge_network_with_host_address_inhibited(mo
     }
     monkeypatch.setattr(substrate, "_inspect_json", lambda kind, ref: objects[(kind, ref)])
     if problem is None:
-        substrate._verify_network(net, sandbox_id, gateway_id)
+        assert substrate._verify_network(net, sandbox_id, gateway_id) == {"172.30.0.1"}  # always recorded individually
     else:
         with pytest.raises(SandboxError, match=problem):
             substrate._verify_network(net, sandbox_id, gateway_id)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.parametrize(
+    ("overrides", "sandbox_networks", "problem"),
+    [
+        ({"Internal": False}, None, "not internal"),
+        ({"Internal": None}, None, "not internal"),
+        ({"Internal": "true"}, None, "not internal"),  # a string is not the flag
+        ({"EnableIPv6": True}, None, "IPv6 enabled"),
+        ({"IPAM": {"Config": [{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.1"}]}}, None, "host holds an address"),
+        ({"Containers": {"sbx-id": {}, "gw-id": {}, "intruder": {}}}, None, "3 members"),
+        ({"Containers": {"sbx-id": {}}}, None, "1 members"),
+        ({"Containers": None}, None, "0 members"),
+        ({}, ("NET", "bridge"), "sandbox attached to"),
+        ({}, (), "sandbox attached to"),
+    ],
+    ids=["external", "internal-null", "internal-string", "ipv6", "host-gateway", "extra-member", "gateway-missing",
+         "no-members", "sandbox-also-on-bridge", "sandbox-on-nothing"],
+)
+def test_req3_admission_rejects_every_other_nonconformant_task_network(monkeypatch, overrides, sandbox_networks, problem):
+    substrate = DockerSubstrate(gateway=ROUTE)
+    net, sandbox_id, gateway_id = network_name(TaskIdentity.issue().task_id), "sbx-id", "gw-id"
+    attached = (net,) if sandbox_networks is None else tuple(net if n == "NET" else n for n in sandbox_networks)
+    objects = {
+        ("network", net): _task_network(net, (sandbox_id, gateway_id), **overrides),
+        ("container", sandbox_id): {"NetworkSettings": {"Networks": {n: {} for n in attached}}},
+    }
+    monkeypatch.setattr(substrate, "_inspect_json", lambda kind, ref: objects[(kind, ref)])
+    with pytest.raises(SandboxError, match=problem):
+        substrate._verify_network(net, sandbox_id, gateway_id)
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
@@ -407,6 +445,39 @@ def test_req3_egress_attempts_are_deltas_and_exclude_the_gateway():
     assert [a.reason for a in none_mode] == [EGRESS_NO_ROUTE]
 
 
+def test_req3_per_address_records_are_capped_and_the_rest_aggregated():
+    gateway_ip = "10.0.0.1"
+    scanned = [f"10.0.{i // 250}.{i % 250 + 2}" for i in range(1000)]  # an address scan
+    attempts = egress_attempts(_counters(), _counters(neigh=(gateway_ip, *scanned)), gateway_ip)
+    per_address = [a for a in attempts if a.target != TARGET_ON_NETWORK_MORE]
+    (more,) = [a for a in attempts if a.target == TARGET_ON_NETWORK_MORE]
+    assert len(per_address) == MAX_NEIGHBOUR_TARGETS == 16
+    assert [a.target for a in per_address] == scanned[:16]  # numeric address order, first ones kept
+    assert (more.reason, more.count, more.observed_by) == (EGRESS_NOT_GATEWAY, 1000 - 16, "kernel:neighbour-table")
+    # At or under the cap, every address keeps its own record and nothing is aggregated.
+    exact = egress_attempts(_counters(), _counters(neigh=scanned[:16]), gateway_ip)
+    assert [a.target for a in exact] == scanned[:16]
+
+
+def test_req3_the_subnet_gateway_address_is_always_recorded_on_its_own():
+    """Where a host bridge address would sit is never hidden in the aggregate."""
+    gateway_ip, host_side = "10.0.0.1", "10.0.3.251"  # the last scanned address: far past the first 16
+    scanned = [f"10.0.{i // 250}.{i % 250 + 2}" for i in range(1000)]
+    assert host_side in scanned
+    attempts = egress_attempts(_counters(), _counters(neigh=scanned), gateway_ip, frozenset({host_side}))
+    targets = [a.target for a in attempts]
+    assert targets[0] == host_side and targets.count(host_side) == 1
+    assert len([t for t in targets if t != TARGET_ON_NETWORK_MORE]) == MAX_NEIGHBOUR_TARGETS + 1
+    (more,) = [a for a in attempts if a.target == TARGET_ON_NETWORK_MORE]
+    assert more.count == 1000 - 1 - MAX_NEIGHBOUR_TARGETS
+    assert subnet_gateway_addresses({"IPAM": {"Config": [{"Subnet": "172.30.0.0/24"}]}}) == {"172.30.0.1"}
+    assert subnet_gateway_addresses({"IPAM": {"Config": [{"Subnet": "172.30.0.0/24", "Gateway": "172.30.0.9"}]}}) == {
+        "172.30.0.9"
+    }
+    assert subnet_gateway_addresses({"IPAM": {"Config": [{"Subnet": "fd00::/64"}, "junk"]}}) == frozenset()
+    assert subnet_gateway_addresses({}) == frozenset()
+
+
 def test_req3_neighbour_entries_survive_kernel_garbage_collection():
     first = merge_probe(None, _counters(neigh=("10.0.0.7",)))
     second = merge_probe(first, _counters(no_route=1))  # entry gone from the kernel table
@@ -496,7 +567,8 @@ def test_req3_runner_closes_the_chain_when_the_substrate_raises(log):
     (task_id,) = stub.torn_down
     chain = read_chain(log, task_id)
     assert [r.event for r in chain] == ["admission", "outcome"]
-    assert chain[-1].detail == {"status": "error"}
+    # Not observed to its end, even though this substrate reports no observation.
+    assert chain[-1].detail == {"status": "error", EGRESS_NOT_OBSERVED: True, LAST_PROBE_SEQ: None}
     assert reconcile([(None, r) for r in chain]) == []
 
 
@@ -652,11 +724,13 @@ def test_req3_the_only_route_is_the_gateway_subnet(runner):
     assert next_hop == "00000000"  # directly connected, no router
     # IPv6: loopback only.
     assert [line.split()[-1] for line in inet6.splitlines() if line.strip()] == ["lo"]
-    # The gateway sits on that one subnet.
+    # The gateway sits on that one subnet, whatever prefix the daemon's address pool hands out.
     gw_ip = rest.split()[0]
-    own = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/(\d+)", rest)
-    assert own and own.group(2) == "16"
-    assert gw_ip.split(".")[:2] == own.group(1).split(".")[:2]
+    own = re.search(r"inet ([0-9.]+/[0-9]+)", rest)
+    assert own, rest
+    subnet = ipaddress.IPv4Interface(own.group(1)).network
+    assert ipaddress.IPv4Address(gw_ip) in subnet
+    assert int(entries[0][1], 16) == int.from_bytes(subnet.network_address.packed, "little")  # the route is that subnet
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
@@ -729,3 +803,121 @@ def test_req3_admission_fails_closed_when_the_gateway_is_missing(docker_image):
         substrate.admit(sh("true"))
     after = set(docker_cli("network", "ls", "--quiet", "--filter", f"label={NETWORK_LABEL}=1").stdout.split())
     assert after <= before  # the half-made task network was removed
+
+
+# --------------------------------------------------------------------------- #
+# Scenario: Unobserved egress is distinguishable from zero attempts (WI#15)
+# --------------------------------------------------------------------------- #
+
+
+class _FinalProbe(DockerSubstrate):
+    """Probes after the admission baseline are missing or incomplete, on demand.
+
+    ``missing``: no probe is answered at all. ``incomplete``: every answer
+    arrives, but its egress (snmp) lines are lost from the log -- as if cut by
+    log rotation -- so nothing after the baseline carries the egress counters.
+    """
+
+    def __init__(self, mode: str, **kwargs) -> None:
+        super().__init__(probe_timeout_s=1, **kwargs)
+        self.mode = mode
+
+    def _probe(self, handle):
+        if self.mode == "missing" and handle.ref in self._egress_baseline:
+            return PROBE_MISSED, None, None
+        return super()._probe(handle)
+
+    def _logs(self, ref, since=None):
+        entries = super()._logs(ref, since)
+        if self.mode != "incomplete" or ref not in self._egress_baseline or entries is None:
+            return entries
+        return [(ts, line) for ts, line in entries if " snmp" not in line]
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.docker
+@pytest.mark.parametrize(
+    ("final_probe", "attempt"),
+    [("complete", False), ("complete", True), ("missing", True), ("incomplete", True)],
+    ids=["observed-none", "observed-attempt", "missing", "incomplete"],
+)
+def test_req3_unobserved_egress_is_distinguishable_from_zero_attempts(gateway, log, final_probe, attempt):
+    substrate = _FinalProbe(final_probe, image=TEST_IMAGE, gateway=gateway)
+    runner = SandboxRunner(substrate, EvidenceWriter(log), actor=ACTOR, agent=AGENT)
+    result = runner.run_task(sh(f"{WGET} http://1.1.1.1/ || true" if attempt else "true"))
+    # Without a complete final answer the sandbox cannot be shown at rest: never
+    # a plain completion (killed:probe), always with the marker below.
+    assert result.outcome == (OUTCOME_COMPLETED if final_probe == "complete" else "killed:probe"), result
+    chain = read_chain(log, result.task_id)
+    outcome = chain[-1].detail
+    denials = [(r.target, r.reason) for r in egress_records(log, result.task_id)]
+    if final_probe == "complete":
+        assert result.egress_observed is True
+        assert EGRESS_NOT_OBSERVED not in outcome and LAST_PROBE_SEQ not in outcome  # carries neither
+        # Observed: the record is the whole truth -- the attempt if there was one, nothing otherwise.
+        assert denials == ([(TARGET_OFF_NETWORK, EGRESS_NO_ROUTE)] if attempt else [])
+    else:
+        # The attempt happened, but no complete probe after the baseline saw it:
+        # the record cannot list it, and says so instead of reading as "no attempt".
+        assert result.egress_observed is False and denials == []
+        assert outcome[EGRESS_NOT_OBSERVED] is True
+        assert outcome[LAST_PROBE_SEQ] == result.last_probe_seq == 1  # only the admission baseline was complete
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
+    assert_gone(result.task_id)
+
+
+class _FailsMidRun(DockerSubstrate):
+    """``run`` raises at the second probe, after the first one saw the task's attempt."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.checks = 0
+
+    def _check(self, handle):
+        self.checks += 1
+        if self.checks == 2:
+            raise SandboxError("docker kill timed out")
+        return super()._check(handle)
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.docker
+def test_req3_attempts_seen_before_the_run_raised_are_still_recorded(docker_image, log):
+    substrate = _FailsMidRun(image=TEST_IMAGE, poll_interval_s=1.0)
+    runner = SandboxRunner(substrate, EvidenceWriter(log), actor=ACTOR, agent=AGENT)
+    before = set(docker_cli("ps", "--all", "--quiet", "--filter", "label=fa.sandbox=1").stdout.split())
+    with pytest.raises(SandboxError, match="docker kill timed out"):
+        runner.run_task(sh("wget -q -T 1 -O- http://1.1.1.1/; sleep 60"))
+    (task_id,) = {r.task_id for r in read_records(log)}
+    chain = read_chain(log, task_id)
+    assert [(r.event, r.reason) for r in chain] == [
+        ("admission", None), ("egress_attempt", EGRESS_NO_ROUTE), ("outcome", None)
+    ]
+    assert chain[-1].detail == {"status": "error", "egress_attempts": 1, EGRESS_NOT_OBSERVED: True, LAST_PROBE_SEQ: 2}
+    assert reconcile_file(log, expected_task_ids=[task_id]) == []
+    assert task_containers(task_id) == []
+    assert set(docker_cli("ps", "--all", "--quiet", "--filter", "label=fa.sandbox=1").stdout.split()) <= before
+
+
+@pytest.mark.docker
+def test_reap_stale_removes_a_crashed_runners_stopped_sandbox_and_task_network(gateway):
+    crashed = DockerSubstrate(image=TEST_IMAGE, gateway=gateway)
+    handle = crashed.admit(sh("true"))  # the runner then dies: no run, no teardown
+    assert docker_cli("kill", handle.ref).returncode == 0  # its supervisor ends; the record stays (no --rm)
+    assert task_containers(handle.task_id) and task_networks(handle.task_id)
+    live = DockerSubstrate(image=TEST_IMAGE, gateway=gateway)
+    running = live.admit(sh("true"))  # a live sandbox is never reaped
+    try:
+        crashed_id = docker_inspect("container", handle.ref)["Id"]
+        # Scoped to this test's two tasks: a shared daemon's other resources are never touched.
+        containers, networks = live.reap_stale(min_age_s=0, task_ids={handle.task_id, running.task_id})
+        assert (containers, networks) == ([crashed_id], [network_name(handle.task_id)])
+        assert_gone(handle.task_id)
+        assert task_containers(running.task_id) and task_networks(running.task_id)  # running: never reaped
+        gw_networks = docker_inspect("container", gateway.container)["NetworkSettings"]["Networks"]
+        assert network_name(handle.task_id) not in gw_networks  # the gateway was detached first
+    finally:
+        live.teardown(running)
+    assert_gone(running.task_id)

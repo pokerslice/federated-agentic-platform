@@ -27,7 +27,12 @@ the counters. ``egress_attempts`` turns a baseline and the latest probe into
   IPs, any IPv6 address). The kernel counts them but keeps no address, so the
   target is ``off-network``.
 * the neighbour (ARP) table: any on-network address other than the gateway the
-  sandbox tried to reach, by address.
+  sandbox tried to reach, by address -- one record per address for the first
+  MAX_NEIGHBOUR_TARGETS (in address order), then one aggregate record
+  (target ``on-network:more``) whose count is the number of further addresses,
+  so an address scan cannot turn into an unbounded run of evidence writes.
+  *Priority* addresses -- the task subnet's gateway address, where a host
+  bridge address would sit -- always get their own record, cap or not.
 * ``Udp.OutDatagrams`` + ``Udp6.OutDatagrams`` (gateway mode only): the gateway
   route is TCP and its name is pinned, so every datagram is traffic outside it
   -- in practice a name lookup for some other host via the platform resolver,
@@ -47,6 +52,7 @@ from ..substrate import (
     EGRESS_NOT_GATEWAY,
     EGRESS_NOT_GATEWAY_PROTOCOL,
     TARGET_OFF_NETWORK,
+    TARGET_ON_NETWORK_MORE,
     TARGET_UDP,
     EgressAttempt,
 )
@@ -64,7 +70,11 @@ INHIBIT_IPV4_OPTION = "com.docker.network.bridge.inhibit_ipv4"
 _HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _CONTAINER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
+# One probe's counters, ``{group: {key: value}}`` (the adapter's type as well).
 Counters = Mapping[str, Mapping[str, int]]
+
+# Per-address egress records kept per run; further addresses are aggregated.
+MAX_NEIGHBOUR_TARGETS = 16
 
 # Probe counter groups the supervisor emits (see supervisor.sh).
 NEIGH = "neigh"
@@ -181,12 +191,40 @@ def merge_probe(accumulated: Counters | None, probe: Counters) -> dict[str, dict
     return merged
 
 
+def _address_order(ip: str) -> tuple[int, int | str]:
+    """Numeric order for IPv4 addresses, anything unparsable after them."""
+    try:
+        return (0, int(ipaddress.IPv4Address(ip)))
+    except ValueError:
+        return (1, ip)
+
+
+def subnet_gateway_addresses(network_info: Mapping) -> frozenset[str]:
+    """The address a host would hold on each IPv4 subnet of a ``docker network
+    inspect`` result: the IPAM ``Gateway`` if set, else the subnet's first host (pure)."""
+    found = set()
+    for config in (network_info.get("IPAM") or {}).get("Config") or []:
+        if not isinstance(config, Mapping):
+            continue
+        try:
+            if config.get("Gateway"):
+                found.add(str(ipaddress.IPv4Address(config["Gateway"])))
+            elif config.get("Subnet"):
+                found.add(str(next(ipaddress.IPv4Network(config["Subnet"]).hosts())))
+        except (ValueError, StopIteration):
+            continue
+    return frozenset(found)
+
+
 def egress_attempts(
     baseline: Counters,
     latest: Counters,
     gateway_ip: str | None,
+    priority: frozenset[str] = frozenset(),
 ) -> tuple[EgressAttempt, ...]:
-    """Blocked egress attempts between two probes (pure; unit-tested)."""
+    """Blocked egress attempts between two probes (pure; unit-tested).
+
+    Addresses in ``priority`` always get their own record; the cap applies to the rest."""
     attempts: list[EgressAttempt] = []
 
     no_route = _delta(baseline, latest, _NO_ROUTE)
@@ -201,9 +239,21 @@ def egress_attempts(
         )
 
     before = set(baseline.get(NEIGH, {}))
-    for ip in sorted(set(latest.get(NEIGH, {})) - before - {gateway_ip}):
+    reached = sorted(set(latest.get(NEIGH, {})) - before - {gateway_ip}, key=_address_order)
+    first = [ip for ip in reached if ip in priority]
+    reached = [ip for ip in reached if ip not in priority]
+    for ip in first + reached[:MAX_NEIGHBOUR_TARGETS]:
         attempts.append(
             EgressAttempt(target=ip, reason=EGRESS_NOT_GATEWAY, count=None, observed_by="kernel:neighbour-table")
+        )
+    if len(reached) > MAX_NEIGHBOUR_TARGETS:
+        attempts.append(
+            EgressAttempt(
+                target=TARGET_ON_NETWORK_MORE,
+                reason=EGRESS_NOT_GATEWAY,
+                count=len(reached) - MAX_NEIGHBOUR_TARGETS,
+                observed_by="kernel:neighbour-table",
+            )
         )
 
     if gateway_ip is not None:
@@ -221,8 +271,10 @@ def egress_attempts(
 
 
 __all__ = [
+    "Counters",
     "DEFAULT_GATEWAY_ALIAS",
     "INHIBIT_IPV4_OPTION",
+    "MAX_NEIGHBOUR_TARGETS",
     "NETWORK_GATEWAY",
     "NETWORK_LABEL",
     "NETWORK_MODES",
@@ -236,4 +288,5 @@ __all__ = [
     "network_name",
     "probe_complete",
     "resolve_network_mode",
+    "subnet_gateway_addresses",
 ]

@@ -1,24 +1,23 @@
-"""Docker sandbox substrate (dev/test; what pytest runs against)."""
+"""Docker sandbox substrate (dev/test; what pytest runs against).
+
+The package exports the substrate and the names a caller configures or matches
+on. Pure helpers (argv builders, probe parsing, egress derivation, the bounded
+reader) stay in ``adapter`` and ``network`` and are imported from there.
+"""
 
 from .adapter import (
     ADMISSION_TIMEOUT_S,
     AGENT_UID,
+    MAX_MISSED_PROBES,
     MIN_ENGINE_VERSION,
     OUTPUT_LIMIT_BYTES,
+    REAP_AFTER_S,
     SANDBOX_LABEL,
     SUPERVISOR_SHELL,
     SUPERVISOR_UID,
     TASK_ID_LABEL,
     WORKDIR,
-    BoundedReader,
     DockerSubstrate,
-    breaches,
-    build_exec_args,
-    build_run_args,
-    container_name,
-    engine_version_problem,
-    image_config_problem,
-    parse_probe,
 )
 from .network import (
     INHIBIT_IPV4_OPTION,
@@ -27,41 +26,27 @@ from .network import (
     NETWORK_NONE,
     GatewayBinding,
     GatewayRoute,
-    build_network_create_args,
-    egress_attempts,
-    merge_probe,
     network_name,
-    resolve_network_mode,
 )
 
 __all__ = [
     "ADMISSION_TIMEOUT_S",
     "AGENT_UID",
     "INHIBIT_IPV4_OPTION",
+    "MAX_MISSED_PROBES",
     "MIN_ENGINE_VERSION",
     "NETWORK_GATEWAY",
     "NETWORK_LABEL",
     "NETWORK_NONE",
     "OUTPUT_LIMIT_BYTES",
+    "REAP_AFTER_S",
     "SANDBOX_LABEL",
     "SUPERVISOR_SHELL",
     "SUPERVISOR_UID",
     "TASK_ID_LABEL",
     "WORKDIR",
-    "BoundedReader",
     "DockerSubstrate",
     "GatewayBinding",
     "GatewayRoute",
-    "breaches",
-    "build_exec_args",
-    "build_network_create_args",
-    "build_run_args",
-    "container_name",
-    "egress_attempts",
-    "engine_version_problem",
-    "image_config_problem",
-    "merge_probe",
     "network_name",
-    "parse_probe",
-    "resolve_network_mode",
 ]

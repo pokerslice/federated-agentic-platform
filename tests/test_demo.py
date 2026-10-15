@@ -705,7 +705,9 @@ def test_the_gateway_stops_before_the_error_outcome_when_the_run_raises(tmp_path
     # The fake gateway asserts, when stopped, that no outcome is recorded yet.
     assert calls == [f"admit {tid}", f"serve {tid}", f"run {tid}", f"stop {tid}", f"stop {tid}", f"teardown {tid}"]
     chain = read_records(log)
-    assert [r.event for r in chain] == ["admission", "outcome"] and chain[-1].detail == {"status": "error"}
+    assert [r.event for r in chain] == ["admission", "outcome"]
+    # The run did not finish: never "observed, no attempt" (the stub reports no observation).
+    assert chain[-1].detail == {"status": "error", "egress_not_observed": True, "last_probe_seq": None}
 
 
 def test_a_failed_gateway_stop_keeps_the_result_and_fails_the_task_with_a_reason(tmp_path):
