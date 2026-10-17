@@ -5,7 +5,9 @@
 #                              Read-only; creates nothing.
 #   infra/deploy.sh --apply    the same what-if, then `az deployment sub create
 #                              --confirm-with-what-if`, which asks for an
-#                              interactive y/N before anything is created.
+#                              interactive y/N before anything is created, then a
+#                              read-only `az deployment sub list` to report whether
+#                              the deployment was recorded (a declined prompt is not).
 #
 #   LF_POC_GATEWAY_STATIC_IP=<ip>  second deployment pass (WI#24): the gateway
 #                              environment's static IP (the containerAppsEnvironmentStaticIp
@@ -19,7 +21,8 @@
 # ----
 # Only a human operator runs this. Agents and CI never run it (docs/poc-design.md,
 # "Azure runtime"). It needs an active `az login` session with rights to create a
-# resource group and role assignments in the target subscription. It never runs
+# resource group and role assignments in the target subscription, and (WI#16) to create
+# a flow log under the existing Network Watcher in NetworkWatcherRG. It never runs
 # `az account set`: every call passes --subscription, so your CLI default is not
 # changed.
 #
@@ -33,8 +36,12 @@
 # address is only known after the first pass). main.bicep rejects an address outside the
 # gateway subnet on its own as well.
 #
-# Teardown (deletes everything, including both ACA-managed infrastructure RGs):
+# Teardown (deletes everything, including both ACA-managed infrastructure RGs). The VNet
+# flow log (WI#16) lives under the subscription's Network Watcher in NetworkWatcherRG, so
+# the group delete does not remove it; delete it explicitly:
 #   az group delete -n rg-lf-agent-poc --subscription development-platfrom-st
+#   az network watcher flow-log delete --location swedencentral --name fl-lf-aca-sandbox \
+#     --subscription development-platfrom-st
 set -euo pipefail
 
 SUBSCRIPTION="${LF_POC_SUBSCRIPTION:-development-platfrom-st}"
@@ -180,13 +187,49 @@ if [[ "$APPLY" -ne 1 ]]; then
   exit 0
 fi
 
+teardown_hint() {
+  echo "Teardown: az group delete -n $RESOURCE_GROUP --subscription $SUBSCRIPTION"
+  echo "     and: az network watcher flow-log delete --location $LOCATION --name fl-lf-aca-sandbox --subscription $SUBSCRIPTION"
+}
+
 echo "== deploy (confirm the what-if above to proceed)"
-az deployment sub create \
+# A failed deployment can leave resources running, Azure Firewall Basic among them (about
+# USD 290 a month): fix and deploy again, or tear down (WI#16).
+if ! az deployment sub create \
   --subscription "$SUBSCRIPTION" \
   --location "$LOCATION" \
   --name "$DEPLOYMENT_NAME" \
   --template-file "$TEMPLATE" \
   ${PARAMS[@]+"${PARAMS[@]}"} \
-  --confirm-with-what-if
+  --confirm-with-what-if; then
+  echo "deploy.sh: deployment failed or was aborted; it may have created resources that keep" \
+    "running and billing (Azure Firewall Basic is about USD 290 a month). Check, then fix and" \
+    "deploy again, or tear down:" >&2
+  teardown_hint >&2
+  exit 1
+fi
 
-echo "deployed. Teardown: az group delete -n $RESOURCE_GROUP --subscription $SUBSCRIPTION"
+# A declined --confirm-with-what-if prompt also exits 0, so the outcome is read back
+# (read-only) from the deployment record rather than assumed: a declined prompt leaves no
+# record of this deployment name (unique to the second), so the answer is its state or empty.
+# Decided from that structured answer only, never from az's text output.
+if ! STATE="$(az deployment sub list --subscription "$SUBSCRIPTION" \
+  --query "[?name=='$DEPLOYMENT_NAME'].properties.provisioningState" -o tsv)"; then
+  echo "deploy.sh: could not read back deployment $DEPLOYMENT_NAME. If you declined the prompt," \
+    "nothing was created; otherwise check it in the portal and tear down if needed:" >&2
+  teardown_hint >&2
+  exit 1
+fi
+case "$STATE" in
+  "") echo "no deployment $DEPLOYMENT_NAME was recorded: the prompt was declined, nothing was created." ;;
+  Succeeded)
+    echo "deployed ($DEPLOYMENT_NAME: Succeeded)."
+    teardown_hint
+    ;;
+  *)
+    echo "deploy.sh: deployment $DEPLOYMENT_NAME reports state '$STATE'; it may have created" \
+      "resources that keep running and billing. Check, then fix and deploy again, or tear down:" >&2
+    teardown_hint >&2
+    exit 1
+    ;;
+esac

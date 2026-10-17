@@ -18,6 +18,16 @@ gateway NSG keeps the tenant-wide ACA platform tags, and the image tags stay ope
 task code, so the NSGs alone do NOT give the gateway-only property (docs/poc-design.md,
 "Azure runtime", residual risks; the operator chose Azure Firewall, WI#16).
 
+WI#16 adds the second egress layer and pins it here: Azure Firewall Basic with per-subnet
+application rules and a final deny-all (its two public IPs are the only ones), a route table
+per ACA subnet (0.0.0.0/0 to the firewall, /32 VnetLocal routes keeping the registry
+endpoints direct), the VNet's DNS resolver policy (`.` Block from the first deploy, an exact
+allowlist under the parent rule), a VNet flow log on the sandbox subnet (in the
+subscription's existing Network Watcher, the one deployment outside the PoC resource group)
+with its storage account, two more capped workspaces (the egress evidence and the sandbox
+console logs; all three workspaces carry a daily-cap alert), and the probe
+job (the only job definition, digest-pinned, no identity).
+
 Plain tests compile every template with Bicep (the standalone ``bicep`` CLI if it
 is present, otherwise ``az bicep``) and check the compiled ARM JSON. Every security
 property is asserted on the WHOLE compiled tree that main.bicep deploys (main plus
@@ -39,6 +49,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import ipaddress
 import json
 import os
@@ -76,18 +87,41 @@ PULL_IDENTITY_NAMES = {"id-lf-sandbox-pull", "id-lf-gateway"}
 # private endpoint or DNS zone, ...). `existing` references are pinned separately.
 EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Resources/resourceGroups": 1,
-    "Microsoft.Resources/deployments": 7,
-    "Microsoft.OperationalInsights/workspaces": 1,
-    # One per subnet (WI#24): gateway, sandbox, private endpoints.
+    "Microsoft.Resources/deployments": 14,
+    # The gateway environment's workspace and (WI#16) two more capped ones, the bypass evidence
+    # (firewall and DNS logs) and the sandbox environment's console/system logs, each with its
+    # daily-cap alert (one logAnalytics.bicep per workspace).
+    "Microsoft.OperationalInsights/workspaces": 3,
+    "Microsoft.Insights/scheduledQueryRules": 3,
+    # One per non-firewall subnet (WI#24): gateway, sandbox, private endpoints.
     "Microsoft.Network/networkSecurityGroups": 3,
     "Microsoft.Network/virtualNetworks": 1,
+    # WI#16: one route table per ACA subnet.
+    "Microsoft.Network/routeTables": 2,
+    # WI#16: Azure Firewall Basic, its policy and two rule collection groups, and its two public
+    # IPs (data plane and management), the only public IPs in the tree.
+    "Microsoft.Network/azureFirewalls": 1,
+    "Microsoft.Network/firewallPolicies": 1,
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 2,
+    "Microsoft.Network/publicIPAddresses": 2,
+    # WI#16: the VNet's DNS resolver policy with its three domain lists and rules and one VNet link.
+    "Microsoft.Network/dnsResolverPolicies": 1,
+    "Microsoft.Network/dnsResolverDomainLists": 3,
+    "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules": 3,
+    "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks": 1,
+    # WI#16: the sandbox subnet's flow log (a child of the existing Network Watcher) and its storage.
+    "Microsoft.Network/networkWatchers/flowLogs": 1,
+    "Microsoft.Storage/storageAccounts": 1,
+    # WI#16: the probe job, the only job definition.
+    "Microsoft.App/jobs": 1,
     "Microsoft.ManagedIdentity/userAssignedIdentities": 2,
     # The gateway registry (WI#17) and the anonymous-pull sandbox registry (WI#24).
     "Microsoft.ContainerRegistry/registries": 2,
     "Microsoft.Authorization/roleAssignments": 1,  # one copy loop over the two pull identities
-    # The gateway environment and the sandbox environment (WI#24), each with its diagnostic setting.
+    # The gateway environment and the sandbox environment (WI#24), each with its diagnostic
+    # setting; WI#16 adds the firewall's and the DNS policy's.
     "Microsoft.App/managedEnvironments": 2,
-    "Microsoft.Insights/diagnosticSettings": 2,
+    "Microsoft.Insights/diagnosticSettings": 4,
     # Each registry's private link, declared with the registries in acr.bicep.
     "Microsoft.Network/privateEndpoints": 2,
     "Microsoft.Network/privateEndpoints/privateDnsZoneGroups": 2,
@@ -97,7 +131,10 @@ EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Network/privateDnsZones/virtualNetworkLinks": 2,
     "Microsoft.Network/privateDnsZones/A": 1,
 }
-EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 1}
+# `existing` references: the AcrPull identity lookup, the subscription's Network Watcher (the flow
+# log's parent) and the DNS policy the gateway DNS module adds its rule to (WI#16).
+EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 1, "Microsoft.Network/networkWatchers": 1,
+                          "Microsoft.Network/dnsResolverPolicies": 1}
 # apiVersion of every declaration (and `existing` reference) in the tree. A different version
 # is a different resource schema (new properties, changed defaults), so it is reviewed, not
 # inherited. `deployments` is the version Bicep emits for modules (a Bicep upgrade may move it).
@@ -121,21 +158,41 @@ EXPECTED_API_VERSIONS = {
     "Microsoft.Network/privateDnsZones": "2024-06-01",
     "Microsoft.Network/privateDnsZones/virtualNetworkLinks": "2024-06-01",
     "Microsoft.Network/privateDnsZones/A": "2024-06-01",
+    # WI#16. DNS resolver policy: 2025-05-01 is its first GA version (2023-07-01-preview before).
+    "Microsoft.Insights/scheduledQueryRules": "2023-12-01",
+    "Microsoft.Network/routeTables": "2024-05-01",
+    "Microsoft.Network/azureFirewalls": "2024-05-01",
+    "Microsoft.Network/firewallPolicies": "2024-05-01",
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": "2024-05-01",
+    "Microsoft.Network/publicIPAddresses": "2024-05-01",
+    "Microsoft.Network/dnsResolverPolicies": "2025-05-01",
+    "Microsoft.Network/dnsResolverDomainLists": "2025-05-01",
+    "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules": "2025-05-01",
+    "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks": "2025-05-01",
+    "Microsoft.Network/networkWatchers": "2024-05-01",
+    "Microsoft.Network/networkWatchers/flowLogs": "2024-05-01",
+    "Microsoft.Storage/storageAccounts": "2024-01-01",
+    "Microsoft.App/jobs": "2024-03-01",
 }
 # Top-level keys a resource may carry. Anything else (condition, identity, kind, zones,
 # extendedLocation, plan, managedBy, subscriptionId, ...) fails: a `condition` could switch
 # off the NSG or the diagnostic setting without removing it from the template.
 RESOURCE_KEYS = {"type", "apiVersion", "name", "location", "tags", "sku", "properties", "dependsOn",
                  "copy", "existing", "scope", "resourceGroup"}
+# The one type-scoped exception: a storage account must carry `kind` (pinned to StorageV2 by
+# _check_flow_logs). No other resource may.
+TYPE_RESOURCE_KEYS = {"Microsoft.Storage/storageAccounts": {"kind"}}
 # Main's deploy-time parameters and their defaults. The NSG rules are written against the
 # subnet prefixes, the endpoint IPs derived from privateEndpointSubnetPrefix and the gateway
 # destination derived from gatewayStaticIp, so their values are part of the contract (the
 # live what-if resolves them). gatewayStaticIp is empty until the operator's second pass.
 EXPECTED_MAIN_PARAMS = {"vnetAddressPrefix": "10.40.0.0/16", "infraSubnetPrefix": "10.40.0.0/24",
                         "privateEndpointSubnetPrefix": "10.40.1.0/27", "sandboxSubnetPrefix": "10.40.2.0/26",
+                        "firewallSubnetPrefix": "10.40.3.0/26", "firewallManagementSubnetPrefix": "10.40.3.64/26",
                         "gatewayStaticIp": ""}
 # The prefix parameters main passes to the network module unchanged.
-NETWORK_PREFIX_PARAMS = ("vnetAddressPrefix", "infraSubnetPrefix", "privateEndpointSubnetPrefix", "sandboxSubnetPrefix")
+NETWORK_PREFIX_PARAMS = ("vnetAddressPrefix", "infraSubnetPrefix", "privateEndpointSubnetPrefix", "sandboxSubnetPrefix",
+                         "firewallSubnetPrefix", "firewallManagementSubnetPrefix")
 # Main's outputs: what a deployment hands back to the operator (ids, names, client ids, the
 # gateway environment's static IP for the second pass; no secret). A new output is a new
 # disclosure surface, so the set is pinned.
@@ -145,6 +202,9 @@ EXPECTED_MAIN_OUTPUTS = {
     "nsgId", "sandboxNsgId", "privateEndpointNsgId", "acrName", "acrLoginServer", "sandboxAcrName",
     "sandboxAcrLoginServer", "logAnalyticsWorkspaceId", "sandboxPullIdentityId", "sandboxPullClientId",
     "gatewayIdentityId", "gatewayClientId",
+    # WI#16: the separate workspace, the firewall's actual private IP (the routes' next hop, read
+    # back through the firewall module's guard) and the probe job's name.
+    "egressLogAnalyticsWorkspaceId", "firewallPrivateIp", "probeJobName",
 }
 # The Bicep CLI these pins were taken with. EXPECTED_API_VERSIONS["Microsoft.Resources/deployments"]
 # (the version Bicep emits for modules) and MUTATION_WARNINGS (linter codes) depend on it.
@@ -162,14 +222,27 @@ EXPECTED_COPY_LOOPS = {
 # _check_what_if) and the first-deploy inventory lacks them.
 EXPECTED_WHAT_IF_RESOURCES = {
     "Microsoft.Resources/resourceGroups": 1,
-    "Microsoft.OperationalInsights/workspaces": 1,
+    "Microsoft.OperationalInsights/workspaces": 3,
+    "Microsoft.Insights/scheduledQueryRules": 3,
+    "Microsoft.Network/routeTables": 2,
+    "Microsoft.Network/azureFirewalls": 1,
+    "Microsoft.Network/firewallPolicies": 1,
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 2,
+    "Microsoft.Network/publicIPAddresses": 2,
+    "Microsoft.Network/dnsResolverPolicies": 1,
+    "Microsoft.Network/dnsResolverDomainLists": 3,
+    "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules": 3,
+    "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks": 1,
+    "Microsoft.Network/networkWatchers/flowLogs": 1,
+    "Microsoft.Storage/storageAccounts": 1,
+    "Microsoft.App/jobs": 1,
     "Microsoft.Network/networkSecurityGroups": 3,
     "Microsoft.Network/virtualNetworks": 1,
     "Microsoft.ManagedIdentity/userAssignedIdentities": 2,
     "Microsoft.ContainerRegistry/registries": 2,
     "Microsoft.Authorization/roleAssignments": 2,
     "Microsoft.App/managedEnvironments": 2,
-    "Microsoft.Insights/diagnosticSettings": 2,
+    "Microsoft.Insights/diagnosticSettings": 4,
     "Microsoft.Network/privateEndpoints": 2,
     "Microsoft.Network/privateEndpoints/privateDnsZoneGroups": 2,
     "Microsoft.Network/privateDnsZones": 2,
@@ -180,6 +253,10 @@ EXPECTED_WHAT_IF_RESOURCES = {
 # in an Unsupported reason before the first deploy).
 GATEWAY_DNS_TYPES = {"zone": "Microsoft.Network/privateDnsZones", "wildcard": "Microsoft.Network/privateDnsZones/A",
                      "vnetLink": "Microsoft.Network/privateDnsZones/virtualNetworkLinks"}
+# Everything the gateway DNS module declares: the zone, its record and link, and (WI#16) the DNS
+# resolver policy's gateway entry (a domain list and the `allow-gateway` rule on the existing policy).
+GATEWAY_DNS_MODULE_TYPES = sorted([*GATEWAY_DNS_TYPES.values(), "Microsoft.Network/dnsResolverDomainLists",
+                                   "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules"])
 
 # The NSGs, one per subnet, by the names main passes.
 GATEWAY_NSG = "nsg-lf-aca-infra"
@@ -288,17 +365,166 @@ EXPECTED_GATEWAY_DESTINATION_VAR = (
     "parameters('infraSubnetPrefix'))))))]")
 
 # The VNet's subnets, by the names main passes, in declaration order. Subnets are selected
-# BY NAME wherever they are used (never by position).
+# BY NAME wherever they are used (never by position). WI#16 adds Azure Firewall's two subnets
+# (names fixed by Azure), which carry no NSG and no route table.
 ACA_SUBNET_NAME = "snet-aca-infra"
 PE_SUBNET_NAME = "snet-private-endpoints"
 SANDBOX_SUBNET_NAME = "snet-aca-sandbox"
-EXPECTED_SUBNET_NAMES = [ACA_SUBNET_NAME, PE_SUBNET_NAME, SANDBOX_SUBNET_NAME]
-# Each subnet's prefix parameter and its own NSG (never shared, never swapped).
+FW_SUBNET_NAME = "AzureFirewallSubnet"
+FW_MGMT_SUBNET_NAME = "AzureFirewallManagementSubnet"
+EXPECTED_SUBNET_NAMES = [ACA_SUBNET_NAME, PE_SUBNET_NAME, SANDBOX_SUBNET_NAME, FW_SUBNET_NAME, FW_MGMT_SUBNET_NAME]
+# Each subnet's prefix parameter and, except the firewall's, its own NSG (never shared, never swapped).
 SUBNET_PREFIX_PARAMS = {ACA_SUBNET_NAME: "infraSubnetPrefix", PE_SUBNET_NAME: "privateEndpointSubnetPrefix",
-                        SANDBOX_SUBNET_NAME: "sandboxSubnetPrefix"}
+                        SANDBOX_SUBNET_NAME: "sandboxSubnetPrefix", FW_SUBNET_NAME: "firewallSubnetPrefix",
+                        FW_MGMT_SUBNET_NAME: "firewallManagementSubnetPrefix"}
 SUBNET_NSGS = {ACA_SUBNET_NAME: GATEWAY_NSG, PE_SUBNET_NAME: PE_NSG, SANDBOX_SUBNET_NAME: SANDBOX_NSG}
-SUBNET_KEYS = {"addressPrefix", "networkSecurityGroup", "delegations"}
+FIREWALL_SUBNETS = (FW_SUBNET_NAME, FW_MGMT_SUBNET_NAME)
+SUBNET_KEYS = {"addressPrefix", "networkSecurityGroup", "delegations", "routeTable"}
 VNET_KEYS = {"addressSpace", "subnets"}
+
+# WI#16 route tables, one per ACA subnet (by the names main passes), each bound to its own subnet:
+#   route name -> (address prefix, next hop type, next hop IP or None).
+# The default route goes to the firewall; the /32 VnetLocal routes keep each subnet's own registry
+# endpoint direct (with private-endpoint network policies Enabled, a wider route covering an
+# endpoint could otherwise hairpin pulls through the firewall). No other route may cover an
+# endpoint. Placeholders as in EXPECTED_NSG_RULES, plus "<firewall-ip>" (main's firewallPrivateIp).
+GATEWAY_RT = "rt-lf-aca-infra"
+SANDBOX_RT = "rt-lf-aca-sandbox"
+SUBNET_ROUTE_TABLES = {ACA_SUBNET_NAME: GATEWAY_RT, SANDBOX_SUBNET_NAME: SANDBOX_RT}
+EXPECTED_ROUTES = {
+    GATEWAY_RT: {"default-to-firewall": ("0.0.0.0/0", "VirtualAppliance", "<firewall-ip>"),
+                 "registry-endpoint-direct": ("<registry-ip>/32", "VnetLocal", None),
+                 "registry-data-endpoint-direct": ("<data-ip>/32", "VnetLocal", None)},
+    SANDBOX_RT: {"default-to-firewall": ("0.0.0.0/0", "VirtualAppliance", "<firewall-ip>"),
+                 "registry-endpoint-direct": ("<sandbox-registry-ip>/32", "VnetLocal", None),
+                 "registry-data-endpoint-direct": ("<sandbox-data-ip>/32", "VnetLocal", None)},
+}
+# The firewall's private IP: main's one derivation (cidrHost index 3 of AzureFirewallSubnet, the
+# first address Azure hands out there), passed unchanged to the routes and to the firewall module,
+# whose `privateIp` output fails the deployment if the firewall came up on another address.
+EXPECTED_FIREWALL_PRIVATE_IP_VAR = "[cidrHost(parameters('firewallSubnetPrefix'), 3)]"
+EXPECTED_FIREWALL_PRIVATE_IP = "10.40.3.4"
+EXPECTED_FIREWALL_IP_GUARD = (
+    "[if(equals(reference('firewall').ipConfigurations[0].properties.privateIPAddress, parameters('expectedPrivateIp')), "
+    "reference('firewall').ipConfigurations[0].properties.privateIPAddress, fail(format('firewall private IP {0} is not "
+    "the routes'' next hop {1}', reference('firewall').ipConfigurations[0].properties.privateIPAddress, "
+    "parameters('expectedPrivateIp'))))]")
+
+# WI#16 firewall: Basic, one policy, application rules only. Per rule collection group:
+#   group -> (priority, {collection -> (priority, action, {rule -> (sources, protocols, target FQDNs)})}).
+# "<infra>"/"<sandbox>" are the ACA subnet prefixes. The deny-all group is the lowest priority.
+FIREWALL_NAME = "afw-lf-agent-poc"
+FIREWALL_POLICY = "afwp-lf-agent-poc"
+FIREWALL_MODULE_TYPES = sorted(["Microsoft.Network/azureFirewalls", "Microsoft.Network/firewallPolicies",
+                                "Microsoft.Network/firewallPolicies/ruleCollectionGroups",
+                                "Microsoft.Network/firewallPolicies/ruleCollectionGroups",
+                                "Microsoft.Network/publicIPAddresses", "Microsoft.Network/publicIPAddresses",
+                                "Microsoft.Insights/diagnosticSettings"])
+# login.microsoftonline.com is written as environment().authentication.loginEndpoint's host (the
+# linter forbids the literal); the contract resolves that one pinned expression to it.
+ENTRA_LOGIN_HOST_EXPR = "[replace(replace(environment().authentication.loginEndpoint, 'https://', ''), '/', '')]"
+ENTRA_LOGIN_HOST = "login.microsoftonline.com"
+PLATFORM_FQDNS = ("mcr.microsoft.com", "*.data.mcr.microsoft.com", "packages.aks.azure.com", "acs-mirror.azureedge.net")
+ENTRA_FQDNS = ("login.microsoft.com", ENTRA_LOGIN_HOST, f"*.{ENTRA_LOGIN_HOST}", "*.login.microsoft.com",
+               "*.identity.azure.net")
+EXPECTED_FIREWALL_RULES = {
+    "rcg-platform": (200, {
+        "sandbox-platform": (100, "Allow", {"sandbox-aca-platform": (("<sandbox>",), (("Https", 443),), PLATFORM_FQDNS)}),
+        "gateway-platform": (110, "Allow", {"gateway-aca-platform": (("<infra>",), (("Https", 443),),
+                                                                     PLATFORM_FQDNS + ENTRA_FQDNS)}),
+    }),
+    "rcg-deny-all": (65000, {
+        "deny-all": (65000, "Deny", {"deny-all": (("*",), (("Http", 80), ("Https", 443)), ("*",))}),
+    }),
+}
+EXPECTED_FIREWALL_POLICY_PROPERTIES = {"sku": {"tier": "Basic"}, "threatIntelMode": "Alert"}
+EXPECTED_PUBLIC_IP = ({"name": "Standard", "tier": "Regional"}, {"publicIPAllocationMethod": "Static",
+                                                                  "publicIPAddressVersion": "IPv4"})
+# Zones anyone can create names in (or point names from). No firewall wildcard may sit over one,
+# and no DNS allowlist entry may be one or a parent of one (the WI#19 record's parent rule). The
+# DNS policy's one stated exception is privatelink.azurecr.io (DNS_STATED_EXCEPTIONS): the
+# VNet-linked private zone of that name answers for its whole subtree.
+CUSTOMER_NAMEABLE_ZONES = ("azurecr.io", "privatelink.azurecr.io", "data.azurecr.io", "azureedge.net", "azurefd.net",
+                           "trafficmanager.net", "cloudapp.azure.com", "azurewebsites.net", "core.windows.net",
+                           "azmk8s.io", "azurecontainerapps.io", "vault.azure.net", "servicebus.windows.net",
+                           "applicationinsights.azure.com", "opinsights.azure.com", "monitor.azure.com",
+                           "edgekey.net", "akamaiedge.net", "cloudfront.net", "fastly.net")
+DNS_STATED_EXCEPTIONS = frozenset({"privatelink.azurecr.io"})
+
+# WI#16 DNS resolver policy. Rules: name -> (priority, action, domain list). `.` is Block at the
+# lowest priority from the first deploy and never Alert; no rule may be Alert or disabled.
+DNS_POLICY = "dnspol-lf-agent-poc"
+DNS_POLICY_MODULE_TYPES = sorted(["Microsoft.Network/dnsResolverPolicies", "Microsoft.Network/dnsResolverDomainLists",
+                                  "Microsoft.Network/dnsResolverDomainLists",
+                                  "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules",
+                                  "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules",
+                                  "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks",
+                                  "Microsoft.Insights/diagnosticSettings"])
+EXPECTED_DNS_RULES = {"allow-platform": (100, "Allow", "dnsdl-lf-allow"),
+                      "allow-gateway": (110, "Allow", "dnsdl-lf-gateway"),
+                      "block-all": (65000, "Block", "dnsdl-lf-block-all")}
+# The allowlist, exactly ("<gateway-registry>"/"<sandbox-registry>": the registries' names main
+# passes, "<location>": the PoC region). Not in it yet, by design: the exact hcp and CNAME-target
+# names the probe job's observation shows, each reviewed before it is added.
+EXPECTED_DNS_ALLOWLIST = ("mcr.microsoft.com.", "packages.aks.azure.com.", "acs-mirror.azureedge.net.",
+                          f"{ENTRA_LOGIN_HOST}.", "login.microsoft.com.", "identity.azure.net.",
+                          "<gateway-registry>.azurecr.io.", "<gateway-registry>.<location>.data.azurecr.io.",
+                          "<sandbox-registry>.azurecr.io.", "<sandbox-registry>.<location>.data.azurecr.io.",
+                          "privatelink.azurecr.io.")
+DNS_BLOCK_ALL = (".",)
+
+# WI#16 flow log: on the sandbox subnet, in the subscription's existing Network Watcher (the one
+# deployment outside the PoC resource group), writing to the PoC's own storage account.
+FLOW_LOG_NAME = "fl-lf-aca-sandbox"
+FLOW_LOG_RETENTION_DAYS = 30
+EXPECTED_FLOW_LOG_PROPERTIES = {"targetResourceId": "[parameters('targetSubnetId')]",
+                                "storageId": "[parameters('storageAccountId')]", "enabled": True,
+                                "format": {"type": "JSON", "version": 2},
+                                "retentionPolicy": {"days": "[parameters('retentionDays')]", "enabled": True}}
+# The flow-log storage account: no shared key (Network Watcher falls back to a token), a network
+# ACL that denies everything except Azure's trusted services (the access path Network Watcher
+# documents), TLS 1.2, HTTPS only, no anonymous blob access, no cross-tenant replication.
+EXPECTED_STORAGE = ("StorageV2", {"name": "Standard_LRS"}, {
+    "accessTier": "Hot", "allowSharedKeyAccess": False, "defaultToOAuthAuthentication": True,
+    "publicNetworkAccess": "Enabled",
+    "networkAcls": {"defaultAction": "Deny", "bypass": "AzureServices", "ipRules": [], "virtualNetworkRules": []},
+    "minimumTlsVersion": "TLS1_2", "supportsHttpsTrafficOnly": True, "allowBlobPublicAccess": False,
+    "allowCrossTenantReplication": False, "allowedCopyScope": "AAD", "isLocalUserEnabled": False,
+    "isSftpEnabled": False})
+
+# WI#16 probe job: the only job definition, in the sandbox environment, no identity, the image
+# pinned by digest (the linux/amd64 manifest of mcr.microsoft.com/azurelinux/base/core:3.0, read
+# from MCR on 2026-10-15 with `docker buildx imagetools inspect` and checked against the registry
+# API's Docker-Content-Digest and the manifest body's sha256).
+PROBE_JOB = "job-lf-egress-probe"
+PROBE_IMAGE = ("mcr.microsoft.com/azurelinux/base/core@"
+               "sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31")
+EXPECTED_PROBE_JOB_PROPERTIES = {
+    "environmentId": "[parameters('environmentId')]", "workloadProfileName": "Consumption",
+    "configuration": {"triggerType": "Manual", "replicaTimeout": 600, "replicaRetryLimit": 0,
+                      "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1}},
+    "template": {"containers": [{"name": "probe", "image": PROBE_IMAGE, "command": ["sleep"], "args": ["120"],
+                                 "resources": {"cpu": "[json('0.25')]", "memory": "0.5Gi"}}]}}
+
+# The workspaces, by the names main passes: the gateway environment's, and (WI#16) two capped
+# ones task code can reach: the bypass evidence (firewall and DNS logs) and the sandbox
+# environment's console/system logs, kept apart so stdout cannot exhaust the evidence's cap.
+# Each carries the documented daily-cap alert.
+GATEWAY_WORKSPACE = "log-lf-agent-poc"
+EGRESS_WORKSPACE = "log-lf-sandbox-egress"
+SANDBOX_WORKSPACE = "log-lf-sandbox-console"
+WORKSPACES = (GATEWAY_WORKSPACE, EGRESS_WORKSPACE, SANDBOX_WORKSPACE)
+CAP_ALERT_QUERY = '_LogOperation | where Category =~ "Ingestion" | where Detail contains "OverQuota"'
+EXPECTED_CAP_ALERT_PROPERTIES = {
+    "displayName": "[format('Daily cap reached: {0}', parameters('name'))]",
+    "description": "The workspace hit its daily ingestion cap; logs are dropped for the rest of the day.",
+    "severity": 2, "enabled": True,
+    "scopes": ["[resourceId('Microsoft.OperationalInsights/workspaces', parameters('name'))]"],
+    "evaluationFrequency": "PT5M", "windowSize": "PT5M",
+    "criteria": {"allOf": [{"query": CAP_ALERT_QUERY, "timeAggregation": "Count", "operator": "GreaterThan",
+                            "threshold": 0, "failingPeriods": {"numberOfEvaluationPeriods": 1,
+                                                               "minFailingPeriodsToAlert": 1}}]},
+    "autoMitigate": False}
 
 # The two ACA environments, by the names main passes: the subnet each is injected into (by
 # name) and the platform-managed infrastructure resource group main names for it. The gateway
@@ -647,7 +873,7 @@ def _check_resource_inventory(main: dict) -> None:
     assert existing == EXPECTED_TREE_EXISTING, f"existing references drifted: {existing}"
     assert loops == EXPECTED_COPY_LOOPS, f"copy loops drifted: {sorted(loops)}"
     for r, _, deployment in _tree(main):
-        extra = sorted(set(r) - RESOURCE_KEYS)
+        extra = sorted(set(r) - RESOURCE_KEYS - TYPE_RESOURCE_KEYS.get(r["type"], set()))
         assert not extra, f"resource keys drifted: {r.get('name')} sets {extra}"
         assert "resourceGroup" not in r or (deployment is None and _nested(r) is not None), (
             f"resource keys drifted: {r.get('name')} targets resource group {r['resourceGroup']}")
@@ -792,10 +1018,12 @@ COMPILED_NSG_SUBST = {
 
 
 def _check_network(main: dict) -> None:
-    """One VNet with exactly three subnets (the delegated gateway subnet, the private-endpoint
-    subnet, the delegated sandbox subnet), each bound to its OWN NSG, and each NSG's exact rule
-    set, with the values the rule expressions depend on: main's subnet prefixes, its four
-    endpoint IPs and its gateway destination (the static IP /32 once set)."""
+    """One VNet with exactly five subnets (the delegated gateway subnet, the private-endpoint
+    subnet, the delegated sandbox subnet, and since WI#16 Azure Firewall's two subnets), the
+    first three each bound to its OWN NSG and the ACA subnets to their own route table (pinned by
+    _check_routes), and each NSG's exact rule set, with the values the rule expressions depend on:
+    main's subnet prefixes, its four endpoint IPs and its gateway destination (the static IP /32
+    once set). The firewall subnets carry nothing but their prefix (no NSG, no route table)."""
     nsgs = _nsgs_by_name(main)
     assert set(nsgs) == set(EXPECTED_NSG_RULES), f"NSGs drifted: {sorted(nsgs)}"
     templates = {id(tpl) for _, tpl, _ in nsgs.values()}
@@ -822,8 +1050,9 @@ def _check_network(main: dict) -> None:
     nsg_ref = {name: {"id": f"[resourceId('Microsoft.Network/networkSecurityGroups', {_expr(nsg['name'])})]"}
                for name, (nsg, _, _) in nsgs.items()}
 
-    # The two ACA subnets: pinned keys (no route table, NAT gateway, service endpoints or
-    # private-endpoint policy), their own prefix and NSG, delegated to Microsoft.App/environments.
+    # The two ACA subnets: pinned keys (no NAT gateway, service endpoints or private-endpoint
+    # policy), their own prefix, NSG and route table, delegated to Microsoft.App/environments.
+    tables = {name: rt for name, (rt, _, _) in _route_tables_by_name(main).items()}
     for subnet in (ACA_SUBNET_NAME, SANDBOX_SUBNET_NAME):
         sp = by_name[subnet]["properties"]
         assert set(sp) == SUBNET_KEYS, f"subnet properties drifted: {subnet}: {sorted(sp)}"
@@ -833,6 +1062,15 @@ def _check_network(main: dict) -> None:
             f"subnet {subnet} NSG drifted: {sp['networkSecurityGroup']}")
         delegated = [d["properties"]["serviceName"] for d in sp["delegations"]]
         assert delegated == ["Microsoft.App/environments"], f"subnet {subnet} delegation drifted: {delegated}"
+        rt = tables.get(SUBNET_ROUTE_TABLES[subnet])
+        want_rt = {"id": f"[resourceId('Microsoft.Network/routeTables', {_expr(rt['name'])})]"} if rt else None
+        assert want_rt and sp["routeTable"] == want_rt, f"subnet {subnet} route table drifted: {sp['routeTable']}"
+
+    # Azure Firewall's subnets: exactly their prefix (no NSG, no route table, no delegation).
+    for subnet in FIREWALL_SUBNETS:
+        sp = by_name[subnet]["properties"]
+        assert sp == {"addressPrefix": f"[parameters('{SUBNET_PREFIX_PARAMS[subnet]}')]"}, (
+            f"firewall subnet {subnet} drifted: {sp}")
 
     # The private-endpoint subnet: no delegation, its own NSG, and NSG enforcement on the
     # private endpoints in it (privateEndpointNetworkPolicies 'Enabled'), nothing else.
@@ -1096,8 +1334,8 @@ def _check_gateway_dns(main: dict) -> None:
     assert len(zones) == 1, f"expected one gateway DNS zone, got {[z[0]['name'] for z in zones]}"
     zone, tpl, deployment = zones[0]
     assert deployment is not None, "gateway DNS zone declared at subscription scope"
-    types = sorted(r["type"] for r in _resources(tpl))
-    assert types == sorted(GATEWAY_DNS_TYPES.values()), f"gateway DNS module drifted: {types}"
+    types = sorted(r["type"] for r in _resources(tpl) if not r.get("existing"))
+    assert types == GATEWAY_DNS_MODULE_TYPES, f"gateway DNS module drifted: {types}"
     assert set(zone) <= {"type", "apiVersion", "name", "location", "tags"}, f"gateway DNS zone drifted: {sorted(zone)}"
     m = re.fullmatch(r"\[parameters\('(\w+)'\)\]", zone["name"])
     assert m, f"gateway DNS zone name is not a parameter: {zone['name']}"
@@ -1131,10 +1369,35 @@ def _check_gateway_dns(main: dict) -> None:
 WORKSPACE_PROPERTY_KEYS = {"sku", "retentionInDays", "workspaceCapping", "features"}
 
 
+def _workspaces(main: dict) -> dict[str, tuple[dict, dict, dict]]:
+    """{resolved workspace name: (workspace, its template, its deployment)}: exactly WORKSPACES."""
+    found = {}
+    for law, tpl, deployment in _tree_all(main, "Microsoft.OperationalInsights/workspaces"):
+        assert deployment is not None, f"workspace declared at subscription scope: {law['name']}"
+        name = _passed_literal(deployment, law["name"])
+        assert name not in found, f"duplicate workspace name: {name}"
+        found[name] = (law, tpl, deployment)
+    assert set(found) == set(WORKSPACES), f"workspaces drifted: {sorted(found)}"
+    return found
+
+
 def _check_workspace(main: dict) -> None:
-    """Local (shared-key) auth off on the workspace; pay-as-you-go SKU; no other property, so
-    publicNetworkAccessForIngestion/Query stay unset (platform default)."""
-    law, law_tpl, logs = _tree_one(main, "Microsoft.OperationalInsights/workspaces")
+    """All three workspaces (WI#16): local (shared-key) auth off; pay-as-you-go SKU; no other
+    property, so publicNetworkAccessForIngestion/Query stay unset (platform default); each in its
+    own module with exactly the documented daily-cap alert on it, enabled."""
+    for name, (law, law_tpl, logs) in _workspaces(main).items():
+        _check_one_workspace(name, law, law_tpl, logs)
+
+
+def _check_one_workspace(name: str, law: dict, law_tpl: dict, logs: dict) -> None:
+    types = sorted(r["type"] for r in _resources(law_tpl))
+    assert types == ["Microsoft.Insights/scheduledQueryRules", "Microsoft.OperationalInsights/workspaces"], (
+        f"workspace module drifted: {name}: {types}")
+    (alert,) = [r for r in _resources(law_tpl) if r["type"] == "Microsoft.Insights/scheduledQueryRules"]
+    assert alert["name"] == "[format('alert-{0}-daily-cap', parameters('name'))]", f"cap alert name drifted: {alert['name']}"
+    assert set(alert) <= {"type", "apiVersion", "name", "location", "tags", "properties", "dependsOn"}, (
+        f"cap alert drifted: {name}: {sorted(alert)}")
+    assert alert["properties"] == EXPECTED_CAP_ALERT_PROPERTIES, f"cap alert drifted: {name}: {alert['properties']}"
     p = law["properties"]
     assert p.get("features", {}).get("disableLocalAuth") is True, (
         f"workspace local auth is not disabled: features={p.get('features')}")
@@ -1175,6 +1438,23 @@ def _json_keys(node):
             yield from _json_keys(value)
 
 
+def _credential_scan_view(resource: dict) -> dict:
+    """The resource as the credential scan sees it. A module deployment is seen without its inline
+    template (_walk_templates scans that template on its own). The one exception: a storage
+    account's `allowSharedKeyAccess` (credential-shaped by name) when it is exactly False, i.e.
+    shared-key access OFF (WI#16 flow-log storage). Set to anything else, it is flagged."""
+    if _nested(resource) is not None:
+        scanned = copy.deepcopy(resource)
+        del scanned["properties"]["template"]
+        return scanned
+    props = resource.get("properties") or {}
+    if resource.get("type") != "Microsoft.Storage/storageAccounts" or props.get("allowSharedKeyAccess") is not False:
+        return resource
+    scanned = copy.deepcopy(resource)
+    del scanned["properties"]["allowSharedKeyAccess"]
+    return scanned
+
+
 def _check_credentials(main: dict) -> None:
     """No list*() key/secret call, secure parameter or output, credential-named output,
     credential-shaped key (property, parameter, variable or output name) or credential-shaped
@@ -1196,7 +1476,7 @@ def _check_credentials(main: dict) -> None:
         for name in t.get("outputs", {}):
             assert not SECRET_NAME.search(name), f"output {name!r} looks like a credential"
         for r in _resources(t):
-            for key in _json_keys(r):
+            for key in _json_keys(_credential_scan_view(r)):
                 assert not CREDENTIAL_KEY.search(key), f"credential-shaped property: {key} on {r.get('name')}"
         for section in ("parameters", "variables", "outputs"):
             for key in _json_keys(t.get(section, {})):
@@ -1206,12 +1486,24 @@ def _check_credentials(main: dict) -> None:
 def _check_placement(main: dict) -> None:
     """Data residency on the deployed tree: the one resource group, every module deployed into
     it and nowhere else, no deeper nesting, and every located resource in the PoC region taken
-    from the single-sourced constants."""
+    from the single-sourced constants. The one exception (WI#16): the flow-log module goes to the
+    subscription's existing Network Watcher resource group, and declares only the flow log (a
+    child of that Network Watcher, in the PoC region)."""
     location = _const("location")
     assert main.get("variables", {}).get("resourceGroupName") == _const("resourceGroupName"), (
         f"resource group drifted: {main.get('variables', {}).get('resourceGroupName')}")
+    watcher_rg = main.get("variables", {}).get("networkWatcherResourceGroupName")
+    assert watcher_rg == _const("networkWatcherResourceGroupName") == "NetworkWatcherRG", (
+        f"Network Watcher resource group drifted: {watcher_rg}")
     for r in _resources(main):
-        if r["type"] == "Microsoft.Resources/deployments":
+        if r["type"] == "Microsoft.Resources/deployments" and r.get("resourceGroup") == (
+                "[variables('networkWatcherResourceGroupName')]"):
+            declared = sorted(x["type"] for x in _resources(_nested(r)) if not x.get("existing"))
+            existing = sorted(x["type"] for x in _resources(_nested(r)) if x.get("existing"))
+            assert declared == ["Microsoft.Network/networkWatchers/flowLogs"] and existing == [
+                "Microsoft.Network/networkWatchers"], (
+                f"module deployed outside the PoC resource group: {r['name']} -> NetworkWatcherRG declares {declared}")
+        elif r["type"] == "Microsoft.Resources/deployments":
             assert r.get("resourceGroup") == "[variables('resourceGroupName')]", (
                 f"module deployed outside the PoC resource group: {r['name']} -> {r.get('resourceGroup')}")
         else:
@@ -1220,6 +1512,12 @@ def _check_placement(main: dict) -> None:
     for r, _, deployment in _tree(main):
         if deployment is not None:
             assert r["type"] != "Microsoft.Resources/deployments", f"nested deployment {r['name']}"
+    flow_log_modules = [r["name"] for r in _resources(main) if r["type"] == "Microsoft.Resources/deployments"
+                        and any(x["type"] == "Microsoft.Network/networkWatchers/flowLogs" for x in _resources(_nested(r)))]
+    for name in flow_log_modules:
+        dep = next(r for r in _resources(main) if r["name"] == name)
+        assert dep.get("resourceGroup") == "[variables('networkWatcherResourceGroupName')]", (
+            f"flow-log module is not in the Network Watcher resource group: {name} -> {dep.get('resourceGroup')}")
     # Exactly the GLOBAL_LOCATION_TYPES (private DNS zones and their VNet links) must be
     # 'global', from constants.bicep's globalLocation; every other located resource must be in
     # the PoC region. The exception is by exact type: no other resource may borrow 'global'.
@@ -1238,9 +1536,22 @@ def _check_placement(main: dict) -> None:
 
 
 EXPECTED_LOG_CATEGORIES = ("ContainerAppConsoleLogs", "ContainerAppSystemLogs")
+# Every diagnostic setting, by the resource it is on: (type, resolved name) -> (workspace, its exact
+# log categories, logAnalyticsDestinationType or None). The firewall log and the DNS policy log
+# (both as resource-specific "Dedicated" tables; DnsResponse's only documented table is
+# DNSQueryLogs) go to the evidence workspace, the sandbox environment's logs to their own
+# (WI#16): task code controls its stdout and must blind neither the evidence nor the gateway.
+FIREWALL_LOG_CATEGORIES = ("AZFWApplicationRule", "AZFWNetworkRule", "AZFWThreatIntel")
+DNS_LOG_CATEGORIES = ("DnsResponse",)
+DIAG_TARGETS = {
+    ("Microsoft.App/managedEnvironments", GATEWAY_ENV): (GATEWAY_WORKSPACE, EXPECTED_LOG_CATEGORIES, None),
+    ("Microsoft.App/managedEnvironments", SANDBOX_ENV): (SANDBOX_WORKSPACE, EXPECTED_LOG_CATEGORIES, None),
+    ("Microsoft.Network/azureFirewalls", FIREWALL_NAME): (EGRESS_WORKSPACE, FIREWALL_LOG_CATEGORIES, "Dedicated"),
+    ("Microsoft.Network/dnsResolverPolicies", DNS_POLICY): (EGRESS_WORKSPACE, DNS_LOG_CATEGORIES, "Dedicated"),
+}
 
 
-def _check_diag_logs(logs: list[dict], *, resolved: bool) -> None:
+def _check_diag_logs(logs: list[dict], *, resolved: bool, categories: tuple[str, ...] = EXPECTED_LOG_CATEGORIES) -> None:
     """Exactly the expected log categories, each enabled; nothing else (no category groups).
     Resolved payloads may carry empty defaults and a retention policy (not a sink)."""
     got: dict[str, object] = {}
@@ -1251,22 +1562,29 @@ def _check_diag_logs(logs: list[dict], *, resolved: bool) -> None:
             raise AssertionError(f"diagnostic log categories drifted: entry sets {key}={value!r}")
         assert entry.get("category") not in got, f"diagnostic log categories drifted: duplicate {entry}"
         got[entry.get("category")] = entry.get("enabled")
-    assert got == dict.fromkeys(EXPECTED_LOG_CATEGORIES, True), f"diagnostic log categories drifted: {got}"
+    assert got == dict.fromkeys(categories, True), f"diagnostic log categories drifted: {got}"
 
 
 def _check_diagnostics(main: dict) -> None:
-    """One diagnostic setting per environment: on that environment, to the PoC workspace only,
-    exactly the expected categories enabled, and no other sink (storage, event hub, partner, metrics)."""
+    """Exactly the DIAG_TARGETS diagnostic settings: each on its pinned resource (declared in the
+    same module), to its pinned workspace only, exactly its categories enabled (the firewall's as
+    resource-specific tables), and no other sink (storage, event hub, partner, metrics)."""
     diags = _tree_all(main, "Microsoft.Insights/diagnosticSettings")
     covered = []
     for diag, tpl, deployment in diags:
-        env = _one(tpl, "Microsoft.App/managedEnvironments")
-        assert diag.get("scope") == f"[format('Microsoft.App/managedEnvironments/{{0}}', {_expr(env['name'])})]", (
-            f"diagnostic setting is not on the environment: {diag.get('scope')}")
-        covered.append(_passed_literal(deployment, env["name"]))
+        on = [r for r in _resources(tpl) if not r.get("existing")
+              and diag.get("scope") == f"[format('{r['type']}/{{0}}', {_expr(r['name'])})]"]
+        assert len(on) == 1, f"diagnostic setting is not on a pinned resource: {diag.get('scope')}"
+        target = (on[0]["type"], _passed_literal(deployment, on[0]["name"]))
+        assert target in DIAG_TARGETS, f"diagnostic setting is not on a pinned resource: {target}"
+        covered.append(target)
+        workspace, categories, destination = DIAG_TARGETS[target]
         p = diag["properties"]
-        assert set(p) == {"workspaceId", "logs"}, f"diagnostic setting sinks drifted: {sorted(p)}"
-        _check_diag_logs(p["logs"], resolved=False)
+        want_keys = {"workspaceId", "logs"} | ({"logAnalyticsDestinationType"} if destination else set())
+        assert set(p) == want_keys, f"diagnostic setting sinks drifted: {target[1]}: {sorted(p)}"
+        assert p.get("logAnalyticsDestinationType") == destination, (
+            f"diagnostic setting destination type drifted: {target[1]}: {p.get('logAnalyticsDestinationType')!r}")
+        _check_diag_logs(p["logs"], resolved=False, categories=categories)
 
         # workspaceId is the parameter main wires from the logs module's workspace id output.
         assert p["workspaceId"] == "[parameters('logAnalyticsWorkspaceId')]", p["workspaceId"]
@@ -1280,7 +1598,457 @@ def _check_diagnostics(main: dict) -> None:
         assert law_tpl["outputs"][output]["value"] == (
             f"[resourceId('Microsoft.OperationalInsights/workspaces', {_expr(law['name'])})]"), (
             f"diagnostic workspace output is not the workspace id: {law_tpl['outputs'][output]}")
-    assert sorted(covered) == sorted(ENVIRONMENTS), f"diagnostic settings do not cover each environment once: {covered}"
+        got = _passed_literal(source, law["name"])
+        assert got == workspace, f"diagnostic setting of {target[1]} sends to {got}, not {workspace}"
+    assert sorted(covered) == sorted(DIAG_TARGETS), f"diagnostic settings do not cover each pinned resource once: {covered}"
+
+
+# ---- WI#16: routes, firewall, DNS resolver policy, flow log, probe job
+
+
+def _arm_eval(value, variables: dict, parameters: dict):
+    """A compiled ARM value that uses only literals, lists, variables(), parameters(), format() and
+    concat(), evaluated; any other expression is an AssertionError (the contract cannot see
+    through it, so it must not be trusted)."""
+    if isinstance(value, list):
+        return [_arm_eval(v, variables, parameters) for v in value]
+    if not (isinstance(value, str) and value.startswith("[") and value.endswith("]")):
+        return value
+    expr, pos = value[1:-1], 0
+
+    def skip() -> None:
+        nonlocal pos
+        while pos < len(expr) and expr[pos] == " ":
+            pos += 1
+
+    def parse():
+        nonlocal pos
+        skip()
+        if expr.startswith("'", pos):
+            out, pos = [], pos + 1
+            while True:
+                assert pos < len(expr), f"unresolvable expression: {value}"
+                if expr[pos] == "'":
+                    if expr.startswith("''", pos):
+                        out.append("'")
+                        pos += 2
+                        continue
+                    pos += 1
+                    return "".join(out)
+                out.append(expr[pos])
+                pos += 1
+        m = re.match(r"(variables|parameters|format|concat|createArray)\(", expr[pos:])
+        assert m, f"unresolvable expression: {value}"
+        pos += m.end()
+        args = []
+        while True:
+            skip()
+            if expr.startswith(")", pos):
+                pos += 1
+                break
+            args.append(parse())
+            skip()
+            if expr.startswith(",", pos):
+                pos += 1
+        fn = m.group(1)
+        if fn in ("variables", "parameters"):
+            source = variables if fn == "variables" else parameters
+            assert len(args) == 1 and args[0] in source, f"unresolvable expression: {value}"
+            return _arm_eval(source[args[0]], variables, parameters) if fn == "variables" else source[args[0]]
+        if fn == "format":
+            return re.sub(r"\{(\d+)\}", lambda g: str(args[1 + int(g.group(1))]), args[0])
+        if fn == "createArray":
+            return args
+        if all(isinstance(a, list) for a in args):
+            return [x for a in args for x in a]
+        assert all(isinstance(a, str) for a in args), f"unresolvable expression: {value}"
+        return "".join(args)
+
+    result = parse()
+    assert pos == len(expr), f"unresolvable expression: {value}"
+    return result
+
+
+def _route_tables_by_name(main: dict) -> dict[str, tuple[dict, dict, dict | None]]:
+    """{resolved route table name: (route table, its template, its deployment)}."""
+    tables = {}
+    for rt, tpl, deployment in _tree_all(main, "Microsoft.Network/routeTables"):
+        name = _passed_literal(deployment, rt["name"]) if deployment else rt["name"]
+        assert name not in tables, f"duplicate route table name: {name}"
+        tables[name] = (rt, tpl, deployment)
+    return tables
+
+
+# The compiled expressions each route placeholder stands for inside the network module.
+COMPILED_ROUTE_SUBST = {
+    "<firewall-ip>": "[parameters('firewallPrivateIp')]",
+    **{f"{k}/32": f"[format('{{0}}/32', {_expr(v)})]" for k, v in COMPILED_NSG_SUBST.items() if k.endswith("-ip>")},
+}
+
+
+def _route_spec(routes: list[dict], where: str) -> dict[str, tuple]:
+    """{route name: (address prefix, next hop type, next hop IP or None)}; nothing else on a route."""
+    got: dict[str, tuple] = {}
+    for route in routes:
+        assert set(route) <= {"name", "properties", "id", "etag", "type"}, f"{where} route drifted: {sorted(route)}"
+        rp = route.get("properties") or {}
+        extra = {k for k, v in rp.items() if k not in ("addressPrefix", "nextHopType", "nextHopIpAddress") and v
+                 and k not in ("provisioningState", "hasBgpOverride")}
+        assert not extra, f"{where} route {route.get('name')} sets {sorted(extra)}"
+        assert route.get("name") not in got, f"{where}: duplicate route {route.get('name')}"
+        got[route.get("name")] = (rp.get("addressPrefix"), rp.get("nextHopType"), rp.get("nextHopIpAddress"))
+    return got
+
+
+def _check_routes(main: dict) -> None:
+    """One route table per ACA subnet (bound by _check_network), declared with the VNet: gateway
+    (BGP) route propagation off and exactly the pinned routes, 0.0.0.0/0 to the firewall's private
+    IP and /32 VnetLocal routes to that subnet's own registry endpoint IPs, nothing else. The next
+    hop is main's one derivation of the firewall IP, passed unchanged to the network and firewall
+    modules (whose output guard fails the deployment if the firewall got another address)."""
+    tables = _route_tables_by_name(main)
+    assert set(tables) == set(EXPECTED_ROUTES), f"route tables drifted: {sorted(tables)}"
+    _, vnet_tpl, network = _tree_one(main, "Microsoft.Network/virtualNetworks")
+    for name, (rt, tpl, _) in tables.items():
+        assert tpl is vnet_tpl, f"route table {name} is not declared with the VNet"
+        p = rt["properties"]
+        assert set(p) == {"disableBgpRoutePropagation", "routes"}, f"route table {name} properties drifted: {sorted(p)}"
+        assert p["disableBgpRoutePropagation"] is True, f"route table {name} propagates gateway routes"
+        want = {r: tuple(COMPILED_ROUTE_SUBST.get(v, v) for v in spec) for r, spec in EXPECTED_ROUTES[name].items()}
+        got = _route_spec(p["routes"], name)
+        assert got == want, f"route table {name} routes drifted: {got}"
+    got = main.get("variables", {}).get("firewallPrivateIp")
+    assert got == EXPECTED_FIREWALL_PRIVATE_IP_VAR, f"firewall private IP drifted: {got}"
+    passed = network["properties"]["parameters"].get("firewallPrivateIp", {}).get("value")
+    assert passed == "[variables('firewallPrivateIp')]", f"network firewallPrivateIp is not main's: {passed}"
+
+
+def _firewall_rules(groups: dict[str, dict], resolve) -> dict:
+    """Rule collection groups ({group name: properties}) in the EXPECTED_FIREWALL_RULES shape.
+    Only application rules in filter collections; `resolve` maps a source address or FQDN list
+    to its pinned form. Read-back defaults (empty lists, false flags) are tolerated."""
+    out = {}
+    for gname, gp in groups.items():
+        extra = {k for k, v in gp.items() if k not in ("priority", "ruleCollections") and v
+                 and k not in ("provisioningState", "size")}
+        assert not extra, f"firewall rule collection group {gname} sets {sorted(extra)}"
+        colls = {}
+        for coll in gp.get("ruleCollections") or []:
+            assert coll.get("ruleCollectionType") == "FirewallPolicyFilterRuleCollection", (
+                f"firewall rule collection {coll.get('name')} is not a filter collection: {coll.get('ruleCollectionType')}")
+            assert not {k for k, v in coll.items() if v and k not in (
+                "ruleCollectionType", "name", "priority", "action", "rules")}, f"firewall rule collection drifted: {coll}"
+            rules = {}
+            for rule in coll.get("rules") or []:
+                assert rule.get("ruleType") == "ApplicationRule", (
+                    f"firewall rule {rule.get('name')} is not an application rule: {rule.get('ruleType')}")
+                extra = {k for k, v in rule.items() if v and k not in (
+                    "ruleType", "name", "sourceAddresses", "protocols", "targetFqdns")}
+                assert not extra, f"firewall rule {rule.get('name')} sets {sorted(extra)}"
+                protocols = tuple((x.get("protocolType"), x.get("port")) for x in rule.get("protocols") or [])
+                rules[rule.get("name")] = (tuple(resolve(rule.get("sourceAddresses") or [])), protocols,
+                                           tuple(resolve(rule.get("targetFqdns") or [])))
+            colls[coll.get("name")] = (coll.get("priority"), (coll.get("action") or {}).get("type"), rules)
+        out[gname] = (gp.get("priority"), colls)
+    return out
+
+
+def _check_firewall_fqdns(rules: dict) -> None:
+    """No Allow rule may target every FQDN, or a wildcard over a zone others can create names in
+    (checked ahead of the exact rule set, so it holds even if that set is re-pinned)."""
+    for _, colls in rules.values():
+        for cname, (_, action, crules) in colls.items():
+            if action != "Allow":
+                continue
+            for rname, (_, _, fqdns) in crules.items():
+                for fqdn in fqdns:
+                    assert fqdn != "*", f"firewall allow rule {rname} targets every FQDN"
+                    if not fqdn.startswith("*."):
+                        continue
+                    base = fqdn[2:].lower()
+                    for zone in CUSTOMER_NAMEABLE_ZONES:
+                        assert not (base == zone or base.endswith("." + zone) or zone.endswith("." + base)), (
+                            f"wildcard FQDN over a customer-nameable zone: {fqdn} ({rname}, zone {zone})")
+
+
+def _check_firewall(main: dict) -> None:
+    """Azure Firewall Basic, declared in one module with its policy, its two rule collection groups,
+    its two public IPs and its diagnostic setting, and nothing else. The public IPs are the only
+    ones in the tree, and each is on one of the firewall's IP configurations, the data plane on
+    AzureFirewallSubnet and management on AzureFirewallManagementSubnet (wired by name). The
+    policy is Basic with threat intelligence in alert mode; its rules are exactly the pinned
+    application rules per source subnet, then the deny-all group, created in order and before the
+    firewall. The routes' next hop is guarded by the module's `privateIp` output."""
+    fws = _tree_all(main, "Microsoft.Network/azureFirewalls")
+    assert len(fws) == 1, f"expected one firewall in the tree, got {len(fws)}"
+    fw, tpl, deployment = fws[0]
+    assert deployment is not None and _passed_literal(deployment, fw["name"]) == FIREWALL_NAME, (
+        f"firewall name drifted: {fw['name']}")
+    passed = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()}
+    symbols = {id(r): k for k, r in tpl["resources"].items()} if isinstance(tpl["resources"], dict) else {}
+
+    # Public IPs: exactly two in the whole tree, both here, one on each firewall IP configuration.
+    pips = _tree_all(main, "Microsoft.Network/publicIPAddresses")
+    assert len(pips) == 2 and all(t is tpl for _, t, _ in pips), (
+        f"public IPs drifted: {[(r['name'], t is tpl) for r, t, _ in pips]}")
+    pip_ids = {f"[resourceId('Microsoft.Network/publicIPAddresses', {_expr(r['name'])})]" for r, _, _ in pips}
+    for pip, _, _ in pips:
+        assert (pip.get("sku"), pip.get("properties")) == EXPECTED_PUBLIC_IP, f"public IP drifted: {pip['name']}"
+    p = fw["properties"]
+    assert set(p) == {"sku", "firewallPolicy", "ipConfigurations", "managementIpConfiguration"}, (
+        f"firewall properties drifted: {sorted(p)}")
+    assert p["sku"] == {"name": "AZFW_VNet", "tier": "Basic"}, f"firewall SKU drifted: {p['sku']}"
+    ipcs = p["ipConfigurations"]
+    assert len(ipcs) == 1, f"firewall IP configurations drifted: {ipcs}"
+    configs = {"data": (ipcs[0], "firewallSubnetId", FW_SUBNET_NAME),
+               "management": (p["managementIpConfiguration"], "firewallManagementSubnetId", FW_MGMT_SUBNET_NAME)}
+    attached = set()
+    for role, (ipc, param, subnet) in configs.items():
+        assert set(ipc) == {"name", "properties"} and set(ipc["properties"]) == {"subnet", "publicIPAddress"}, (
+            f"firewall {role} IP configuration drifted: {ipc}")
+        assert ipc["properties"]["subnet"] == {"id": f"[parameters('{param}')]"}, (
+            f"firewall {role} subnet drifted: {ipc['properties']['subnet']}")
+        _check_subnet_wiring(main, passed.get(param, ""), subnet, f"firewall {role}")
+        attached.add(ipc["properties"]["publicIPAddress"].get("id"))
+    assert attached == pip_ids, f"public IP not attached to the firewall: {sorted(pip_ids - attached)} {sorted(attached)}"
+
+    # Policy and rules.
+    (policy,) = [r for r in _resources(tpl) if r["type"] == "Microsoft.Network/firewallPolicies"]
+    assert p["firewallPolicy"] == {"id": f"[resourceId('Microsoft.Network/firewallPolicies', {_expr(policy['name'])})]"}, (
+        f"firewall policy drifted: {p['firewallPolicy']}")
+    assert _passed_literal(deployment, policy["name"]) == FIREWALL_POLICY, f"firewall policy name drifted: {policy['name']}"
+    assert policy["properties"] == EXPECTED_FIREWALL_POLICY_PROPERTIES, f"firewall policy drifted: {policy['properties']}"
+    params = {"infraSubnetPrefix": "<infra>", "sandboxSubnetPrefix": "<sandbox>", "policyName": FIREWALL_POLICY}
+    variables = {**tpl.get("variables", {}), "entraLoginHost": ENTRA_LOGIN_HOST}
+    assert tpl.get("variables", {}).get("entraLoginHost") == ENTRA_LOGIN_HOST_EXPR, (
+        f"Entra login host drifted: {tpl.get('variables', {}).get('entraLoginHost')}")
+    groups = {}
+    for rcg in [r for r in _resources(tpl) if r["type"] == "Microsoft.Network/firewallPolicies/ruleCollectionGroups"]:
+        policy_name, _, gname = _arm_eval(rcg["name"], variables, params).partition("/")
+        assert policy_name == FIREWALL_POLICY, f"rule collection group is not on the policy: {rcg['name']}"
+        assert set(rcg) <= {"type", "apiVersion", "name", "properties", "dependsOn"}, f"rule collection group drifted: {gname}"
+        groups[gname] = rcg
+    rules = _firewall_rules({g: r["properties"] for g, r in groups.items()}, lambda v: _arm_eval(v, variables, params))
+    _check_firewall_fqdns(rules)
+    assert set(rules) == set(EXPECTED_FIREWALL_RULES), f"firewall rule collection groups drifted: {sorted(rules)}"
+    for gname, want in EXPECTED_FIREWALL_RULES.items():
+        assert rules[gname] == want, f"firewall rules drifted: {gname}: {rules[gname]}"
+    # Order: the deny-all group after the platform group, the firewall after both.
+    assert symbols.get(id(groups["rcg-platform"])) in groups["rcg-deny-all"].get("dependsOn", []), (
+        "deny-all rule collection group is not ordered after the platform group")
+    assert {symbols.get(id(g)) for g in groups.values()} <= set(fw.get("dependsOn", [])), (
+        f"firewall is not ordered after its rule collection groups: {fw.get('dependsOn')}")
+
+    # Sources and next hop: main's prefixes and its one firewall IP, unchanged.
+    for name in ("infraSubnetPrefix", "sandboxSubnetPrefix"):
+        assert passed.get(name) == f"[parameters('{name}')]", f"firewall {name} is not main's parameter: {passed.get(name)}"
+    assert passed.get("expectedPrivateIp") == "[variables('firewallPrivateIp')]", (
+        f"firewall expectedPrivateIp is not main's: {passed.get('expectedPrivateIp')}")
+    guard = tpl.get("outputs", {}).get("privateIp", {}).get("value")
+    assert guard == EXPECTED_FIREWALL_IP_GUARD, f"firewall private IP guard drifted: {guard}"
+    types = sorted(r["type"] for r in _resources(tpl))
+    assert types == FIREWALL_MODULE_TYPES, f"firewall module drifted: {types}"
+
+
+def _check_dns_parent_rule(domains) -> None:
+    """The WI#19 record's parent rule: every allowlist entry is an exact name, never a zone others
+    can create names in nor a parent of one (an entry covers its whole subtree), except the stated
+    privatelink.azurecr.io exception. Checked ahead of the exact allowlist."""
+    for domain in domains:
+        name = domain.rstrip(".").lower()
+        assert name and "*" not in name and "." in name, f"DNS allowlist entry is not an exact name: {domain!r}"
+        if name in DNS_STATED_EXCEPTIONS:
+            continue
+        for zone in CUSTOMER_NAMEABLE_ZONES:
+            assert not (zone == name or zone.endswith("." + name)), (
+                f"DNS allowlist entry {domain!r} is or contains the customer-nameable zone {zone}")
+
+
+def _check_dns_rule_actions(rules: dict[str, tuple]) -> None:
+    """Every rule enabled, none Alert, and `.` Block at the lowest priority (checked ahead of the
+    exact rule set): Alert permits the query, so `.` must never be Alert or Allow."""
+    for name, (priority, action, _, state, domains) in rules.items():
+        if "." in domains:
+            assert action == "Block", f"'.' is not Block: {action} ({name})"
+            assert priority == max(r[0] for r in rules.values()), f"'.' is not the lowest-priority rule: {name}"
+        assert state == "Enabled", f"DNS rule {name} is not enabled: {state}"
+        assert action in ("Allow", "Block"), f"DNS rule {name} is {action}"
+    assert any("." in r[4] and r[1] == "Block" for r in rules.values()), "no rule blocks '.'"
+
+
+def _check_dns_policy(main: dict) -> None:
+    """The VNet's DNS resolver policy: one policy, declared in one module with its allow and
+    block-all lists, their rules, one VNet link to the PoC VNet and its diagnostic setting; plus
+    the gateway entry (list and rule) the gateway DNS module adds to that same policy. Rules are
+    exactly EXPECTED_DNS_RULES, all enabled, none Alert, `.` Block at 65000; the allowlist is
+    exactly EXPECTED_DNS_ALLOWLIST under the parent rule. The link is created after the rules, the
+    module after the registries' module, and both environments after the module."""
+    policies = _tree_all(main, "Microsoft.Network/dnsResolverPolicies")
+    assert len(policies) == 1, f"expected one DNS resolver policy in the tree, got {len(policies)}"
+    policy, tpl, deployment = policies[0]
+    assert deployment is not None and _passed_literal(deployment, policy["name"]) == DNS_POLICY, (
+        f"DNS policy name drifted: {policy['name']}")
+    assert policy.get("properties") in ({}, None), f"DNS policy properties drifted: {policy.get('properties')}"
+    passed = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()}
+    symbols = {id(r): k for k, r in tpl["resources"].items()} if isinstance(tpl["resources"], dict) else {}
+
+    # The registries' names, as main passes them to the registries' module.
+    for param, role in (("gatewayRegistryName", "gateway"), ("sandboxRegistryName", "sandbox")):
+        assert passed.get(param) == REGISTRIES[role][1], f"DNS policy {param} is not the registry's name: {passed.get(param)}"
+    assert tpl.get("variables", {}).get("entraLoginHost") == ENTRA_LOGIN_HOST_EXPR, (
+        f"Entra login host drifted: {tpl.get('variables', {}).get('entraLoginHost')}")
+    variables = {**tpl.get("variables", {}), "entraLoginHost": ENTRA_LOGIN_HOST}
+    params = {"name": DNS_POLICY, "gatewayRegistryName": "<gateway-registry>", "sandboxRegistryName": "<sandbox-registry>"}
+
+    # Domain lists, by literal name, anywhere in the tree.
+    lists: dict[str, list] = {}
+    for dl, dl_tpl, _ in _tree_all(main, "Microsoft.Network/dnsResolverDomainLists"):
+        assert dl["name"] not in lists, f"duplicate DNS domain list: {dl['name']}"
+        assert set(dl["properties"]) == {"domains"}, f"DNS domain list drifted: {dl['name']}: {sorted(dl['properties'])}"
+        lists[dl["name"]] = (dl, dl_tpl)
+
+    # Rules: those on the declared policy, and the gateway module's rule on the existing reference
+    # to it (whose name must be wired from this module's name output).
+    rules: dict[str, tuple] = {}
+    for rule, r_tpl, r_dep in _tree_all(main, "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules"):
+        if r_tpl is tpl:
+            r_params = params
+        else:
+            (ref,) = [r for r in _resources(r_tpl) if r.get("existing") and r["type"] == "Microsoft.Network/dnsResolverPolicies"]
+            m = re.fullmatch(r"\[parameters\('(\w+)'\)\]", ref["name"])
+            wired = r_dep["properties"]["parameters"].get(m.group(1) if m else "", {}).get("value", "")
+            source, output = _module_output(main, wired)
+            assert source is deployment and tpl["outputs"][output]["value"] == "[parameters('name')]", (
+                f"DNS rule {rule['name']} is not on the PoC policy: {wired}")
+            r_params = {m.group(1): DNS_POLICY}
+        policy_name, _, rname = _arm_eval(rule["name"], {}, r_params).partition("/")
+        assert policy_name == DNS_POLICY, f"DNS rule {rule['name']} is not on the PoC policy"
+        rp = rule["properties"]
+        assert set(rp) == {"priority", "action", "dnsResolverDomainLists", "dnsSecurityRuleState"}, (
+            f"DNS rule {rname} drifted: {sorted(rp)}")
+        refs = [x.get("id") for x in rp["dnsResolverDomainLists"]]
+        m = [re.fullmatch(r"\[resourceId\('Microsoft\.Network/dnsResolverDomainLists', '([\w-]+)'\)\]", x or "") for x in refs]
+        assert len(m) == 1 and m[0] and m[0].group(1) in lists and lists[m[0].group(1)][1] is r_tpl, (
+            f"DNS rule {rname} domain lists drifted: {refs}")
+        list_name = m[0].group(1)
+        domains = lists[list_name][0]["properties"]["domains"]
+        rules[rname] = (rp["priority"], (rp["action"] or {}).get("actionType"), list_name, rp["dnsSecurityRuleState"],
+                        domains)
+        assert set(rp["action"] or {}) == {"actionType"}, f"DNS rule {rname} action drifted: {rp['action']}"
+    _check_dns_rule_actions(rules)
+    assert {k: v[:3] for k, v in rules.items()} == EXPECTED_DNS_RULES, f"DNS rules drifted: { {k: v[:3] for k, v in rules.items()} }"
+    assert set(lists) == {v[2] for v in EXPECTED_DNS_RULES.values()}, f"DNS domain lists drifted: {sorted(lists)}"
+
+    # The lists' contents.
+    allow = [d.replace(_const("location"), "<location>") for d in
+             _arm_eval(lists["dnsdl-lf-allow"][0]["properties"]["domains"], variables, params)]
+    _check_dns_parent_rule(allow)
+    assert tuple(allow) == EXPECTED_DNS_ALLOWLIST, f"DNS allowlist drifted: {allow}"
+    assert tuple(lists["dnsdl-lf-block-all"][0]["properties"]["domains"]) == DNS_BLOCK_ALL, (
+        f"DNS block-all list drifted: {lists['dnsdl-lf-block-all'][0]['properties']['domains']}")
+    gw_list, gw_tpl = lists["dnsdl-lf-gateway"]
+    assert gw_list["properties"]["domains"] == ["[format('{0}.', parameters('zoneName'))]"], (
+        f"DNS gateway list drifted: {gw_list['properties']['domains']}")
+    (zone,) = [r for r in _resources(gw_tpl) if r["type"] == GATEWAY_DNS_TYPES["zone"]]
+    assert zone["name"] == "[parameters('zoneName')]", "DNS gateway list is not the gateway DNS zone's name"
+
+    # One VNet link, to the PoC VNet, created after the rules.
+    links = _tree_all(main, "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks")
+    assert len(links) == 1 and links[0][1] is tpl, f"DNS policy has {len(links)} VNet links"
+    link = links[0][0]
+    assert link["name"] == f"[format('{{0}}/{{1}}', {_expr(policy['name'])}, 'vnet-link')]", f"DNS link drifted: {link['name']}"
+    assert link["properties"] == {"virtualNetwork": {"id": "[parameters('vnetId')]"}}, f"DNS link drifted: {link['properties']}"
+    _check_vnet_wiring(main, passed.get("vnetId", ""), "DNS policy")
+    rule_symbols = {symbols.get(id(r)) for r, t, _ in _tree_all(main, "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules")
+                    if t is tpl}
+    assert None not in rule_symbols and rule_symbols <= set(link.get("dependsOn", [])), (
+        f"DNS policy link is not ordered after its rules: {link.get('dependsOn')}")
+
+    # Ordering in main: after the registries' module (VNet links), before both environments.
+    main_symbols = {id(r): k for k, r in main["resources"].items()}
+    dns_symbol, fw_symbol = main_symbols[id(deployment)], main_symbols[id(_tree_one(main, "Microsoft.Network/azureFirewalls")[2])]
+    acr_symbol = main_symbols[id(_registries(main)["gateway"][2])]
+    assert acr_symbol in deployment.get("dependsOn", []), f"DNS policy module is not ordered after the registries' module"
+    for name, (_, _, env_dep) in _environments(main).items():
+        for symbol, what in ((dns_symbol, "the DNS policy"), (fw_symbol, "the firewall")):
+            assert symbol in env_dep.get("dependsOn", []), f"environment {name} is not ordered after {what}"
+    types = sorted(r["type"] for r in _resources(tpl))
+    assert types == DNS_POLICY_MODULE_TYPES, f"DNS policy module drifted: {types}"
+
+
+def _check_flow_logs(main: dict) -> None:
+    """One VNet flow log, on snet-aca-sandbox (wired by name), after the DNS policy and firewall
+    modules, the only resource of its module, a child of the subscription's existing Network
+    Watcher (NetworkWatcher_<region>; the module's resource group is _check_placement's),
+    writing to the PoC's one storage account (wired from its module's id output): enabled, JSON
+    v2, 30-day retention, no traffic analytics. The storage account is pinned exactly: no shared
+    key, network ACL deny with the trusted-service bypass only, TLS 1.2, HTTPS only, no
+    anonymous blob access, no cross-tenant replication."""
+    fls = _tree_all(main, "Microsoft.Network/networkWatchers/flowLogs")
+    assert len(fls) == 1, f"expected one flow log in the tree, got {len(fls)}"
+    fl, tpl, deployment = fls[0]
+    passed = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()}
+    (watcher,) = [r for r in _resources(tpl) if r.get("existing")]
+    assert watcher == {"existing": True, "type": "Microsoft.Network/networkWatchers", "apiVersion": "2024-05-01",
+                       "name": "[variables('networkWatcherName')]"}, f"Network Watcher reference drifted: {watcher}"
+    assert tpl.get("variables", {}).get("networkWatcherName") == "[format('NetworkWatcher_{0}', variables('location'))]", (
+        f"Network Watcher name drifted: {tpl.get('variables', {}).get('networkWatcherName')}")
+    assert _const("networkWatcherName") == "NetworkWatcher_${location}", "Network Watcher name constant drifted"
+    assert fl["name"] == "[format('{0}/{1}', variables('networkWatcherName'), parameters('name'))]", (
+        f"flow log is not on the Network Watcher: {fl['name']}")
+    assert passed.get("name") == FLOW_LOG_NAME, f"flow log name drifted: {passed.get('name')}"
+    assert fl["properties"] == EXPECTED_FLOW_LOG_PROPERTIES, f"flow log drifted: {fl['properties']}"
+    retention = tpl["parameters"].get("retentionDays", {})
+    assert retention.get("defaultValue") == FLOW_LOG_RETENTION_DAYS and "retentionDays" not in passed, (
+        f"flow log retention drifted: {retention} {passed.get('retentionDays')}")
+    _check_subnet_wiring(main, passed.get("targetSubnetId", ""), SANDBOX_SUBNET_NAME, "flow log")
+    # Ordering: after the DNS policy module (its VNet link follows the registry zone's link) and
+    # the firewall (the last subnet join), so the flow log does not race those VNet operations.
+    # The gateway DNS zone's link comes later and is not ordered against the flow log.
+    main_symbols = {id(r): k for k, r in main["resources"].items()}
+    for rtype, what in (("Microsoft.Network/dnsResolverPolicies", "the DNS policy"),
+                        ("Microsoft.Network/azureFirewalls", "the firewall")):
+        symbol = main_symbols[id(_tree_one(main, rtype)[2])]
+        assert symbol in deployment.get("dependsOn", []), f"flow log is not ordered after {what}"
+
+    stores = _tree_all(main, "Microsoft.Storage/storageAccounts")
+    assert len(stores) == 1, f"expected one storage account in the tree, got {len(stores)}"
+    st, st_tpl, st_dep = stores[0]
+    assert [r["type"] for r in _resources(st_tpl)] == ["Microsoft.Storage/storageAccounts"], "flow-log storage module drifted"
+    assert (st.get("kind"), st.get("sku"), st.get("properties")) == EXPECTED_STORAGE, (
+        f"flow-log storage drifted: {st.get('kind')} {st.get('sku')} {st.get('properties')}")
+    try:
+        source, output = _module_output(main, passed.get("storageAccountId", ""))
+    except AssertionError:
+        raise AssertionError(f"flow log storage is not wired from the storage module: {passed.get('storageAccountId')}") from None
+    want = f"[resourceId('Microsoft.Storage/storageAccounts', {_expr(st['name'])})]"
+    assert source is st_dep and st_tpl.get("outputs", {}).get(output, {}).get("value") == want, (
+        f"flow log storage is not the PoC storage account: {output}")
+
+
+def _check_probe_job(main: dict) -> None:
+    """Exactly one job definition, the probe job: alone in its module, in the sandbox environment
+    (wired from that environment module's id output), no identity, the image pinned by digest to
+    exactly PROBE_IMAGE, and exactly the pinned properties (no secrets, registries, volumes or
+    ingress). Created after the gateway DNS module, so every DNS rule is in place first."""
+    jobs = _tree_all(main, "Microsoft.App/jobs")
+    assert len(jobs) == 1, f"job definitions drifted: {len(jobs)} (the probe job is the only one)"
+    job, tpl, deployment = jobs[0]
+    assert [r["type"] for r in _resources(tpl)] == ["Microsoft.App/jobs"], "probe job module drifted"
+    assert _passed_literal(deployment, job["name"]) == PROBE_JOB, f"probe job name drifted: {job['name']}"
+    assert "identity" not in job, f"probe job carries an identity: {job.get('identity')}"
+    props = copy.deepcopy(job.get("properties") or {})
+    containers = (props.get("template") or {}).get("containers") or [{}]
+    image = _arm_eval(containers[0].get("image", ""), tpl.get("variables", {}), {})
+    assert re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", str(image)), f"probe job image is not pinned by digest: {image}"
+    assert image == PROBE_IMAGE, f"probe job image drifted: {image}"
+    containers[0]["image"] = image
+    assert props == EXPECTED_PROBE_JOB_PROPERTIES, f"probe job drifted: {props}"
+    env = _app_environment(main, job, tpl, deployment)
+    assert env == SANDBOX_ENV, f"probe job is not in the sandbox environment: {env}"
+    gw_dns = _tree_one(main, GATEWAY_DNS_TYPES["wildcard"])[2]
+    gw_symbol = next(k for k, r in main["resources"].items() if r is gw_dns)
+    assert gw_symbol in deployment.get("dependsOn", []), f"probe job is not ordered after the gateway DNS module"
 
 
 TREE_CHECKS = {
@@ -1299,6 +2067,12 @@ TREE_CHECKS = {
     "identities": _check_identities,
     "credentials": _check_credentials,
     "placement": _check_placement,
+    # WI#16
+    "routes": _check_routes,
+    "firewall": _check_firewall,
+    "dns_policy": _check_dns_policy,
+    "flow_logs": _check_flow_logs,
+    "probe_job": _check_probe_job,
 }
 
 
@@ -1341,7 +2115,8 @@ def _check_region_literals(main: Path) -> None:
 def _check_source_credentials(main: Path) -> None:
     """No list*() call, secure parameter or credential-shaped property in any source."""
     for path in _bicep_sources(main):
-        code = _strip_comments(path.read_text())
+        # The one exception: shared-key access switched OFF on the flow-log storage (WI#16).
+        code = _strip_comments(path.read_text()).replace("allowSharedKeyAccess: false\n", "\n")
         assert not re.search(r"\blist[A-Za-z]*\(", code), f"{path.name}: calls a list*() key/secret function"
         assert "@secure" not in code, f"{path.name}: declares a secure (secret) parameter"
         assert not re.search(r"sharedKey|connectionString|password|accountKey|clientSecret|customerId|"
@@ -1362,7 +2137,9 @@ def test_templates_exist():
     names = {t.relative_to(INFRA).as_posix() for t in TEMPLATES}
     assert {"main.bicep", "constants.bicep", "modules/network.bicep",
             "modules/containerAppsEnv.bicep", "modules/acr.bicep",
-            "modules/logAnalytics.bicep", "modules/identities.bicep", "modules/gatewayDns.bicep"} <= names
+            "modules/logAnalytics.bicep", "modules/identities.bicep", "modules/gatewayDns.bicep",
+            "modules/firewall.bicep", "modules/dnsPolicy.bicep", "modules/flowLogStorage.bicep",
+            "modules/flowLogs.bicep", "modules/probeJob.bicep"} <= names
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda t: t.relative_to(INFRA).as_posix())
@@ -1436,8 +2213,9 @@ def test_nsg_limits_egress_to_gateway_path_and_aca_platform_tags():
     rule (NSGs do not filter 168.63.129.16); no Entra,
     Azure Monitor, Internet or AzureCloud rule. Gateway subnet: its own subnet, the gateway
     registry's endpoint and the platform tags, plus the sandbox subnet inbound on 443. Neither
-    has an ACR or Storage tag. Not gateway-only: the remaining platform tags are tenant-wide
-    (docs/poc-design.md residual risks; WI#16 closes it)."""
+    has an ACR or Storage tag. The NSGs alone are not gateway-only (the platform tags are
+    tenant-wide): WI#16's routes, firewall and DNS policy are the second layer, pinned by the
+    tests below (docs/poc-design.md, "Azure runtime")."""
     tpl, _ = _build(MAIN)
     _check_network(tpl)
 
@@ -1499,6 +2277,41 @@ def test_identities_are_user_assigned_managed_identities_only():
 def test_resources_are_placed_in_the_poc_region():
     tpl, _ = _build(MAIN)
     _check_placement(tpl)
+
+
+def test_route_tables_send_aca_egress_to_the_firewall_and_keep_registry_endpoints_direct():
+    """WI#16: each ACA subnet's route table sends 0.0.0.0/0 to the firewall's private IP (main's one
+    derivation) with route propagation off, and keeps its own registry endpoints on /32 VnetLocal."""
+    tpl, _ = _build(MAIN)
+    _check_routes(tpl)
+
+
+def test_firewall_allows_only_the_pinned_platform_fqdns_then_denies_all():
+    """WI#16: Basic, application rules only, per source subnet, then deny-all; its two public IPs
+    are the only ones; the routes' next hop is guarded at deployment."""
+    tpl, _ = _build(MAIN)
+    _check_firewall(tpl)
+
+
+def test_dns_resolver_policy_blocks_everything_outside_the_exact_allowlist():
+    """WI#16: `.` Block at 65000 from the first deploy (never Alert), the exact allowlist under the
+    parent rule, linked to the PoC VNet before either environment exists."""
+    tpl, _ = _build(MAIN)
+    _check_dns_policy(tpl)
+
+
+def test_flow_log_covers_the_sandbox_subnet_into_pinned_storage():
+    """WI#16: one flow log on snet-aca-sandbox (in the existing Network Watcher), writing to a
+    storage account without shared key or open network access."""
+    tpl, _ = _build(MAIN)
+    _check_flow_logs(tpl)
+
+
+def test_probe_job_is_the_only_job_digest_pinned_without_identity():
+    """WI#16: the probe job is the only job definition, in the sandbox environment, with no
+    identity and its image pinned to PROBE_IMAGE by digest."""
+    tpl, _ = _build(MAIN)
+    _check_probe_job(tpl)
 
 
 # Mutations of a scratch copy of infra/ (never the workspace); see MUTATIONS below.
@@ -1701,10 +2514,10 @@ MUTATIONS = {
     "b-acrpull-not-scoped-to-registry": (
         "modules/acr.bicep", "    scope: registry\n", "",
         "role_assignments", r"role assignment not scoped to the registry"),
-    # (c) a public IP.
+    # (c) a public IP besides the firewall's two (WI#16: the type is allowed, its count pinned).
     "c-public-ip": (
         "modules/network.bicep", _APPEND, _PUBLIC_IP,
-        "resource_inventory", r"resource types drifted: unexpected \['Microsoft.Network/publicIPAddresses'\]"),
+        "resource_inventory", r"resource counts drifted: .*'Microsoft.Network/publicIPAddresses': 3"),
     # (c) a second NSG (allowed type, extra declaration).
     "c-second-nsg": (
         "modules/network.bicep", _APPEND, _SECOND_NSG,
@@ -1939,7 +2752,7 @@ MUTATIONS = {
         "    publicNetworkAccessForQuery: 'Enabled'\n    features: {",
         "workspace", r"workspace properties drifted: .*'publicNetworkAccessForQuery'"),
     "decoy-law-region-elsewhere": (
-        _Decoy("modules/logAnalytics.bicep"), "  location: location\n", "  location: 'westeurope'\n",
+        _Decoy("modules/logAnalytics.bicep"), "  name: name\n  location: location\n", "  name: name\n  location: 'westeurope'\n",
         "placement", r"resource placed outside swedencentral: .*location=westeurope"),
     "decoy-law-list-keys-output": (
         _Decoy("modules/logAnalytics.bicep"), _APPEND, _LIST_KEYS_OUTPUT,
@@ -2047,7 +2860,8 @@ MUTATIONS = {
                  "          addressPrefix: privateEndpointSubnetPrefix\n          networkSecurityGroup: {\n"
                  "            id: privateEndpointNsg.id\n          }\n          privateEndpointNetworkPolicies: 'Enabled'\n"
                  "        }\n      }\n"))), None, None,
-        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox'\]"),
+        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox', 'AzureFirewallSubnet', "
+                   r"'AzureFirewallManagementSubnet'\]"),
     "network-subnet-names-swapped": (
         _Edits((("modules/network.bicep", "        name: subnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n",
                  "        name: privateEndpointSubnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n"),
@@ -2055,7 +2869,8 @@ MUTATIONS = {
                  "          addressPrefix: privateEndpointSubnetPrefix\n",
                  "        name: subnetName\n        properties: {\n          addressPrefix: privateEndpointSubnetPrefix\n"),
                 )), None, None,
-        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox'\]"),
+        "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox', 'AzureFirewallSubnet', "
+                   r"'AzureFirewallManagementSubnet'\]"),
     # Static endpoint IPs (security LOW-1): the rules target exactly the endpoint's two /32s.
     "decoy-network-pe-rule-whole-pe-subnet": (
         _Decoy("modules/network.bicep"),
@@ -2069,11 +2884,12 @@ MUTATIONS = {
         (_NSG_OUTBOUND_RULE % ("AllowAcrExtraEndpointOutbound", 152, "infraSubnetPrefix", "'10.40.1.8'"))
         + "      // ---- Gateway outbound: ACA platform dependencies",
         "network", r"nsg-lf-aca-infra Outbound rules drifted: .*'AllowAcrExtraEndpointOutbound'"),
-    "decoy-network-fourth-subnet": (
+    "decoy-network-extra-subnet": (
         _Decoy("modules/network.bicep"), "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n",
         "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n      {\n        name: 'snet-other'\n"
-        "        properties: {\n          addressPrefix: '10.40.3.0/27'\n        }\n      }\n",
-        "network", r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-other', 'snet-aca-sandbox'\]"),
+        "        properties: {\n          addressPrefix: '10.40.4.0/27'\n        }\n      }\n",
+        "network", r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-other', 'snet-aca-sandbox', "
+                   r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet'\]"),
     # WI#24: the sandbox NSG gets no tenant-wide, Entra, Azure Monitor or Internet route (checked on
     # its own, ahead of the exact rule set), and each subnet keeps its own NSG.
     "decoy-network-sandbox-internet-rule": (
@@ -2267,7 +3083,8 @@ MUTATIONS = {
         _Decoy("modules/acr.bicep"), "  dependsOn: [\n    privateEndpoint\n    dnsZoneGroup\n  ]\n", "",
         "private_link", r"sandbox private endpoint is not ordered after the gateway endpoint and its zone group"),
     "wiring-gateway-dns-parallel-to-acr": (
-        "main.bicep", "  dependsOn: [\n    acr\n  ]\n", "",
+        "main.bicep", "  // whose policy gains this module's rule, through dnsResolverPolicyName.)\n  dependsOn: [\n    acr\n  ]\n",
+        "  // whose policy gains this module's rule, through dnsResolverPolicyName.)\n",
         "gateway_dns", r"gateway DNS module is not ordered after the registries' module"),
     "wiring-gateway-destination-literal-to-network": (
         "main.bicep", "    gatewayDestinationPrefix: gatewayDestinationPrefix\n", "    gatewayDestinationPrefix: '10.40.0.0/16'\n",
@@ -2328,7 +3145,8 @@ MUTATIONS = {
         "        category: 'ContainerAppConsoleLogs'\n        enabled: false",
         "diagnostics", r"diagnostic log categories drifted: .*'ContainerAppConsoleLogs': False"),
     "wiring-network-prefix-not-main-param": (
-        "main.bicep", "    infraSubnetPrefix: infraSubnetPrefix\n", "    infraSubnetPrefix: '10.40.0.0/16'\n",
+        "main.bicep", "    subnetName: 'snet-aca-infra'\n    infraSubnetPrefix: infraSubnetPrefix\n",
+        "    subnetName: 'snet-aca-infra'\n    infraSubnetPrefix: '10.40.0.0/16'\n",
         "network", r"network infraSubnetPrefix is not main's parameter: 10\.40\.0\.0/16"),
     "wiring-main-subnet-prefix-default": (
         "main.bicep", "param infraSubnetPrefix string = '10.40.0.0/24'", "param infraSubnetPrefix string = '10.40.0.0/16'",
@@ -2355,13 +3173,307 @@ MUTATIONS = {
                 ("bicepconfig.json", _APPEND, _SILENCING_BICEPCONFIG))), None, None,
         "no_suppression", r"bicepconfig.json can silence diagnostics: .*/infra/bicepconfig.json"),
     "source-outside-infra-region-literal": (
-        _Decoy("modules/logAnalytics.bicep", outside=True), "  location: location\n", "  location: 'swedencentral'\n",
+        _Decoy("modules/logAnalytics.bicep", outside=True), "  name: name\n  location: location\n",
+        "  name: name\n  location: 'swedencentral'\n",
         "region_literals", r"logAnalyticsDecoy.bicep: hardcodes 'swedencentral'"),
     "source-outside-infra-credential": (
         _Decoy("modules/containerAppsEnv.bicep", outside=True), "      destination: 'azure-monitor'\n",
         "      destination: 'azure-monitor'\n      logAnalyticsConfiguration: {\n"
         "        customerId: 'not-a-real-id'\n      }\n",
         "source_credentials", r"containerAppsEnvDecoy.bicep: credential-shaped property"),
+    # ---- WI#16: firewall (application rules per subnet, deny-all last, public IPs only on it)
+    "decoy-firewall-wildcard-over-customer-zone": (
+        _Decoy("modules/firewall.bicep"), "  'acs-mirror.azureedge.net'\n]\n", "  'acs-mirror.azureedge.net'\n  '*.azurefd.net'\n]\n",
+        "firewall", r"wildcard FQDN over a customer-nameable zone: \*\.azurefd\.net"),
+    "decoy-firewall-extra-application-rule": (
+        _Decoy("modules/firewall.bicep"), "            targetFqdns: platformFqdns\n          }\n",
+        "            targetFqdns: platformFqdns\n          }\n          {\n            ruleType: 'ApplicationRule'\n"
+        "            name: 'sandbox-extra'\n            sourceAddresses: [\n              sandboxSubnetPrefix\n            ]\n"
+        "            protocols: [\n              {\n                protocolType: 'Https'\n                port: 443\n"
+        "              }\n            ]\n            targetFqdns: [\n              'example.com'\n            ]\n          }\n",
+        "firewall", r"firewall rules drifted: rcg-platform: .*'sandbox-extra'"),
+    "decoy-firewall-sandbox-gets-entra": (
+        _Decoy("modules/firewall.bicep"), "            sourceAddresses: [\n              infraSubnetPrefix\n            ]\n",
+        "            sourceAddresses: [\n              sandboxSubnetPrefix\n            ]\n",
+        "firewall", r"firewall rules drifted: rcg-platform: .*'gateway-aca-platform': \(\('<sandbox>',\)"),
+    "firewall-deny-all-removed": (
+        _Edits((("modules/firewall.bicep", "// After the platform group: rule collection groups of one policy deploy one at a time.\n"
+                 "resource denyAll", "/* deny-all removed\nresource denyAll"),
+                ("modules/firewall.bicep", "// After both rule collection groups, so the firewall never passes traffic without them.",
+                 "*/\n// After both rule collection groups, so the firewall never passes traffic without them."),
+                ("modules/firewall.bicep", "    platformRules\n    denyAll\n  ]", "    platformRules\n  ]"))), None, None,
+        "firewall", r"firewall rule collection groups drifted: \['rcg-platform'\]"),
+    "decoy-firewall-deny-all-allows": (
+        _Decoy("modules/firewall.bicep"), "        action: {\n          type: 'Deny'\n        }",
+        "        action: {\n          type: 'Allow'\n        }",
+        "firewall", r"firewall allow rule deny-all targets every FQDN"),
+    "decoy-firewall-network-rule": (
+        _Decoy("modules/firewall.bicep"),
+        "      {\n        ruleCollectionType: 'FirewallPolicyFilterRuleCollection'\n        name: 'gateway-platform'\n",
+        "      {\n        ruleCollectionType: 'FirewallPolicyFilterRuleCollection'\n        name: 'sandbox-network'\n"
+        "        priority: 105\n        action: {\n          type: 'Allow'\n        }\n        rules: [\n          {\n"
+        "            ruleType: 'NetworkRule'\n            name: 'sandbox-any'\n            sourceAddresses: [\n"
+        "              sandboxSubnetPrefix\n            ]\n            destinationAddresses: [\n              '*'\n"
+        "            ]\n            destinationPorts: [\n              '*'\n            ]\n            ipProtocols: [\n"
+        "              'Any'\n            ]\n          }\n        ]\n      }\n"
+        "      {\n        ruleCollectionType: 'FirewallPolicyFilterRuleCollection'\n        name: 'gateway-platform'\n",
+        "firewall", r"firewall rule sandbox-any is not an application rule: NetworkRule"),
+    "decoy-firewall-sku-standard": (
+        _Decoy("modules/firewall.bicep"), "      name: 'AZFW_VNet'\n      tier: 'Basic'", "      name: 'AZFW_VNet'\n      tier: 'Standard'",
+        "firewall", r"firewall SKU drifted: .*'Standard'"),
+    "decoy-firewall-threat-intel-off": (
+        _Decoy("modules/firewall.bicep"), "    threatIntelMode: 'Alert'", "    threatIntelMode: 'Off'",
+        "firewall", r"firewall policy drifted: .*'threatIntelMode': 'Off'"),
+    "decoy-firewall-mgmt-public-ip-elsewhere": (
+        _Decoy("modules/firewall.bicep"), "          id: managementPublicIp.id\n",
+        "          id: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/providers/"
+        "Microsoft.Network/publicIPAddresses/pip-other'\n",
+        "firewall", r"public IP not attached to the firewall: .*pip-\{0\}-mgmt"),
+    "public-ip-elsewhere": (
+        "modules/network.bicep", _APPEND, _PUBLIC_IP,
+        "firewall", r"public IPs drifted: .*'pip-sneaky', False"),
+    "decoy-firewall-private-ip-guard-removed": (
+        _Decoy("modules/firewall.bicep"),
+        "output privateIp string = privateIp == expectedPrivateIp\n  ? privateIp\n"
+        "  : fail('firewall private IP ${privateIp} is not the routes\\' next hop ${expectedPrivateIp}')\n",
+        "output privateIp string = privateIp\n",
+        "firewall", r"firewall private IP guard drifted"),
+    "wiring-firewall-on-sandbox-subnet": (
+        "main.bicep", "    firewallSubnetId: network.outputs.firewallSubnetId\n", "    firewallSubnetId: network.outputs.sandboxSubnetId\n",
+        "firewall", r"firewall data subnet output is not the pinned subnet: sandboxSubnetId"),
+    "wiring-firewall-expected-ip-literal": (
+        "main.bicep", "    expectedPrivateIp: firewallPrivateIp\n", "    expectedPrivateIp: '10.40.3.5'\n",
+        "firewall", r"firewall expectedPrivateIp is not main's: 10\.40\.3\.5"),
+    # ---- WI#16: route tables (default to the firewall, registry endpoints direct, nothing wider)
+    "decoy-network-route-removed": (
+        _Decoy("modules/network.bicep"),
+        "      {\n        name: 'registry-endpoint-direct'\n        properties: {\n"
+        "          addressPrefix: '${sandboxRegistryEndpointIp}/32'\n          nextHopType: 'VnetLocal'\n        }\n      }\n", "",
+        "routes", r"route table rt-lf-aca-sandbox routes drifted"),
+    "decoy-network-route-widened-over-registry-endpoints": (
+        _Decoy("modules/network.bicep"), "          addressPrefix: '${sandboxRegistryEndpointIp}/32'\n          nextHopType: 'VnetLocal'\n",
+        "          addressPrefix: privateEndpointSubnetPrefix\n          nextHopType: 'VirtualAppliance'\n"
+        "          nextHopIpAddress: firewallPrivateIp\n",
+        "routes", r"route table rt-lf-aca-sandbox routes drifted: .*privateEndpointSubnetPrefix"),
+    "decoy-network-default-route-removed": (
+        _Decoy("modules/network.bicep"),
+        "  name: routeTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: true\n"
+        "    routes: [\n      {\n        name: 'default-to-firewall'\n        properties: {\n          addressPrefix: '0.0.0.0/0'\n"
+        "          nextHopType: 'VirtualAppliance'\n          nextHopIpAddress: firewallPrivateIp\n        }\n      }\n",
+        "  name: routeTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: true\n"
+        "    routes: [\n",
+        "routes", r"route table rt-lf-aca-infra routes drifted"),
+    "decoy-network-default-route-to-internet": (
+        _Decoy("modules/network.bicep"),
+        "  name: sandboxRouteTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: true\n"
+        "    routes: [\n      {\n        name: 'default-to-firewall'\n        properties: {\n          addressPrefix: '0.0.0.0/0'\n"
+        "          nextHopType: 'VirtualAppliance'\n          nextHopIpAddress: firewallPrivateIp\n",
+        "  name: sandboxRouteTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: true\n"
+        "    routes: [\n      {\n        name: 'default-to-firewall'\n        properties: {\n          addressPrefix: '0.0.0.0/0'\n"
+        "          nextHopType: 'Internet'\n",
+        "routes", r"route table rt-lf-aca-sandbox routes drifted: .*'Internet'"),
+    "decoy-network-route-propagation-on": (
+        _Decoy("modules/network.bicep"),
+        "  name: sandboxRouteTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: true",
+        "  name: sandboxRouteTableName\n  location: location\n  tags: tags\n  properties: {\n    disableBgpRoutePropagation: false",
+        "routes", r"route table rt-lf-aca-sandbox propagates gateway routes"),
+    "wiring-firewall-private-ip-index": (
+        "main.bicep", "var firewallPrivateIp = cidrHost(firewallSubnetPrefix, 3)", "var firewallPrivateIp = cidrHost(firewallSubnetPrefix, 4)",
+        "routes", r"firewall private IP drifted: \[cidrHost\(parameters\('firewallSubnetPrefix'\), 4\)\]"),
+    "wiring-network-firewall-ip-literal": (
+        "main.bicep", "    firewallPrivateIp: firewallPrivateIp\n", "    firewallPrivateIp: '10.40.3.5'\n",
+        "routes", r"network firewallPrivateIp is not main's: 10\.40\.3\.5"),
+    # ---- WI#16: subnets (route table per ACA subnet; firewall subnets bare)
+    "decoy-network-sandbox-route-table-detached": (
+        _Decoy("modules/network.bicep"), "          routeTable: {\n            id: sandboxRouteTable.id\n          }\n", "",
+        "network", r"subnet properties drifted: snet-aca-sandbox"),
+    "decoy-network-gateway-route-table-on-sandbox-subnet": (
+        _Decoy("modules/network.bicep"), "            id: sandboxRouteTable.id\n", "            id: routeTable.id\n",
+        "network", r"subnet snet-aca-sandbox route table drifted: .*'routeTableName'"),
+    "decoy-network-firewall-subnet-nsg": (
+        _Decoy("modules/network.bicep"),
+        "        name: 'AzureFirewallSubnet'\n        properties: {\n          addressPrefix: firewallSubnetPrefix\n",
+        "        name: 'AzureFirewallSubnet'\n        properties: {\n          addressPrefix: firewallSubnetPrefix\n"
+        "          networkSecurityGroup: {\n            id: sandboxNsg.id\n          }\n",
+        "network", r"firewall subnet AzureFirewallSubnet drifted"),
+    "decoy-network-firewall-mgmt-subnet-route-table": (
+        _Decoy("modules/network.bicep"),
+        "        name: 'AzureFirewallManagementSubnet'\n        properties: {\n          addressPrefix: firewallManagementSubnetPrefix\n",
+        "        name: 'AzureFirewallManagementSubnet'\n        properties: {\n          addressPrefix: firewallManagementSubnetPrefix\n"
+        "          routeTable: {\n            id: sandboxRouteTable.id\n          }\n",
+        "network", r"firewall subnet AzureFirewallManagementSubnet drifted"),
+    "wiring-main-firewall-subnet-prefix-default": (
+        "main.bicep", "param firewallSubnetPrefix string = '10.40.3.0/26'", "param firewallSubnetPrefix string = '10.40.3.0/24'",
+        "network", r"main parameters drifted: .*'firewallSubnetPrefix': '10\.40\.3\.0/24'"),
+    # ---- WI#16: DNS resolver policy (`.` Block, exact allowlist, parent rule, linked, in order)
+    "dns-policy-unlinked": (
+        _Edits((("modules/dnsPolicy.bicep", "// After both rules: the link puts the policy into force for the whole VNet.\n"
+                 "resource vnetLink", "/* link removed\nresource vnetLink"),
+                ("modules/dnsPolicy.bicep", "resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {",
+                 "*/\nresource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {"))), None, None,
+        "dns_policy", r"DNS policy has 0 VNet links"),
+    "decoy-dns-block-all-alert": (
+        _Decoy("modules/dnsPolicy.bicep"), "      actionType: 'Block'", "      actionType: 'Alert'",
+        "dns_policy", r"'\.' is not Block: Alert \(block-all\)"),
+    "decoy-dns-block-all-allow": (
+        _Decoy("modules/dnsPolicy.bicep"), "      actionType: 'Block'", "      actionType: 'Allow'",
+        "dns_policy", r"'\.' is not Block: Allow \(block-all\)"),
+    "decoy-dns-block-all-disabled": (
+        _Decoy("modules/dnsPolicy.bicep"), "        id: blockList.id\n      }\n    ]\n    dnsSecurityRuleState: 'Enabled'",
+        "        id: blockList.id\n      }\n    ]\n    dnsSecurityRuleState: 'Disabled'",
+        "dns_policy", r"DNS rule block-all is not enabled: Disabled"),
+    "decoy-dns-parent-entry-azurecr-io": (
+        _Decoy("modules/dnsPolicy.bicep"), "      'privatelink.azurecr.io.'\n", "      'privatelink.azurecr.io.'\n      'azurecr.io.'\n",
+        "dns_policy", r"DNS allowlist entry 'azurecr\.io\.' is or contains the customer-nameable zone azurecr\.io"),
+    "decoy-dns-wildcard-entry": (
+        _Decoy("modules/dnsPolicy.bicep"), "      'privatelink.azurecr.io.'\n", "      'privatelink.azurecr.io.'\n      '*.example.com.'\n",
+        "dns_policy", r"DNS allowlist entry is not an exact name: '\*\.example\.com\.'"),
+    "decoy-dns-allowlist-extra-name": (
+        _Decoy("modules/dnsPolicy.bicep"), "      'privatelink.azurecr.io.'\n", "      'privatelink.azurecr.io.'\n      'example.com.'\n",
+        "dns_policy", r"DNS allowlist drifted: .*'example\.com\.'"),
+    "decoy-dns-link-before-rules": (
+        _Decoy("modules/dnsPolicy.bicep"), "  dependsOn: [\n    allowPlatform\n    blockAll\n  ]\n", "",
+        "dns_policy", r"DNS policy link is not ordered after its rules"),
+    "decoy-gateway-dns-allow-gateway-alert": (
+        _Decoy("modules/gatewayDns.bicep"), "      actionType: 'Allow'", "      actionType: 'Alert'",
+        "dns_policy", r"DNS rule allow-gateway is Alert"),
+    "decoy-gateway-dns-list-literal": (
+        _Decoy("modules/gatewayDns.bicep"), "      '${zoneName}.'\n", "      'evil.example.'\n",
+        "dns_policy", r"DNS gateway list drifted: \['evil\.example\.'\]"),
+    "wiring-dns-policy-linked-to-other-vnet": (
+        "main.bicep", "    vnetId: network.outputs.vnetId\n    gatewayRegistryName:",
+        "    vnetId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/providers/"
+        "Microsoft.Network/virtualNetworks/vnet-other'\n    gatewayRegistryName:",
+        "dns_policy", r"DNS policy is not linked to the PoC VNet: /subscriptions/.*vnet-other"),
+    "wiring-dns-registry-name-literal": (
+        "main.bicep", "    gatewayRegistryName: 'acrlfagentpoc${suffix}'\n", "    gatewayRegistryName: 'acrlfother'\n",
+        "dns_policy", r"DNS policy gatewayRegistryName is not the registry's name: acrlfother"),
+    "wiring-dns-policy-parallel-to-acr": (
+        "main.bicep", "    logAnalyticsWorkspaceId: egressLogs.outputs.id\n  }\n  dependsOn: [\n    acr\n  ]\n",
+        "    logAnalyticsWorkspaceId: egressLogs.outputs.id\n  }\n",
+        "dns_policy", r"DNS policy module is not ordered after the registries' module"),
+    "wiring-gateway-env-before-dns-policy": (
+        "main.bicep", "    infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'\n  }\n"
+        "  // Both egress layers are in force before the environment exists (WI#16).\n  dependsOn: [\n    firewall\n    dnsPolicy\n  ]\n",
+        "    infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'\n  }\n"
+        "  // Both egress layers are in force before the environment exists (WI#16).\n  dependsOn: [\n    firewall\n  ]\n",
+        "dns_policy", r"environment cae-lf-agent-poc is not ordered after the DNS policy"),
+    "wiring-sandbox-env-before-firewall": (
+        "main.bicep", "    infrastructureResourceGroupName: '${resourceGroupName}-aca-sandbox-infra'\n  }\n"
+        "  // Both egress layers are in force before the environment exists (WI#16).\n  dependsOn: [\n    firewall\n    dnsPolicy\n  ]\n",
+        "    infrastructureResourceGroupName: '${resourceGroupName}-aca-sandbox-infra'\n  }\n"
+        "  // Both egress layers are in force before the environment exists (WI#16).\n  dependsOn: [\n    dnsPolicy\n  ]\n",
+        "dns_policy", r"environment cae-lf-sandbox is not ordered after the firewall"),
+    # ---- WI#16: flow log (sandbox subnet, Network Watcher RG only) and its storage
+    "wiring-flow-log-on-gateway-subnet": (
+        "main.bicep", "    targetSubnetId: network.outputs.sandboxSubnetId\n", "    targetSubnetId: network.outputs.infraSubnetId\n",
+        "flow_logs", r"flow log subnet output is not the pinned subnet: infraSubnetId"),
+    "wiring-flow-log-storage-literal": (
+        "main.bicep", "    storageAccountId: flowLogStorage.outputs.id\n",
+        "    storageAccountId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/providers/"
+        "Microsoft.Storage/storageAccounts/stother'\n",
+        "flow_logs", r"flow log storage is not wired from the storage module: /subscriptions/"),
+    "decoy-flow-log-disabled": (
+        _Decoy("modules/flowLogs.bicep"), "    enabled: true\n    // Version 2", "    enabled: false\n    // Version 2",
+        "flow_logs", r"flow log drifted: .*'enabled': False"),
+    "decoy-flow-log-traffic-analytics": (
+        _Decoy("modules/flowLogs.bicep"), "    enabled: true\n    // Version 2",
+        "    flowAnalyticsConfiguration: {\n      networkWatcherFlowAnalyticsConfiguration: {\n        enabled: true\n"
+        "        workspaceResourceId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/"
+        "providers/Microsoft.OperationalInsights/workspaces/law-other'\n      }\n    }\n    enabled: true\n    // Version 2",
+        "flow_logs", r"flow log drifted: .*'flowAnalyticsConfiguration'"),
+    "decoy-flow-log-short-retention": (
+        _Decoy("modules/flowLogs.bicep"), "param retentionDays int = 30", "param retentionDays int = 1",
+        "flow_logs", r"flow log retention drifted: .*'defaultValue': 1"),
+    "decoy-storage-network-acl-allow": (
+        _Decoy("modules/flowLogStorage.bicep"), "      defaultAction: 'Deny'", "      defaultAction: 'Allow'",
+        "flow_logs", r"flow-log storage drifted: .*'defaultAction': 'Allow'"),
+    "decoy-storage-tls-1-0": (
+        _Decoy("modules/flowLogStorage.bicep"), "    minimumTlsVersion: 'TLS1_2'", "    minimumTlsVersion: 'TLS1_0'",
+        "flow_logs", r"flow-log storage drifted: .*'minimumTlsVersion': 'TLS1_0'"),
+    "decoy-storage-shared-key-on": (
+        _Decoy("modules/flowLogStorage.bicep"), "    allowSharedKeyAccess: false", "    allowSharedKeyAccess: true",
+        "credentials", r"credential-shaped property: allowSharedKeyAccess on \[parameters\('name'\)\]"),
+    "source-storage-shared-key-on": (
+        "modules/flowLogStorage.bicep", "    allowSharedKeyAccess: false", "    allowSharedKeyAccess: true",
+        "source_credentials", r"flowLogStorage.bicep: credential-shaped property"),
+    "wiring-flow-log-in-poc-rg": (
+        "main.bicep", "  scope: resourceGroup(networkWatcherResourceGroupName)\n", "  scope: rg\n",
+        "placement", r"flow-log module is not in the Network Watcher resource group: lf-poc-flow-logs"),
+    "wiring-logs-module-in-network-watcher-rg": (
+        "main.bicep", "  name: 'lf-poc-logs'\n  scope: rg\n", "  name: 'lf-poc-logs'\n  scope: resourceGroup(networkWatcherResourceGroupName)\n",
+        "placement", r"module deployed outside the PoC resource group: lf-poc-logs -> NetworkWatcherRG declares"),
+    # ---- WI#16: the probe job (the only job; sandbox environment; no identity; digest-pinned)
+    "decoy-probe-job-identity": (
+        _Decoy("modules/probeJob.bicep"), "  tags: tags\n  properties: {\n    environmentId: environmentId",
+        "  tags: tags\n  identity: {\n    type: 'SystemAssigned'\n  }\n  properties: {\n    environmentId: environmentId",
+        "probe_job", r"probe job carries an identity: \{'type': 'SystemAssigned'\}"),
+    "decoy-probe-job-unpinned-image": (
+        _Decoy("modules/probeJob.bicep"),
+        "var image = 'mcr.microsoft.com/azurelinux/base/core@sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31'",
+        "var image = 'mcr.microsoft.com/azurelinux/base/core:3.0'",
+        "probe_job", r"probe job image is not pinned by digest: mcr\.microsoft\.com/azurelinux/base/core:3\.0"),
+    "decoy-probe-job-other-digest": (
+        _Decoy("modules/probeJob.bicep"),
+        "@sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31'",
+        "@sha256:83b8ecd1ff508ed8e0fa4f72a98c59dd12e979fc878f2052548e76dbb122acbc'",
+        "probe_job", r"probe job image drifted: .*83b8ecd1"),
+    "decoy-probe-job-registry-credential": (
+        _Decoy("modules/probeJob.bicep"), "      replicaRetryLimit: 0\n",
+        "      replicaRetryLimit: 0\n      registries: [\n        {\n          server: 'mcr.microsoft.com'\n"
+        "          identity: 'system'\n        }\n      ]\n",
+        "probe_job", r"probe job drifted: .*'registries'"),
+    "decoy-probe-job-second-job": (
+        _Decoy("modules/probeJob.bicep"), _APPEND,
+        "\nresource job2 'Microsoft.App/jobs@2024-03-01' = {\n  name: '${name}-2'\n  location: location\n  tags: tags\n"
+        "  properties: {\n    environmentId: environmentId\n    configuration: {\n      triggerType: 'Manual'\n"
+        "      replicaTimeout: 600\n    }\n    template: {\n      containers: [\n        {\n          name: 'agent'\n"
+        "          image: image\n        }\n      ]\n    }\n  }\n}\n",
+        "probe_job", r"job definitions drifted: 2 \(the probe job is the only one\)"),
+    "wiring-probe-job-in-gateway-env": (
+        "main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n", "    environmentId: environment.outputs.id\n",
+        "probe_job", r"probe job is not in the sandbox environment: cae-lf-agent-poc"),
+    "wiring-probe-job-before-gateway-dns": (
+        "main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n  }\n  dependsOn: [\n    gatewayDns\n  ]\n",
+        "    environmentId: sandboxEnvironment.outputs.id\n  }\n",
+        "probe_job", r"probe job is not ordered after the gateway DNS module"),
+    # ---- WI#16: workspaces (cap alerts) and where each diagnostic setting sends
+    "decoy-law-cap-alert-disabled": (
+        _Decoy("modules/logAnalytics.bicep"), "    enabled: true\n", "    enabled: false\n",
+        "workspace", r"cap alert drifted: .*'enabled': False"),
+    "decoy-law-cap-alert-other-scope": (
+        _Decoy("modules/logAnalytics.bicep"), "    scopes: [\n      workspace.id\n    ]",
+        "    scopes: [\n      '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-other/providers/"
+        "Microsoft.OperationalInsights/workspaces/law-other'\n    ]",
+        "workspace", r"cap alert drifted: .*law-other"),
+    "wiring-sandbox-env-logs-to-gateway-workspace": (
+        "main.bicep", "    logAnalyticsWorkspaceId: sandboxLogs.outputs.id\n", "    logAnalyticsWorkspaceId: logs.outputs.id\n",
+        "diagnostics", r"diagnostic setting of cae-lf-sandbox sends to log-lf-agent-poc, not log-lf-sandbox-console"),
+    "wiring-sandbox-env-logs-to-evidence-workspace": (
+        "main.bicep", "    logAnalyticsWorkspaceId: sandboxLogs.outputs.id\n", "    logAnalyticsWorkspaceId: egressLogs.outputs.id\n",
+        "diagnostics", r"diagnostic setting of cae-lf-sandbox sends to log-lf-sandbox-egress, not log-lf-sandbox-console"),
+    "decoy-dns-diag-azure-diagnostics-table": (
+        _Decoy("modules/dnsPolicy.bicep"), "    logAnalyticsDestinationType: 'Dedicated'\n", "",
+        "diagnostics", r"diagnostic setting sinks drifted: dnspol-lf-agent-poc"),
+    "wiring-flow-log-before-dns-policy": (
+        "main.bicep", "    storageAccountId: flowLogStorage.outputs.id\n  }\n  dependsOn: [\n    dnsPolicy\n    firewall\n  ]\n",
+        "    storageAccountId: flowLogStorage.outputs.id\n  }\n  dependsOn: [\n    firewall\n  ]\n",
+        "flow_logs", r"flow log is not ordered after the DNS policy"),
+    "wiring-flow-log-before-firewall": (
+        "main.bicep", "    storageAccountId: flowLogStorage.outputs.id\n  }\n  dependsOn: [\n    dnsPolicy\n    firewall\n  ]\n",
+        "    storageAccountId: flowLogStorage.outputs.id\n  }\n  dependsOn: [\n    dnsPolicy\n  ]\n",
+        "flow_logs", r"flow log is not ordered after the firewall"),
+    "wiring-firewall-logs-to-gateway-workspace": (
+        "main.bicep", "    expectedPrivateIp: firewallPrivateIp\n    logAnalyticsWorkspaceId: egressLogs.outputs.id\n",
+        "    expectedPrivateIp: firewallPrivateIp\n    logAnalyticsWorkspaceId: logs.outputs.id\n",
+        "diagnostics", r"diagnostic setting of afw-lf-agent-poc sends to log-lf-agent-poc"),
+    "decoy-firewall-diag-azure-diagnostics-table": (
+        _Decoy("modules/firewall.bicep"), "    logAnalyticsDestinationType: 'Dedicated'\n", "",
+        "diagnostics", r"diagnostic setting sinks drifted: afw-lf-agent-poc"),
+    "decoy-dns-diag-category-off": (
+        _Decoy("modules/dnsPolicy.bicep"), "        category: 'DnsResponse'\n        enabled: true",
+        "        category: 'DnsResponse'\n        enabled: false",
+        "diagnostics", r"diagnostic log categories drifted: \{'DnsResponse': False\}"),
 }
 
 # Warning codes a mutation is expected to produce (the mutated tree must otherwise compile
@@ -2373,8 +3485,10 @@ MUTATION_WARNINGS: dict[str, set[str]] = {
     "decoy-env-dapr-instrumentation-key": {"use-secure-value-for-secure-inputs"},
     "decoy-env-system-assigned-identity": {"BCP187"},  # the 2024-03-01 type omits `identity`; ARM accepts it
     "decoy-law-list-keys-output": {"outputs-should-not-contain-secrets"},
-    "decoy-law-region-elsewhere": {"no-unused-imports"},
-    "source-outside-infra-region-literal": {"no-unused-imports"},
+    "decoy-firewall-private-ip-guard-removed": {"no-unused-params"},  # expectedPrivateIp loses its consumer
+    "dns-policy-unlinked": {"no-unused-params"},  # vnetId loses its consumer
+    "wiring-flow-log-in-poc-rg": {"no-unused-imports"},  # networkWatcherResourceGroupName loses its consumer
+    "decoy-firewall-sandbox-gets-entra": {"no-unused-params"},  # infraSubnetPrefix loses its consumer
     "wiring-gateway-destination-ignores-static-ip": {"no-unused-vars"},  # the kept guard expression has no consumer
     "wiring-gateway-destination-literal-to-network": {"no-unused-vars"},  # main's gatewayDestinationPrefix loses its consumer
     "acr-sandbox-pe-on-gateway-endpoint-ips": {"no-unused-params"},  # the sandbox endpoint-IP params lose theirs
@@ -2888,6 +4002,13 @@ args=("$@")
 case "${args[*]}" in
   "account show"*) printf 'stub-subscription\tstub-user\n' ;;
   "deployment sub what-if"*) echo "Resource changes: (stub what-if)" ;;
+  "deployment sub create"*)
+    if [[ -n "${AZ_STUB_CREATE_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_CREATE_ERROR" >&2; exit 1; fi ;;
+  # The read-back after create: the recorded deployment's state (default Succeeded; empty =
+  # no record, as after a declined prompt). AZ_STUB_DEPLOYMENTS_ERROR makes the call fail.
+  "deployment sub list"*)
+    if [[ -n "${AZ_STUB_DEPLOYMENTS_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_DEPLOYMENTS_ERROR" >&2; exit 1; fi
+    printf '%s\n' "${AZ_STUB_DEPLOYMENT_STATE-Succeeded}" ;;
   # The gateway environment lookup. Deployed = AZ_STUB_GATEWAY_STATIC_IP set (group exists,
   # one environment, that static IP); otherwise no resource group. AZ_STUB_GROUP_EXISTS,
   # AZ_STUB_ENV_COUNT and AZ_STUB_SHOW_OUTPUT override the answers; AZ_STUB_<GROUP|LIST|SHOW>_ERROR
@@ -2950,21 +4071,72 @@ def test_deploy_script_defaults_to_dry_run(tmp_path):
     _assert_no_side_effect_calls(calls)
 
 
+def _opts(call: list[str]) -> dict[str, str]:
+    return {k: call[i + 1] for i, k in enumerate(call[:-1]) if k.startswith("--")}
+
+
 def test_deploy_script_apply_confirms_with_what_if(tmp_path):
     proc, calls = _run_deploy(tmp_path, "--apply")
     assert proc.returncode == 0, proc.stderr
     deploys = [c for c in calls if c[0] == "deployment"]
     assert [c[:3] for c in deploys] == [["deployment", "sub", "what-if"],
-                                        ["deployment", "sub", "create"]], calls
-    create = deploys[1]
+                                        ["deployment", "sub", "create"],
+                                        ["deployment", "sub", "list"]], calls
+    create, readback = deploys[1], deploys[2]
     assert "--confirm-with-what-if" in create, create
     # what-if and create target the same deployment, template, region and subscription.
-    def opts(call):
-        return {k: call[i + 1] for i, k in enumerate(call[:-1]) if k.startswith("--")}
     for key in ("--subscription", "--location", "--name", "--template-file"):
-        assert opts(deploys[0])[key] == opts(create)[key], key
-    assert opts(create)["--location"] == _const("location")
-    assert opts(create)["--template-file"] == str(MAIN)
+        assert _opts(deploys[0])[key] == _opts(create)[key], key
+    assert _opts(create)["--location"] == _const("location")
+    assert _opts(create)["--template-file"] == str(MAIN)
+    # The read-back asks for exactly that deployment's recorded state, in the same subscription.
+    assert _opts(readback)["--subscription"] == _opts(create)["--subscription"], readback
+    assert _opts(readback)["--query"] == (
+        f"[?name=='{_opts(create)['--name']}'].properties.provisioningState"), readback
+    assert f"deployed ({_opts(create)['--name']}: Succeeded)." in proc.stdout, proc.stdout
+    assert "az group delete -n rg-lf-agent-poc" in proc.stdout, proc.stdout
+    _assert_no_side_effect_calls(calls)
+
+
+def test_deploy_script_declined_prompt_does_not_claim_a_deployment(tmp_path):
+    """WI#16: a declined --confirm-with-what-if prompt exits 0 with nothing created. The script
+    reads the deployment record back and, finding none, says so instead of "deployed"."""
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra={"AZ_STUB_DEPLOYMENT_STATE": ""})
+    assert proc.returncode == 0, proc.stderr
+    assert "was recorded: the prompt was declined, nothing was created" in proc.stdout, proc.stdout
+    assert "deployed (" not in proc.stdout and "Teardown" not in proc.stdout, proc.stdout
+    assert any(_is(c, "deployment", "sub", "list") for c in calls), calls
+    _assert_no_side_effect_calls(calls)
+
+
+@pytest.mark.parametrize("env_extra, message", [
+    ({"AZ_STUB_DEPLOYMENT_STATE": "Failed"}, "reports state 'Failed'; it may have created"),
+    ({"AZ_STUB_DEPLOYMENT_STATE": "Succeeded\nSucceeded"}, "it may have created"),
+    ({"AZ_STUB_DEPLOYMENTS_ERROR": "(AuthorizationFailed) stub"}, "could not read back deployment"),
+], ids=["state-failed", "two-records", "read-back-error"])
+def test_deploy_script_unconfirmed_deployment_exits_1_with_the_teardown(tmp_path, env_extra, message):
+    """Anything but exactly one Succeeded record (or no record) is not reported as deployed:
+    exit 1 with both teardown commands on stderr."""
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra=env_extra)
+    assert proc.returncode == 1, proc.stdout
+    assert message in proc.stderr, proc.stderr
+    assert "deployed (" not in proc.stdout, proc.stdout
+    assert "az group delete -n rg-lf-agent-poc" in proc.stderr, proc.stderr
+    assert "flow-log delete --location swedencentral --name fl-lf-aca-sandbox" in proc.stderr, proc.stderr
+    _assert_no_side_effect_calls(calls)
+
+
+def test_deploy_script_failed_apply_prints_the_teardown(tmp_path):
+    """WI#16: a failed deployment can leave the firewall running (about USD 290 a month), so a
+    failed --apply exits non-zero and prints both teardown commands, the flow log's included."""
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra={"AZ_STUB_CREATE_ERROR": "(DeploymentFailed) stub"})
+    assert proc.returncode == 1, proc.stdout
+    assert "deployment failed or was aborted; it may have created" in proc.stderr, proc.stderr
+    assert "Azure Firewall Basic" in proc.stderr, proc.stderr
+    assert not any(_is(c, "deployment", "sub", "list") for c in calls), calls
+    assert "az group delete -n rg-lf-agent-poc" in proc.stderr, proc.stderr
+    assert "flow-log delete --location swedencentral --name fl-lf-aca-sandbox" in proc.stderr, proc.stderr
+    assert any(_is(c, "deployment", "sub", "create") for c in calls), calls
     _assert_no_side_effect_calls(calls)
 
 
@@ -3065,8 +4237,9 @@ def test_deploy_script_second_pass_passes_the_static_ip_to_what_if_and_create(tm
                                                               "AZ_STUB_GATEWAY_STATIC_IP": "10.40.0.200"})
     assert proc.returncode == 0, proc.stderr
     deploys = [c for c in calls if c[0] == "deployment"]
-    assert [c[:3] for c in deploys] == [["deployment", "sub", "what-if"], ["deployment", "sub", "create"]], calls
-    for call in deploys:
+    assert [c[:3] for c in deploys] == [["deployment", "sub", "what-if"], ["deployment", "sub", "create"],
+                                        ["deployment", "sub", "list"]], calls
+    for call in deploys[:2]:
         i = call.index("--parameters")
         assert call[i + 1] == "gatewayStaticIp=10.40.0.200", call
         assert call.count("--parameters") == 1, call
@@ -3155,6 +4328,10 @@ def _assert_no_side_effect_calls(calls: list[list[str]]) -> None:
             assert _is(c, "group", "exists"), f"deploy.sh must not create/delete groups directly: {c}"
         if c[0] == "resource":
             assert _is(c, "resource", "list") or _is(c, "resource", "show"), f"deploy.sh may only read resources: {c}"
+        # The deployment calls are the what-if, the create and the read-only read-back.
+        if c[0] == "deployment":
+            assert c[1:3] in (["sub", "what-if"], ["sub", "create"], ["sub", "list"]), (
+                f"unexpected deployment call: {c}")
         # Besides these, only the template build (`az <cli> build`) runs.
         assert c[0] in ("account", "deployment", "group", "resource") or c[1:2] == ["build"], f"unexpected az call: {c}"
         if c[0] in ("account", "deployment", "group", "resource"):
@@ -3204,6 +4381,205 @@ def _unsupported_gateway_dns(change: dict, rg_id: str) -> str | None:
     return symbol
 
 
+def _network_watcher_name() -> str:
+    """NetworkWatcher_<region>, as constants.bicep derives it."""
+    return _const("networkWatcherName").replace("${location}", _const("location"))
+
+
+def _subst_value(value, subst: dict[str, str]):
+    """A pinned spec value with its leading placeholder (if any) replaced by its resolved value."""
+    if not isinstance(value, str):
+        return value
+    for placeholder, resolved in subst.items():
+        if value.startswith(placeholder):
+            return resolved + value[len(placeholder):]
+    return value
+
+
+def _check_what_if_routes(by_type: dict, subnets: dict, subst: dict[str, str]) -> None:
+    """Mirrors _check_routes on resolved values, plus: no route wider than /32 covers a registry
+    endpoint except the default route (which the endpoints' /32 VnetLocal routes beat)."""
+    tables = {a["name"]: a for a in by_type.get("Microsoft.Network/routeTables", [])}
+    assert set(tables) == set(EXPECTED_ROUTES), f"route tables drifted: {sorted(tables)}"
+    for subnet, rt_name in SUBNET_ROUTE_TABLES.items():
+        bound = ((subnets[subnet].get("routeTable") or {}).get("id") or "").lower()
+        assert bound == tables[rt_name]["id"].lower(), (
+            f"subnet {subnet} is not bound to its route table {rt_name}: {subnets[subnet].get('routeTable')}")
+    endpoints = [ipaddress.ip_address(ip) for ip in EXPECTED_ENDPOINT_IPS.values()]
+    for name, rt in tables.items():
+        rp = rt.get("properties") or {}
+        assert rp.get("disableBgpRoutePropagation") is True, f"route table {name} propagates gateway routes"
+        got = _route_spec(rp.get("routes") or [], name)
+        for rname, (prefix, _, _) in got.items():
+            net = ipaddress.ip_network(str(prefix), strict=False)
+            covered = [str(ip) for ip in endpoints if ip in net]
+            assert net.prefixlen in (0, 32) or not covered, (
+                f"route wider than /32 covers registry endpoints: {name} {rname} {prefix} -> {covered}")
+        want = {r: tuple(_subst_value(v, subst) for v in spec) for r, spec in EXPECTED_ROUTES[name].items()}
+        assert got == want, f"route table {name} routes drifted: {got}"
+
+
+def _check_what_if_firewall(by_type: dict, subnet_ids: dict[str, str], prefixes: dict[str, str]) -> None:
+    """Mirrors _check_firewall on resolved values: Basic, its policy, the data plane on
+    AzureFirewallSubnet and management on AzureFirewallManagementSubnet, exactly the two public
+    IPs and both attached to it, the private IP (once read back) the routes' next hop, and exactly
+    the pinned application rules."""
+    (fw,) = by_type["Microsoft.Network/azureFirewalls"]
+    (policy,) = by_type["Microsoft.Network/firewallPolicies"]
+    fp = fw.get("properties") or {}
+    sku = fp.get("sku") or {}
+    assert (sku.get("name"), sku.get("tier")) == ("AZFW_VNet", "Basic"), f"firewall SKU drifted: {sku}"
+    assert ((fp.get("firewallPolicy") or {}).get("id") or "").lower() == policy["id"].lower(), (
+        f"firewall policy drifted: {fp.get('firewallPolicy')}")
+    pips = {a["id"].lower(): a for a in by_type["Microsoft.Network/publicIPAddresses"]}
+    ipcs = fp.get("ipConfigurations") or []
+    assert len(ipcs) == 1, f"firewall IP configurations drifted: {ipcs}"
+    attached = set()
+    for role, ipc, subnet in (("data", ipcs[0], FW_SUBNET_NAME),
+                              ("management", fp.get("managementIpConfiguration") or {}, FW_MGMT_SUBNET_NAME)):
+        ip = ipc.get("properties") or {}
+        got = ((ip.get("subnet") or {}).get("id") or "").lower()
+        assert got == subnet_ids[subnet], f"firewall {role} IP configuration is not on {subnet}: {got}"
+        attached.add(((ip.get("publicIPAddress") or {}).get("id") or "").lower())
+    assert attached == set(pips), f"public IP not attached to the firewall: {sorted(set(pips) - attached)}"
+    for pip in pips.values():
+        assert ((pip.get("sku") or {}).get("name"), (pip.get("properties") or {}).get("publicIPAllocationMethod")) == (
+            "Standard", "Static"), f"public IP drifted: {pip['name']}"
+    private = (ipcs[0].get("properties") or {}).get("privateIPAddress")
+    assert not private or private == EXPECTED_FIREWALL_PRIVATE_IP, (
+        f"firewall private IP {private} is not the routes' next hop {EXPECTED_FIREWALL_PRIVATE_IP}")
+    pp = policy.get("properties") or {}
+    assert (pp.get("sku") or {}).get("tier") == "Basic" and pp.get("threatIntelMode") == "Alert", (
+        f"firewall policy drifted: {pp.get('sku')} {pp.get('threatIntelMode')}")
+    for key in ("basePolicy", "dnsSettings", "explicitProxy", "intrusionDetection", "transportSecurity", "snat"):
+        assert not pp.get(key), f"firewall policy drifted: sets {key}={pp.get(key)!r}"
+    groups = {}
+    for rcg in by_type["Microsoft.Network/firewallPolicies/ruleCollectionGroups"]:
+        assert rcg["id"].lower().startswith(policy["id"].lower() + "/rulecollectiongroups/"), (
+            f"rule collection group is not on the policy: {rcg['id']}")
+        groups[rcg["name"]] = rcg.get("properties") or {}
+    back = {prefixes[ACA_SUBNET_NAME]: "<infra>", prefixes[SANDBOX_SUBNET_NAME]: "<sandbox>"}
+    rules = _firewall_rules(groups, lambda values: [back.get(v, v) for v in values])
+    _check_firewall_fqdns(rules)
+    assert set(rules) == set(EXPECTED_FIREWALL_RULES), f"firewall rule collection groups drifted: {sorted(rules)}"
+    for gname, want in EXPECTED_FIREWALL_RULES.items():
+        assert rules[gname] == want, f"firewall rules drifted: {gname}: {rules[gname]}"
+
+
+# Before the first deploy the gateway domain list's entry is what-if's unevaluated reference to
+# the GATEWAY environment's default domain (that environment does not exist yet).
+_UNRESOLVED_GATEWAY_DOMAIN = re.compile(
+    r"\[format\('\{0\}\.', reference\('/subscriptions/[^/']+/resourceGroups/[^/']+/providers/"
+    rf"Microsoft\.App/managedEnvironments/{GATEWAY_ENV}', '[^']+'\)\.defaultDomain\)\]")
+
+
+def _check_what_if_dns(by_type: dict, vnet: dict, registries: dict, gateway_env: dict, first_deploy: bool) -> None:
+    """Mirrors _check_dns_policy on resolved values: the rules (all enabled, none Alert, `.` Block at
+    65000), the exact allowlist under the parent rule with the registries' real names, `.` alone in
+    the block list, the gateway entry (the gateway environment's default domain once it exists),
+    and one VNet link to the PoC VNet."""
+    (policy,) = by_type["Microsoft.Network/dnsResolverPolicies"]
+    lists = {a["name"]: list((a.get("properties") or {}).get("domains") or [])
+             for a in by_type["Microsoft.Network/dnsResolverDomainLists"]}
+    rules: dict[str, tuple] = {}
+    for rule in by_type["Microsoft.Network/dnsResolverPolicies/dnsSecurityRules"]:
+        assert rule["id"].lower().startswith(policy["id"].lower() + "/dnssecurityrules/"), (
+            f"DNS rule is not on the PoC policy: {rule['id']}")
+        rp = rule.get("properties") or {}
+        refs = [((x or {}).get("id") or "").rsplit("/", 1)[-1] for x in rp.get("dnsResolverDomainLists") or []]
+        assert len(refs) == 1 and refs[0] in lists, f"DNS rule {rule['name']} domain lists drifted: {refs}"
+        rules[rule["name"]] = (rp.get("priority"), (rp.get("action") or {}).get("actionType"), refs[0],
+                               rp.get("dnsSecurityRuleState"), lists[refs[0]])
+    _check_dns_rule_actions(rules)
+    assert {k: v[:3] for k, v in rules.items()} == EXPECTED_DNS_RULES, f"DNS rules drifted: { {k: v[:3] for k, v in rules.items()} }"
+    assert set(lists) == {v[2] for v in EXPECTED_DNS_RULES.values()}, f"DNS domain lists drifted: {sorted(lists)}"
+    allow = lists["dnsdl-lf-allow"]
+    _check_dns_parent_rule(allow)
+    names = {"<gateway-registry>": registries["gateway"]["name"], "<sandbox-registry>": registries["sandbox"]["name"],
+             "<location>": _const("location")}
+    want = [functools.reduce(lambda d, kv: d.replace(*kv), names.items(), d) for d in EXPECTED_DNS_ALLOWLIST]
+    assert sorted(allow) == sorted(want), f"DNS allowlist drifted: {sorted(set(allow) ^ set(want))}"
+    assert lists["dnsdl-lf-block-all"] == list(DNS_BLOCK_ALL), f"DNS block-all list drifted: {lists['dnsdl-lf-block-all']}"
+    gateway = lists["dnsdl-lf-gateway"]
+    if first_deploy:
+        assert len(gateway) == 1 and _UNRESOLVED_GATEWAY_DOMAIN.fullmatch(gateway[0]), f"DNS gateway list drifted: {gateway}"
+    else:
+        domain = (gateway_env.get("properties") or {}).get("defaultDomain")
+        assert domain, "gateway environment reports no defaultDomain once deployed"
+        _check_dns_parent_rule(gateway)
+        assert gateway == [f"{domain}."], f"DNS gateway list drifted: {gateway}"
+    links = by_type["Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks"]
+    assert len(links) == 1 and links[0]["id"].lower().startswith(policy["id"].lower() + "/virtualnetworklinks/"), (
+        f"DNS policy link drifted: {[lk['id'] for lk in links]}")
+    linked = (((links[0].get("properties") or {}).get("virtualNetwork")) or {}).get("id") or ""
+    assert linked.lower() == vnet["id"].lower(), f"DNS policy is not linked to the PoC VNet: {linked}"
+
+
+def _check_what_if_flow_log(by_type: dict, flow_log_id: str, subnet_ids: dict[str, str]) -> None:
+    """Mirrors _check_flow_logs on resolved values: the flow log is the pinned child of the
+    subscription's Network Watcher, on snet-aca-sandbox, enabled, JSON v2, 30-day retention, no
+    traffic analytics, writing to the PoC storage account, whose pinned properties hold."""
+    (fl,) = by_type["Microsoft.Network/networkWatchers/flowLogs"]
+    (st,) = by_type["Microsoft.Storage/storageAccounts"]
+    assert fl["id"].lower() == flow_log_id, f"flow log drifted: {fl['id']}"
+    fp = fl.get("properties") or {}
+    target = (fp.get("targetResourceId") or "").lower()
+    assert target == subnet_ids[SANDBOX_SUBNET_NAME], f"flow log is not on {SANDBOX_SUBNET_NAME}: {target}"
+    assert (fp.get("storageId") or "").lower() == st["id"].lower(), f"flow log storage is not the PoC storage account"
+    got = (fp.get("enabled"), fp.get("format"), fp.get("retentionPolicy"))
+    assert got == (True, {"type": "JSON", "version": 2}, {"days": FLOW_LOG_RETENTION_DAYS, "enabled": True}), (
+        f"flow log drifted: {got}")
+    analytics = ((fp.get("flowAnalyticsConfiguration") or {}).get("networkWatcherFlowAnalyticsConfiguration") or {})
+    assert not analytics.get("enabled"), f"flow log sends traffic analytics: {analytics}"
+    kind, sku, props = EXPECTED_STORAGE
+    sp = st.get("properties") or {}
+    assert (st.get("kind"), (st.get("sku") or {}).get("name")) == (kind, sku["name"]), (
+        f"flow-log storage drifted: {st.get('kind')} {st.get('sku')}")
+    for key, value in props.items():
+        if key == "networkAcls":
+            acl = sp.get("networkAcls") or {}
+            assert (acl.get("defaultAction"), acl.get("bypass")) == ("Deny", "AzureServices") and not acl.get(
+                "ipRules") and not acl.get("virtualNetworkRules"), f"flow-log storage drifted: networkAcls={acl}"
+        else:
+            assert sp.get(key) == value, f"flow-log storage drifted: {key}={sp.get(key)!r}"
+
+
+def _check_what_if_probe_job(by_type: dict, envs: dict) -> None:
+    """Mirrors _check_probe_job on resolved values: the one job, in the sandbox environment, the
+    pinned image only, manual trigger, no secrets, registry credentials or volumes."""
+    (job,) = by_type["Microsoft.App/jobs"]
+    jp = job.get("properties") or {}
+    env = (jp.get("environmentId") or "").lower()
+    assert env == envs[SANDBOX_ENV]["id"].lower(), f"probe job is not in the sandbox environment: {env}"
+    containers = (jp.get("template") or {}).get("containers") or []
+    assert [c.get("image") for c in containers] == [PROBE_IMAGE], f"probe job image drifted: {[c.get('image') for c in containers]}"
+    cfg = jp.get("configuration") or {}
+    assert cfg.get("triggerType") == "Manual", f"probe job trigger drifted: {cfg.get('triggerType')}"
+    for key, value in (("secrets", cfg.get("secrets")), ("registries", cfg.get("registries")),
+                       ("volumes", (jp.get("template") or {}).get("volumes"))):
+        assert not value, f"probe job drifted: sets {key}={value!r}"
+
+
+def _check_what_if_workspaces(by_type: dict) -> dict[str, dict]:
+    """All three workspaces (SKU, local auth when shown) and their cap alerts (each enabled, on its own
+    workspace, the documented query). Returns {workspace name: workspace}."""
+    laws = {a["name"]: a for a in by_type["Microsoft.OperationalInsights/workspaces"]}
+    assert set(laws) == set(WORKSPACES), f"workspaces drifted: {sorted(laws)}"
+    for law in laws.values():
+        lp = law.get("properties") or {}
+        assert (lp.get("sku") or {}).get("name") == "PerGB2018", f"workspace SKU drifted: {lp.get('sku')}"
+        if "disableLocalAuth" in (lp.get("features") or {}):
+            assert lp["features"]["disableLocalAuth"] is True, f"workspace local auth is not disabled: {lp['features']}"
+    alerts = {a["name"]: a for a in by_type["Microsoft.Insights/scheduledQueryRules"]}
+    assert set(alerts) == {f"alert-{n}-daily-cap" for n in WORKSPACES}, f"cap alerts drifted: {sorted(alerts)}"
+    for name, law in laws.items():
+        ap = alerts[f"alert-{name}-daily-cap"].get("properties") or {}
+        queries = [c.get("query") for c in ((ap.get("criteria") or {}).get("allOf") or [])]
+        got = (ap.get("enabled"), [s.lower() for s in ap.get("scopes") or []], queries)
+        assert got == (True, [law["id"].lower()], [CAP_ALERT_QUERY]), f"cap alert drifted: {name}: {got}"
+    return laws
+
+
 def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> None:
     """What-if contract, valid both before the first deploy (all Create) and on an already
     deployed RG (NoChange / Modify, plus Ignore for resources not in the template).
@@ -3211,6 +4587,11 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     sandbox-to-gateway rules must target exactly its /32, else exactly the gateway subnet."""
     location, rg_name = _const("location"), _const("resourceGroupName")
     rg_id = f"/subscriptions/{sub_id}/resourceGroups/{rg_name}".lower()
+    # The one change outside the PoC resource group (WI#16): the flow log, a child of the
+    # subscription's existing Network Watcher. What-if lists that group's other resources as Ignore.
+    nw_rg_id = f"/subscriptions/{sub_id}/resourceGroups/{_const('networkWatcherResourceGroupName')}".lower()
+    flow_log_id = (f"{nw_rg_id}/providers/microsoft.network/networkwatchers/{_network_watcher_name()}"
+                   f"/flowlogs/{FLOW_LOG_NAME}").lower()
     assert result["status"] == "Succeeded", result.get("error")
     changes = result["changes"]
     assert changes, "what-if reported no changes"
@@ -3227,10 +4608,12 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
                             .replace(sub_id, "<subscription>"))
             unsupported.append(symbol)
             continue
-        assert rid.lower() == rg_id or rid.lower().startswith(rg_id + "/"), f"outside {rg_name}: {rid}"
+        in_rg = rid.lower() == rg_id or rid.lower().startswith(rg_id + "/")
         if ct == "Ignore":
-            # Exists in the RG but is not in the template; what-if has no `after` for it.
+            # Exists in a targeted RG but is not in the template; what-if has no `after` for it.
+            assert in_rg or rid.lower() == nw_rg_id or rid.lower().startswith(nw_rg_id + "/"), f"outside {rg_name}: {rid}"
             continue
+        assert in_rg or rid.lower() == flow_log_id, f"outside {rg_name}: {rid}"
         assert ct in ("Create", "NoChange", "Modify", "Deploy"), f"unexpected changeType {ct}: {rid}"
         after = c.get("after")
         assert after, f"{ct} without an `after` payload: {rid}"
@@ -3270,6 +4653,10 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     prefixes = {name: EXPECTED_MAIN_PARAMS[param] for name, param in SUBNET_PREFIX_PARAMS.items()}
     for name, prefix in prefixes.items():
         assert subnets[name].get("addressPrefix") == prefix, f"subnet {name} prefix drifted: {subnets[name]}"
+        if name in FIREWALL_SUBNETS:
+            extra = sorted(k for k, v in subnets[name].items() if v and k != "addressPrefix")
+            assert not extra, f"firewall subnet {name} drifted: sets {extra}"
+            continue
         bound = (subnets[name].get("networkSecurityGroup") or {}).get("id", "")
         assert bound.lower() == nsgs[SUBNET_NSGS[name]]["id"].lower(), (
             f"subnet {name} is not bound to its NSG {SUBNET_NSGS[name]}: {subnets[name].get('networkSecurityGroup')}")
@@ -3304,6 +4691,10 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     for name, nsg in nsgs.items():
         _check_nsg(name, nsg["properties"]["securityRules"], subst)
 
+    # WI#16: route tables, firewall (resolved), against the same values.
+    _check_what_if_routes(by_type, subnets, {**subst, "<firewall-ip>": EXPECTED_FIREWALL_PRIVATE_IP})
+    _check_what_if_firewall(by_type, subnet_ids, prefixes)
+
     # Resolved environments: mirrors _check_environment.
     for name, env in envs.items():
         subnet, _, infra_rg_suffix = ENVIRONMENTS[name]
@@ -3326,26 +4717,27 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     # payload omits `features`, so it carries no disableLocalAuth (checked when present, e.g. in
     # a deployed read-back). Live evidence for it is post-deploy (WI#16/#17); until then it rests
     # on the tree check.
-    (law,) = by_type["Microsoft.OperationalInsights/workspaces"]
-    lp = law["properties"]
-    assert (lp.get("sku") or {}).get("name") == "PerGB2018", f"workspace SKU drifted: {lp.get('sku')}"
-    if "disableLocalAuth" in (lp.get("features") or {}):
-        assert lp["features"]["disableLocalAuth"] is True, f"workspace local auth is not disabled: {lp['features']}"
+    laws = _check_what_if_workspaces(by_type)
 
-    # Resolved diagnostic settings: one on each environment, to the PoC workspace, nothing else.
+    # Resolved diagnostic settings: mirrors _check_diagnostics (DIAG_TARGETS), nothing else.
+    targets = {(t, n): a for t, n in DIAG_TARGETS for a in by_type.get(t, []) if a["name"] == n}
     covered = []
     for diag in by_type["Microsoft.Insights/diagnosticSettings"]:
-        on = [n for n, e in envs.items()
-              if diag["id"].lower().startswith(e["id"].lower() + "/providers/microsoft.insights/diagnosticsettings/")]
-        assert len(on) == 1, f"diagnostic setting is not on an environment: {diag['id']}"
+        on = [k for k, a in targets.items()
+              if diag["id"].lower().startswith(a["id"].lower() + "/providers/microsoft.insights/diagnosticsettings/")]
+        assert len(on) == 1, f"diagnostic setting is not on a pinned resource: {diag['id']}"
         covered.append(on[0])
+        workspace, categories, destination = DIAG_TARGETS[on[0]]
         dp = diag["properties"]
-        assert (dp.get("workspaceId") or "").lower() == law["id"].lower(), (
-            f"diagnostic workspace is not the PoC workspace: {dp.get('workspaceId')}")
+        assert (dp.get("workspaceId") or "").lower() == laws[workspace]["id"].lower(), (
+            f"diagnostic setting of {on[0][1]} sends to {dp.get('workspaceId')}, not {workspace}")
         for key, value in dp.items():
-            assert key in ("workspaceId", "logs") or not value, f"diagnostic setting has an extra sink: {key}={value!r}"
-        _check_diag_logs(dp.get("logs", []), resolved=True)
-    assert sorted(covered) == sorted(ENVIRONMENTS), f"diagnostic settings do not cover each environment once: {covered}"
+            assert key in ("workspaceId", "logs", "logAnalyticsDestinationType") or not value, (
+                f"diagnostic setting has an extra sink: {key}={value!r}")
+        assert (dp.get("logAnalyticsDestinationType") or None) == destination, (
+            f"diagnostic setting destination type drifted: {on[0][1]}: {dp.get('logAnalyticsDestinationType')!r}")
+        _check_diag_logs(dp.get("logs", []), resolved=True, categories=categories)
+    assert sorted(covered) == sorted(DIAG_TARGETS), f"diagnostic settings do not cover each pinned resource once: {covered}"
 
     # Resolved registries: mirror _check_registry (a read-back carries many more properties, so
     # the property set is not pinned here; every pinned property is), told apart by name.
@@ -3406,6 +4798,9 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     assert linked.lower() == vnet["id"].lower(), f"private DNS zone is not linked to the PoC VNet: {linked}"
     assert link_p.get("registrationEnabled") is False, (
         f"private DNS zone link drifted: registrationEnabled={link_p.get('registrationEnabled')!r}")
+    # The DNS policy's privatelink.azurecr.io exception holds only without internet fallback.
+    assert link_p.get("resolutionPolicy", "Default") == "Default", (
+        f"private DNS zone link falls back to internet resolution: {link_p.get('resolutionPolicy')!r}")
     groups = by_type["Microsoft.Network/privateEndpoints/privateDnsZoneGroups"]
     for role, pe in endpoints.items():
         mine = [g for g in groups if g["id"].lower().startswith(pe["id"].lower() + "/privatednszonegroups/")]
@@ -3437,6 +4832,9 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
         assert linked.lower() == vnet["id"].lower(), f"gateway DNS zone is not linked to the PoC VNet: {linked}"
         assert glink["properties"].get("registrationEnabled") is False, (
             f"gateway DNS link drifted: registrationEnabled={glink['properties'].get('registrationEnabled')!r}")
+        # The DNS policy's gateway entry holds only without internet fallback (as for privatelink).
+        assert glink["properties"].get("resolutionPolicy", "Default") == "Default", (
+            f"gateway DNS link falls back to internet resolution: {glink['properties'].get('resolutionPolicy')!r}")
 
     # Resolved role assignments: AcrPull on the gateway registry, one per pull identity.
     identities = {i["id"].lower(): i for i in by_type["Microsoft.ManagedIdentity/userAssignedIdentities"]}
@@ -3455,6 +4853,11 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
         assert len(match) == 1, f"AcrPull principal is not one of the pull identities: {principal}"
         granted.add(match[0])
     assert granted == set(identities), "AcrPull does not cover exactly the two identities"
+
+    # WI#16: the DNS resolver policy, the flow log and its storage, the probe job.
+    _check_what_if_dns(by_type, vnet, registries, envs[GATEWAY_ENV], first_deploy)
+    _check_what_if_flow_log(by_type, flow_log_id, subnet_ids)
+    _check_what_if_probe_job(by_type, envs)
 
 
 # SIMULATED read-back values for the gateway environment (nothing is deployed yet).
@@ -3483,7 +4886,10 @@ def _as_deployed(result: dict, change_type: str = "NoChange", static_ip: str = S
     resource the template does not manage."""
     deployed = copy.deepcopy(result)
     had_unsupported = any(c["changeType"] == "Unsupported" for c in deployed["changes"])
-    deployed["changes"] = [c for c in deployed["changes"] if c["changeType"] != "Unsupported"]
+    # Ignore entries (resources in a targeted resource group that the template does not manage,
+    # such as NetworkWatcherRG's Network Watchers) stay as they are.
+    ignored = [c for c in deployed["changes"] if c["changeType"] == "Ignore"]
+    deployed["changes"] = [c for c in deployed["changes"] if c["changeType"] not in ("Unsupported", "Ignore")]
     principals = {}
     for c in deployed["changes"]:
         c["changeType"], c["before"] = change_type, copy.deepcopy(c["after"])
@@ -3521,6 +4927,34 @@ def _as_deployed(result: dict, change_type: str = "NoChange", static_ip: str = S
         if c["after"]["type"] == "Microsoft.OperationalInsights/workspaces":
             # Read-back shape of a deployed workspace SKU (extra fields besides the name).
             c["after"]["properties"]["sku"]["lastSkuUpdate"] = "2026-01-01T00:00:00Z"
+        if c["after"]["type"] == "Microsoft.Network/azureFirewalls":
+            # Read-back: the private IPs Azure handed out, and provisioning state.
+            fp = c["after"]["properties"]
+            fp["ipConfigurations"][0]["properties"]["privateIPAddress"] = EXPECTED_FIREWALL_PRIVATE_IP
+            fp["managementIpConfiguration"]["properties"]["privateIPAddress"] = "10.40.3.68"
+            fp.update(provisioningState="Succeeded", hubIPAddresses={"privateIPAddress": EXPECTED_FIREWALL_PRIVATE_IP})
+        if c["after"]["type"] == "Microsoft.Network/firewallPolicies":
+            c["after"]["properties"].update(firewalls=[{"id": "x"}], ruleCollectionGroups=[{"id": "y"}], childPolicies=[])
+        if c["after"]["type"] == "Microsoft.Network/firewallPolicies/ruleCollectionGroups":
+            # Read-back: every optional rule field present but empty.
+            c["after"]["properties"]["provisioningState"] = "Succeeded"
+            for coll in c["after"]["properties"]["ruleCollections"]:
+                for rule in coll["rules"]:
+                    rule.update(terminateTLS=False, fqdnTags=[], webCategories=[], targetUrls=[], sourceIpGroups=[],
+                                destinationAddresses=[], httpHeadersToInsert=[], description=None)
+        if c["after"]["type"] == "Microsoft.Network/routeTables":
+            c["after"]["properties"].update(provisioningState="Succeeded", subnets=[{"id": "z"}])
+            for route in c["after"]["properties"]["routes"]:
+                route["properties"].update(provisioningState="Succeeded", hasBgpOverride=False)
+        if c["after"]["type"] == "Microsoft.Network/dnsResolverDomainLists" and c["after"]["name"] == "dnsdl-lf-gateway":
+            # Resolved once the gateway environment exists.
+            c["after"]["properties"]["domains"] = [f"{SIM_GATEWAY_DOMAIN}."]
+        if c["after"]["type"] == "Microsoft.Storage/storageAccounts":
+            c["after"]["properties"].update(provisioningState="Succeeded", encryption={"keySource": "Microsoft.Storage"},
+                                            primaryEndpoints={"blob": "https://x.blob.core.windows.net/"})
+            c["after"]["properties"]["networkAcls"].update(ipRules=[], virtualNetworkRules=[])
+        if c["after"]["type"] == "Microsoft.App/jobs":
+            c["after"]["properties"].update(provisioningState="Succeeded", eventStreamEndpoint="https://x")
         if c["after"]["type"] == "Microsoft.Insights/diagnosticSettings":
             # Read-back shape of a deployed diagnostic setting: empty sinks, retention policy.
             c["after"]["properties"].update(
@@ -3537,6 +4971,7 @@ def _as_deployed(result: dict, change_type: str = "NoChange", static_ip: str = S
     deployed["changes"].append({"changeType": "Ignore", "resourceId": rg["resourceId"] +
                                 "/providers/Microsoft.Insights/actionGroups/unmanaged",
                                 "after": None, "before": None})
+    deployed["changes"].extend(ignored)
     return deployed
 
 
@@ -3567,8 +5002,19 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
     rg_id = f"/subscriptions/{_FAKE_SUB}/resourceGroups/{rg}"
     prov = rg_id + "/providers/"
     prefixes = {name: EXPECTED_MAIN_PARAMS[param] for name, param in SUBNET_PREFIX_PARAMS.items()}
-    law_id = prov + "Microsoft.OperationalInsights/workspaces/log-lf-agent-poc"
+    law_ids = {name: prov + "Microsoft.OperationalInsights/workspaces/" + name for name in WORKSPACES}
+    law_id = law_ids[GATEWAY_WORKSPACE]
     nsg_ids = {name: prov + "Microsoft.Network/networkSecurityGroups/" + name for name in EXPECTED_NSG_RULES}
+    rt_ids = {name: prov + "Microsoft.Network/routeTables/" + name for name in EXPECTED_ROUTES}
+    fw_id = prov + "Microsoft.Network/azureFirewalls/" + FIREWALL_NAME
+    policy_id = prov + "Microsoft.Network/firewallPolicies/" + FIREWALL_POLICY
+    pip_ids = [prov + f"Microsoft.Network/publicIPAddresses/pip-{FIREWALL_NAME}{sfx}" for sfx in ("", "-mgmt")]
+    dns_id = prov + "Microsoft.Network/dnsResolverPolicies/" + DNS_POLICY
+    dl_ids = {v[2]: prov + "Microsoft.Network/dnsResolverDomainLists/" + v[2] for v in EXPECTED_DNS_RULES.values()}
+    st_id = prov + "Microsoft.Storage/storageAccounts/stlfflowsynthetic"
+    nw_rg = _const("networkWatcherResourceGroupName")
+    flow_log_id = (f"/subscriptions/{_FAKE_SUB}/resourceGroups/{nw_rg}/providers/Microsoft.Network/networkWatchers/"
+                   f"{_network_watcher_name()}/flowLogs/{FLOW_LOG_NAME}")
     vnet_id = prov + "Microsoft.Network/virtualNetworks/vnet-lf-agent-poc"
     env_ids = {name: prov + "Microsoft.App/managedEnvironments/" + name for name in ENVIRONMENTS}
     acr_ids = {role: prov + f"Microsoft.ContainerRegistry/registries/{pfx}synthetic"
@@ -3594,13 +5040,65 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
                 "resourceGroup": rg, **extra}
 
     def subnet(name: str) -> dict:
+        if name in FIREWALL_SUBNETS:
+            return {"name": name, "properties": {"addressPrefix": prefixes[name]}}
         props = {"addressPrefix": prefixes[name], "networkSecurityGroup": {"id": nsg_ids[SUBNET_NSGS[name]]}}
         if name == PE_SUBNET_NAME:
             props["privateEndpointNetworkPolicies"] = "Enabled"
         else:
             props["delegations"] = [{"name": "Microsoft.App.environments",
                                      "properties": {"serviceName": "Microsoft.App/environments"}}]
+            props["routeTable"] = {"id": rt_ids[SUBNET_ROUTE_TABLES[name]]}
         return {"name": name, "properties": props}
+
+    def route_table(name: str) -> dict:
+        rsubst = {**subst, "<firewall-ip>": EXPECTED_FIREWALL_PRIVATE_IP}
+        routes = []
+        for rname, (prefix, hop, ip) in EXPECTED_ROUTES[name].items():
+            rp = {"addressPrefix": _subst_value(prefix, rsubst), "nextHopType": hop}
+            if ip:
+                rp["nextHopIpAddress"] = _subst_value(ip, rsubst)
+            routes.append({"name": rname, "properties": rp})
+        return res("Microsoft.Network/routeTables", rt_ids[name], location=loc,
+                   properties={"disableBgpRoutePropagation": True, "routes": routes})
+
+    def rule_group(gname: str) -> dict:
+        priority, colls = EXPECTED_FIREWALL_RULES[gname]
+        back = {"<infra>": prefixes[ACA_SUBNET_NAME], "<sandbox>": prefixes[SANDBOX_SUBNET_NAME]}
+        return res("Microsoft.Network/firewallPolicies/ruleCollectionGroups", f"{policy_id}/ruleCollectionGroups/{gname}",
+                   properties={"priority": priority, "ruleCollections": [
+                       {"action": {"type": action}, "name": cname, "priority": cprio,
+                        "ruleCollectionType": "FirewallPolicyFilterRuleCollection",
+                        "rules": [{"name": rname, "ruleType": "ApplicationRule",
+                                   "sourceAddresses": [back.get(x, x) for x in sources],
+                                   "protocols": [{"protocolType": t, "port": n} for t, n in protocols],
+                                   "targetFqdns": list(fqdns)}
+                                  for rname, (sources, protocols, fqdns) in rules.items()]}
+                       for cname, (cprio, action, rules) in colls.items()]})
+
+    def domain_list(name: str) -> dict:
+        domains = {"dnsdl-lf-allow": [d.replace("<gateway-registry>", acr_ids["gateway"].rsplit("/", 1)[-1])
+                                      .replace("<sandbox-registry>", acr_ids["sandbox"].rsplit("/", 1)[-1])
+                                      .replace("<location>", loc) for d in EXPECTED_DNS_ALLOWLIST],
+                   "dnsdl-lf-block-all": list(DNS_BLOCK_ALL),
+                   # Unevaluated before the first deploy, as in the live answer.
+                   "dnsdl-lf-gateway": [f"[format('{{0}}.', reference('{env_ids[GATEWAY_ENV]}', '2024-03-01').defaultDomain)]"]}
+        return res("Microsoft.Network/dnsResolverDomainLists", dl_ids[name], location=loc,
+                   properties={"domains": domains[name]})
+
+    def dns_rule(name: str) -> dict:
+        priority, action, list_name = EXPECTED_DNS_RULES[name]
+        return res("Microsoft.Network/dnsResolverPolicies/dnsSecurityRules", f"{dns_id}/dnsSecurityRules/{name}",
+                   location=loc, properties={"action": {"actionType": action}, "priority": priority,
+                                             "dnsResolverDomainLists": [{"id": dl_ids[list_name]}],
+                                             "dnsSecurityRuleState": "Enabled"})
+
+    def cap_alert(name: str) -> dict:
+        return res("Microsoft.Insights/scheduledQueryRules", prov + f"Microsoft.Insights/scheduledQueryRules/alert-{name}-daily-cap",
+                   location=loc, properties={"enabled": True, "scopes": [law_ids[name]], "severity": 2,
+                                             "evaluationFrequency": "PT5M", "windowSize": "PT5M",
+                                             "criteria": {"allOf": [{"query": CAP_ALERT_QUERY, "operator": "GreaterThan",
+                                                                     "threshold": 0, "timeAggregation": "Count"}]}})
 
     def endpoint(role: str) -> dict:
         ip_var, data_ip_var = REGISTRIES[role][3]
@@ -3625,18 +5123,56 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
             "workloadProfiles": [{"name": "Consumption", "workloadProfileType": "Consumption"}],
             "zoneRedundant": False})
 
-    def diagnostics(name: str) -> dict:
+    target_ids = {**{("Microsoft.App/managedEnvironments", n): env_ids[n] for n in ENVIRONMENTS},
+                  ("Microsoft.Network/azureFirewalls", FIREWALL_NAME): fw_id,
+                  ("Microsoft.Network/dnsResolverPolicies", DNS_POLICY): dns_id}
+
+    def diagnostics(target: tuple[str, str]) -> dict:
+        workspace, categories, destination = DIAG_TARGETS[target]
+        props = {"logs": [{"category": c, "enabled": True} for c in categories], "workspaceId": law_ids[workspace]}
+        if destination:
+            props["logAnalyticsDestinationType"] = destination
         return res("Microsoft.Insights/diagnosticSettings",
-                   env_ids[name] + "/providers/Microsoft.Insights/diagnosticSettings/to-log-analytics", properties={
-                       "logs": [{"category": c, "enabled": True} for c in EXPECTED_LOG_CATEGORIES],
-                       "workspaceId": law_id})
+                   target_ids[target] + "/providers/Microsoft.Insights/diagnosticSettings/to-log-analytics", properties=props)
 
     afters = [
         {"apiVersion": "synthetic", "id": rg_id, "name": rg, "type": "Microsoft.Resources/resourceGroups",
          "location": loc},
-        res("Microsoft.OperationalInsights/workspaces", law_id, location=loc,
-            properties={"retentionInDays": 30, "sku": {"name": "PerGB2018"},
-                        "workspaceCapping": {"dailyQuotaGb": 1}}),
+        *[res("Microsoft.OperationalInsights/workspaces", law_ids[n], location=loc,
+              properties={"retentionInDays": 30, "sku": {"name": "PerGB2018"},
+                          "workspaceCapping": {"dailyQuotaGb": 1}}) for n in WORKSPACES],
+        *[cap_alert(n) for n in WORKSPACES],
+        *[route_table(n) for n in EXPECTED_ROUTES],
+        res("Microsoft.Network/azureFirewalls", fw_id, location=loc, properties={
+            "firewallPolicy": {"id": policy_id}, "sku": {"name": "AZFW_VNet", "tier": "Basic"},
+            "ipConfigurations": [{"name": "data", "properties": {
+                "publicIPAddress": {"id": pip_ids[0]}, "subnet": {"id": f"{vnet_id}/subnets/{FW_SUBNET_NAME}"}}}],
+            "managementIpConfiguration": {"name": "management", "properties": {
+                "publicIPAddress": {"id": pip_ids[1]}, "subnet": {"id": f"{vnet_id}/subnets/{FW_MGMT_SUBNET_NAME}"}}}}),
+        res("Microsoft.Network/firewallPolicies", policy_id, location=loc,
+            properties=copy.deepcopy(EXPECTED_FIREWALL_POLICY_PROPERTIES)),
+        *[rule_group(g) for g in EXPECTED_FIREWALL_RULES],
+        *[res("Microsoft.Network/publicIPAddresses", pid, location=loc, sku=copy.deepcopy(EXPECTED_PUBLIC_IP[0]),
+              properties=copy.deepcopy(EXPECTED_PUBLIC_IP[1])) for pid in pip_ids],
+        res("Microsoft.Network/dnsResolverPolicies", dns_id, location=loc),
+        *[domain_list(v[2]) for v in EXPECTED_DNS_RULES.values()],
+        *[dns_rule(n) for n in EXPECTED_DNS_RULES],
+        res("Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks", f"{dns_id}/virtualNetworkLinks/vnet-link",
+            location=loc, properties={"virtualNetwork": {"id": vnet_id}}),
+        {**res("Microsoft.Network/networkWatchers/flowLogs", flow_log_id, location=loc, properties={
+            "enabled": True, "format": {"type": "JSON", "version": 2},
+            "retentionPolicy": {"days": FLOW_LOG_RETENTION_DAYS, "enabled": True},
+            "storageId": st_id, "targetResourceId": f"{vnet_id}/subnets/{SANDBOX_SUBNET_NAME}"}), "resourceGroup": nw_rg},
+        res("Microsoft.Storage/storageAccounts", st_id, location=loc, kind=EXPECTED_STORAGE[0],
+            sku=copy.deepcopy(EXPECTED_STORAGE[1]), properties={
+                k: ({"bypass": "AzureServices", "defaultAction": "Deny"} if k == "networkAcls" else v)
+                for k, v in EXPECTED_STORAGE[2].items()}),
+        res("Microsoft.App/jobs", prov + "Microsoft.App/jobs/" + PROBE_JOB, location=loc, properties={
+            "configuration": {"manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
+                              "replicaRetryLimit": 0, "replicaTimeout": 600, "triggerType": "Manual"},
+            "environmentId": env_ids[SANDBOX_ENV], "workloadProfileName": "Consumption",
+            "template": {"containers": [{"args": ["120"], "command": ["sleep"], "image": PROBE_IMAGE, "name": "probe",
+                                         "resources": {"cpu": 0.25, "memory": "0.5Gi"}}]}}),
         *[res("Microsoft.Network/networkSecurityGroups", nsg_ids[n], location=loc, properties={"securityRules": rules(n)})
           for n in EXPECTED_NSG_RULES],
         res("Microsoft.Network/virtualNetworks", vnet_id, location=loc, properties={
@@ -3660,11 +5196,17 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
                                               f"roleDefinitions/{ACR_PULL_ROLE_ID}"})
           for n, iid in enumerate(ids.values())],
         *[environment(name) for name in ENVIRONMENTS],
-        *[diagnostics(name) for name in ENVIRONMENTS],
+        *[diagnostics(target) for target in DIAG_TARGETS],
     ]
+    # As in the live answer: what-if lists NetworkWatcherRG (targeted for the flow log) and its
+    # Network Watchers as Ignore.
+    nw_rg_id = f"/subscriptions/{_FAKE_SUB}/resourceGroups/{nw_rg}"
+    ignored = [nw_rg_id] + [f"{nw_rg_id}/providers/Microsoft.Network/networkWatchers/NetworkWatcher_{region}"
+                            for region in (loc, "westeurope")]
     return {"status": "Succeeded", "error": None,
             "changes": [{"changeType": "Create", "resourceId": a["id"], "before": None, "after": a} for a in afters]
-            + [_unsupported_dns_change(rg_id, symbol) for symbol in GATEWAY_DNS_TYPES]}
+            + [_unsupported_dns_change(rg_id, symbol) for symbol in GATEWAY_DNS_TYPES]
+            + [{"changeType": "Ignore", "resourceId": rid, "before": None, "after": None} for rid in ignored]}
 
 
 def _after_of(result: dict, rtype: str) -> dict:
@@ -3896,9 +5438,9 @@ def _wi_pe_subnet_policies(r):
     _wi_vnet_subnets(r)[PE_SUBNET_NAME]["properties"]["privateEndpointNetworkPolicies"] = "Disabled"
 
 
-def _wi_fourth_subnet(r):
+def _wi_extra_subnet(r):
     _after_of(r, "Microsoft.Network/virtualNetworks")["properties"]["subnets"].append(
-        {"name": "snet-other", "properties": {"addressPrefix": "10.40.3.0/27"}})
+        {"name": "snet-other", "properties": {"addressPrefix": "10.40.4.0/27"}})
 
 
 def _wi_env_on_pe_subnet(r):
@@ -4064,6 +5606,174 @@ def _wi_gateway_dns_link_dropped(r):
             and f"/privateDnsZones/{PRIVATE_DNS_ZONE}/" not in c["after"]["id"]))]
 
 
+# ---- WI#16: firewall, routes, DNS resolver policy, flow log, probe job, workspaces
+
+
+def _wi_rcg(r, name: str) -> dict:
+    return _after_named(r, "Microsoft.Network/firewallPolicies/ruleCollectionGroups", name)["properties"]
+
+
+def _wi_fw(r) -> dict:
+    return _after_of(r, "Microsoft.Network/azureFirewalls")["properties"]
+
+
+def _wi_fw_wildcard(r):
+    _wi_rcg(r, "rcg-platform")["ruleCollections"][0]["rules"][0]["targetFqdns"].append("*.blob.core.windows.net")
+
+
+def _wi_fw_extra_rule(r):
+    rules = _wi_rcg(r, "rcg-platform")["ruleCollections"][0]["rules"]
+    rules.append({**copy.deepcopy(rules[0]), "name": "sandbox-extra", "targetFqdns": ["example.com"]})
+
+
+def _wi_fw_deny_all_allows(r):
+    _wi_rcg(r, "rcg-deny-all")["ruleCollections"][0]["action"]["type"] = "Allow"
+
+
+def _wi_fw_network_rule(r):
+    _wi_rcg(r, "rcg-platform")["ruleCollections"][0]["rules"].append(
+        {"name": "sandbox-any", "ruleType": "NetworkRule", "sourceAddresses": ["*"], "destinationAddresses": ["*"],
+         "destinationPorts": ["*"], "ipProtocols": ["Any"]})
+
+
+def _wi_fw_on_sandbox_subnet(r):
+    ipc = _wi_fw(r)["ipConfigurations"][0]["properties"]
+    ipc["subnet"]["id"] = ipc["subnet"]["id"].replace(FW_SUBNET_NAME, SANDBOX_SUBNET_NAME)
+
+
+def _wi_fw_public_ip_unattached(r):
+    _wi_fw(r)["managementIpConfiguration"]["properties"]["publicIPAddress"]["id"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.Network/publicIPAddresses/pip-other")
+
+
+def _wi_fw_private_ip_off_route(r):
+    _wi_fw(r)["ipConfigurations"][0]["properties"]["privateIPAddress"] = "10.40.3.5"
+
+
+def _wi_fw_policy_standard(r):
+    _after_of(r, "Microsoft.Network/firewallPolicies")["properties"]["sku"]["tier"] = "Standard"
+
+
+def _wi_route_table(r, name: str = SANDBOX_RT) -> dict:
+    return _after_named(r, "Microsoft.Network/routeTables", name)["properties"]
+
+
+def _wi_route_default_removed(r):
+    rt = _wi_route_table(r)
+    rt["routes"] = [x for x in rt["routes"] if x["name"] != "default-to-firewall"]
+
+
+def _wi_route_over_endpoints(r):
+    _wi_route_table(r)["routes"].append({"name": "pe-subnet-via-firewall", "properties": {
+        "addressPrefix": EXPECTED_MAIN_PARAMS["privateEndpointSubnetPrefix"], "nextHopType": "VirtualAppliance",
+        "nextHopIpAddress": EXPECTED_FIREWALL_PRIVATE_IP}})
+
+
+def _wi_route_propagation(r):
+    _wi_route_table(r)["disableBgpRoutePropagation"] = False
+
+
+def _wi_route_table_detached(r):
+    del _wi_vnet_subnets(r)[SANDBOX_SUBNET_NAME]["properties"]["routeTable"]
+
+
+def _wi_firewall_subnet_nsg(r):
+    _wi_vnet_subnets(r)[FW_SUBNET_NAME]["properties"]["networkSecurityGroup"] = {"id": "x"}
+
+
+def _wi_dns_list(r, name: str) -> list:
+    return _after_named(r, "Microsoft.Network/dnsResolverDomainLists", name)["properties"]["domains"]
+
+
+def _wi_dns_rule(r, name: str) -> dict:
+    return _after_named(r, "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules", name)["properties"]
+
+
+def _wi_dns_block_all_action(action: str):
+    def mutate(r):
+        _wi_dns_rule(r, "block-all")["action"]["actionType"] = action
+    return mutate
+
+
+def _wi_dns_policy_unlinked(r):
+    _wi_drop_type(r, "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks")
+
+
+def _wi_dns_link_other_vnet(r):
+    _after_of(r, "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks")["properties"]["virtualNetwork"]["id"] = (
+        f"/subscriptions/{_FAKE_SUB}/resourceGroups/rg-other/providers/Microsoft.Network/virtualNetworks/vnet-other")
+
+
+def _wi_privatelink_internet_fallback(r):
+    _wi_acr_link(r)["properties"]["resolutionPolicy"] = "NxDomainRedirect"
+
+
+def _wi_flow_log(r) -> dict:
+    return _after_of(r, "Microsoft.Network/networkWatchers/flowLogs")["properties"]
+
+
+def _wi_flow_log_other_subnet(r):
+    fl = _wi_flow_log(r)
+    fl["targetResourceId"] = fl["targetResourceId"].replace(SANDBOX_SUBNET_NAME, ACA_SUBNET_NAME)
+
+
+def _wi_storage(r) -> dict:
+    return _after_of(r, "Microsoft.Storage/storageAccounts")["properties"]
+
+
+def _wi_storage_acl_allow(r):
+    _wi_storage(r)["networkAcls"]["defaultAction"] = "Allow"
+
+
+def _wi_create_in_network_watcher_rg(r):
+    _add_create(r, "Microsoft.Network/networkWatchers/connectionMonitors",
+                f"/subscriptions/{_FAKE_SUB}/resourceGroups/{_const('networkWatcherResourceGroupName')}/providers/"
+                f"Microsoft.Network/networkWatchers/{_network_watcher_name()}/connectionMonitors/sneaky")
+
+
+def _wi_job(r) -> dict:
+    return _after_of(r, "Microsoft.App/jobs")
+
+
+def _wi_job_image(r):
+    _wi_job(r)["properties"]["template"]["containers"][0]["image"] = "mcr.microsoft.com/azurelinux/base/core:3.0"
+
+
+def _wi_job_identity(r):
+    _wi_job(r)["identity"] = {"type": "SystemAssigned"}
+
+
+def _wi_job_in_gateway_env(r):
+    jp = _wi_job(r)["properties"]
+    jp["environmentId"] = jp["environmentId"].replace(SANDBOX_ENV, GATEWAY_ENV)
+
+
+def _wi_second_job(r):
+    job = _wi_job(r)
+    _add_create(r, "Microsoft.App/jobs", job["id"] + "-2")
+
+
+def _wi_cap_alert_disabled(r):
+    _after_of(r, "Microsoft.Insights/scheduledQueryRules")["properties"]["enabled"] = False
+
+
+def _wi_diag_on(r, rid_part: str) -> dict:
+    (diag,) = [c["after"] for c in r["changes"] if (c.get("after") or {}).get("type") == "Microsoft.Insights/diagnosticSettings"
+               and rid_part in c["after"]["id"]]
+    return diag["properties"]
+
+
+def _wi_sandbox_logs_to(workspace: str):
+    def mutate(r):
+        props = _wi_diag_on(r, f"/managedEnvironments/{SANDBOX_ENV}/")
+        props["workspaceId"] = props["workspaceId"].replace(SANDBOX_WORKSPACE, workspace)
+    return mutate
+
+
+def _wi_firewall_diag_not_dedicated(r):
+    _wi_diag_on(r, f"/azureFirewalls/{FIREWALL_NAME}/")["logAnalyticsDestinationType"] = None
+
+
 WHAT_IF_NEGATIVES = {
     "extra-create-public-ip": (_wi_extra_public_ip, r"what-if inventory drifted"),
     "delete": (_wi_delete, r"^Delete: "),
@@ -4120,8 +5830,8 @@ WHAT_IF_NEGATIVES = {
                                r"subnet snet-private-endpoints is not bound to its NSG nsg-lf-private-endpoints"),
     "pe-subnet-policies-disabled": (_wi_pe_subnet_policies,
                                     r"private-endpoint subnet network policies drifted: [']Disabled[']"),
-    "fourth-subnet": (_wi_fourth_subnet,
-                      r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-aca-sandbox', 'snet-other'\]"),
+    "extra-subnet": (_wi_extra_subnet, r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-aca-sandbox', "
+                                        r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet', 'snet-other'\]"),
     "env-on-private-endpoint-subnet": (_wi_env_on_pe_subnet,
                                        r"environment subnet is not the pinned subnet: cae-lf-agent-poc: .*snet-private-endpoints"),
     "law-local-auth-enabled": (_wi_law_local_auth, r"workspace local auth is not disabled"),
@@ -4136,7 +5846,7 @@ WHAT_IF_NEGATIVES = {
     "sandbox-env-shares-gateway-infrastructure-rg": (_wi_sandbox_env_shares_infra_rg,
                                                      r"environment infrastructure resource group drifted: rg-lf-agent-poc-aca-infra"),
     "sandbox-env-mtls-off": (_wi_sandbox_env_mtls_off, r"mTLS between apps is off: cae-lf-sandbox"),
-    "sandbox-env-diag-missing": (_wi_sandbox_diag_missing, r"what-if inventory drifted: .*'Microsoft.Insights/diagnosticSettings': 1"),
+    "sandbox-env-diag-missing": (_wi_sandbox_diag_missing, r"what-if inventory drifted: .*'Microsoft.Insights/diagnosticSettings': 3"),
     "sandbox-subnet-on-pe-nsg": (_wi_sandbox_subnet_on_nsg(PE_NSG),
                                  r"subnet snet-aca-sandbox is not bound to its NSG nsg-lf-aca-sandbox"),
     "sandbox-subnet-on-gateway-nsg": (_wi_sandbox_subnet_on_nsg(GATEWAY_NSG),
@@ -4185,6 +5895,67 @@ WHAT_IF_NEGATIVES = {
     "unsupported-dns-payload-type-not-the-symbol": (_wi_unsupported_dns_wrong_type, r"^Unsupported: .*publicIPAddresses"),
     "gateway-dns-link-missing": (_wi_gateway_dns_link_dropped,
                                  r"gateway DNS what-if drifted: Unsupported|what-if inventory drifted"),
+    # WI#16: the firewall, its rules and its public IPs.
+    "firewall-wildcard-over-customer-zone": (_wi_fw_wildcard,
+                                             r"wildcard FQDN over a customer-nameable zone: \*\.blob\.core\.windows\.net"),
+    "firewall-extra-application-rule": (_wi_fw_extra_rule, r"firewall rules drifted: rcg-platform: .*'sandbox-extra'"),
+    "firewall-deny-all-removed": (lambda r: r.__setitem__("changes", [
+        c for c in r["changes"] if not (c.get("after") or {}).get("id", "").endswith("/ruleCollectionGroups/rcg-deny-all")]),
+        r"what-if inventory drifted: .*'Microsoft.Network/firewallPolicies/ruleCollectionGroups': 1"),
+    "firewall-deny-all-allows": (_wi_fw_deny_all_allows, r"firewall allow rule deny-all targets every FQDN"),
+    "firewall-network-rule": (_wi_fw_network_rule, r"firewall rule sandbox-any is not an application rule: NetworkRule"),
+    "firewall-on-sandbox-subnet": (_wi_fw_on_sandbox_subnet,
+                                   r"firewall data IP configuration is not on AzureFirewallSubnet: .*snet-aca-sandbox"),
+    "public-ip-unattached": (_wi_fw_public_ip_unattached, r"public IP not attached to the firewall: .*pip-afw-lf-agent-poc-mgmt"),
+    "firewall-private-ip-not-next-hop": (_wi_fw_private_ip_off_route,
+                                         r"firewall private IP 10\.40\.3\.5 is not the routes' next hop 10\.40\.3\.4"),
+    "firewall-policy-standard": (_wi_fw_policy_standard, r"firewall policy drifted: \{'tier': 'Standard'\}"),
+    # WI#16: routes and the firewall subnets.
+    "route-default-removed": (_wi_route_default_removed, r"route table rt-lf-aca-sandbox routes drifted"),
+    "route-widened-over-registry-endpoints": (_wi_route_over_endpoints,
+                                              r"route wider than /32 covers registry endpoints: rt-lf-aca-sandbox "
+                                              r"pe-subnet-via-firewall 10\.40\.1\.0/27"),
+    "route-propagation-on": (_wi_route_propagation, r"route table rt-lf-aca-sandbox propagates gateway routes"),
+    "route-table-detached": (_wi_route_table_detached,
+                             r"subnet snet-aca-sandbox is not bound to its route table rt-lf-aca-sandbox"),
+    "firewall-subnet-nsg": (_wi_firewall_subnet_nsg, r"firewall subnet AzureFirewallSubnet drifted: sets \['networkSecurityGroup'\]"),
+    # WI#16: the DNS resolver policy.
+    "dns-policy-unlinked": (_wi_dns_policy_unlinked,
+                            r"what-if inventory drifted: (?!.*'Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks')"),
+    "dns-policy-linked-to-other-vnet": (_wi_dns_link_other_vnet, r"DNS policy is not linked to the PoC VNet: .*vnet-other"),
+    "dns-block-all-alert": (_wi_dns_block_all_action("Alert"), r"'\.' is not Block: Alert \(block-all\)"),
+    "dns-block-all-allow": (_wi_dns_block_all_action("Allow"), r"'\.' is not Block: Allow \(block-all\)"),
+    "dns-parent-entry-azurecr-io": (lambda r: _wi_dns_list(r, "dnsdl-lf-allow").append("azurecr.io."),
+                                    r"DNS allowlist entry 'azurecr\.io\.' is or contains the customer-nameable zone azurecr\.io"),
+    "dns-allowlist-extra-name": (lambda r: _wi_dns_list(r, "dnsdl-lf-allow").append("example.com."),
+                                 r"DNS allowlist drifted: \['example\.com\.'\]"),
+    "dns-block-list-narrowed": (lambda r: _wi_dns_list(r, "dnsdl-lf-block-all").__setitem__(0, "example.com."),
+                                r"no rule blocks '\.'"),
+    "privatelink-link-internet-fallback": (_wi_privatelink_internet_fallback,
+                                           r"private DNS zone link falls back to internet resolution: [']NxDomainRedirect[']"),
+    # WI#16: the flow log and its storage; nothing else outside the PoC resource group.
+    "flow-log-other-subnet": (_wi_flow_log_other_subnet, r"flow log is not on snet-aca-sandbox: .*snet-aca-infra"),
+    "flow-log-disabled": (lambda r: _wi_flow_log(r).__setitem__("enabled", False), r"flow log drifted: \(False"),
+    "storage-shared-key-on": (lambda r: _wi_storage(r).__setitem__("allowSharedKeyAccess", True),
+                              r"flow-log storage drifted: allowSharedKeyAccess=True"),
+    "storage-network-acl-allow": (_wi_storage_acl_allow, r"flow-log storage drifted: networkAcls=.*'Allow'"),
+    "create-in-network-watcher-rg": (_wi_create_in_network_watcher_rg, r"outside rg-lf-agent-poc: .*connectionMonitors/sneaky"),
+    # WI#16: the probe job.
+    "probe-job-unpinned-image": (_wi_job_image, r"probe job image drifted: \['mcr\.microsoft\.com/azurelinux/base/core:3\.0'\]"),
+    "probe-job-identity": (_wi_job_identity, r"resource carries a managed identity block: .*jobs/job-lf-egress-probe"),
+    "probe-job-in-gateway-env": (_wi_job_in_gateway_env, r"probe job is not in the sandbox environment: .*cae-lf-agent-poc"),
+    "second-job": (_wi_second_job, r"what-if inventory drifted: .*'Microsoft.App/jobs': 2"),
+    # WI#16: the workspaces' cap alerts, and where the logs go.
+    "cap-alert-disabled": (_wi_cap_alert_disabled, r"cap alert drifted: log-lf-agent-poc: \(False"),
+    "sandbox-env-logs-to-gateway-workspace": (_wi_sandbox_logs_to(GATEWAY_WORKSPACE),
+                                              r"diagnostic setting of cae-lf-sandbox sends to .*log-lf-agent-poc, not log-lf-sandbox-console"),
+    "sandbox-env-logs-to-evidence-workspace": (_wi_sandbox_logs_to(EGRESS_WORKSPACE),
+                                               r"diagnostic setting of cae-lf-sandbox sends to .*log-lf-sandbox-egress, not "
+                                               r"log-lf-sandbox-console"),
+    "dns-diag-not-dedicated": (lambda r: _wi_diag_on(r, f"/dnsResolverPolicies/{DNS_POLICY}/").__setitem__(
+        "logAnalyticsDestinationType", None), r"diagnostic setting destination type drifted: dnspol-lf-agent-poc: None"),
+    "firewall-diag-not-dedicated": (_wi_firewall_diag_not_dedicated,
+                                    r"diagnostic setting destination type drifted: afw-lf-agent-poc: None"),
 }
 
 
@@ -4234,6 +6005,10 @@ DEPLOYED_GATEWAY_DNS_NEGATIVES = {
     "record-not-wildcard": (_wd_record_not_wildcard, r"gateway DNS record is not the zone's wildcard"),
     "link-auto-registration": (_wd_link_registration, r"gateway DNS link drifted: registrationEnabled=True"),
     "link-other-vnet": (_wd_link_other_vnet, r"gateway DNS zone is not linked to the PoC VNet: .*vnet-other"),
+    "link-internet-fallback": (lambda r: _wd_gateway_link(r)["properties"].__setitem__("resolutionPolicy", "NxDomainRedirect"),
+                               r"gateway DNS link falls back to internet resolution: [']NxDomainRedirect[']"),
+    "env-without-default-domain": (lambda r: _wi_env(r).pop("defaultDomain"),
+                                   r"gateway environment reports no defaultDomain once deployed"),
 }
 
 
@@ -4285,8 +6060,8 @@ def test_what_if_contract_selects_subnets_by_name():
     subnet by name, so reversed order still passes (the tree check pins the declared order)."""
     for result in (_synthetic_what_if(), _as_deployed(_synthetic_what_if())):
         _after_of(result, "Microsoft.Network/virtualNetworks")["properties"]["subnets"].reverse()
-        assert [s["name"] for s in _after_of(result, "Microsoft.Network/virtualNetworks")["properties"]["subnets"]] == [
-            SANDBOX_SUBNET_NAME, PE_SUBNET_NAME, ACA_SUBNET_NAME]
+        assert [s["name"] for s in _after_of(result, "Microsoft.Network/virtualNetworks")["properties"]["subnets"]] == (
+            EXPECTED_SUBNET_NAMES[::-1])
         _check_what_if(result, _FAKE_SUB)
 
 

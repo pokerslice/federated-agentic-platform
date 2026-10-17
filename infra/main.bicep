@@ -1,18 +1,19 @@
 // PoC Azure runtime (WI#12; sandbox environment, per-subnet NSGs and sandbox registry
-// WI#24), subscription scope: creates the one resource group
-// and deploys every PoC resource into it. Region and RG name come from
-// constants.bicep only.
+// WI#24; firewall, routes, DNS resolver policy, flow log and probe job WI#16), subscription
+// scope: creates the one resource group and deploys every PoC resource into it. The one
+// exception is the VNet flow log, a child of the subscription's existing Network Watcher in
+// NetworkWatcherRG (flowLogs.bicep). Region and RG names come from constants.bicep only.
 //
 // This template authors the runtime only. The operator deploys it with
 // infra/deploy.sh (see docs/poc-design.md, "Azure runtime"). Tear it down with
-// `az group delete -n rg-lf-agent-poc`.
+// `az group delete -n rg-lf-agent-poc` plus the flow log in NetworkWatcherRG (see deploy.sh).
 //
 // No credential appears anywhere: no secure params, no keys or connection
 // strings in outputs or env wiring. Identity is user-assigned managed identity.
 
 targetScope = 'subscription'
 
-import { location, resourceGroupName, tags } from 'constants.bicep'
+import { location, resourceGroupName, networkWatcherResourceGroupName, tags } from 'constants.bicep'
 
 @description('VNet address space.')
 param vnetAddressPrefix string = '10.40.0.0/16'
@@ -26,6 +27,12 @@ param privateEndpointSubnetPrefix string = '10.40.1.0/27'
 @description('Sandbox ACA subnet (WI#24). Sizing rationale: docs/poc-design.md, WI#19 decision record.')
 param sandboxSubnetPrefix string = '10.40.2.0/26'
 
+@description('AzureFirewallSubnet (WI#16; the firewall requires this name and at least a /26).')
+param firewallSubnetPrefix string = '10.40.3.0/26'
+
+@description('AzureFirewallManagementSubnet (WI#16; Firewall Basic requires it, at least a /26).')
+param firewallManagementSubnetPrefix string = '10.40.3.64/26'
+
 @description('Second deployment pass (WI#24): the gateway environment\'s static IP, from the first pass\'s containerAppsEnvironmentStaticIp output; must lie inside infraSubnetPrefix (the deployment fails otherwise). Empty until then: sandbox-to-gateway rules target the whole gateway subnet.')
 param gatewayStaticIp string = ''
 
@@ -38,6 +45,11 @@ var registryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 3)
 var registryDataEndpointIp = cidrHost(privateEndpointSubnetPrefix, 4)
 var sandboxRegistryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 5)
 var sandboxRegistryDataEndpointIp = cidrHost(privateEndpointSubnetPrefix, 6)
+
+// The firewall's private IP: the first address Azure hands out in AzureFirewallSubnet
+// (cidrHost index 3 = .4, as above). Both ACA subnets' default route points here; the
+// firewall module fails the deployment if the firewall came up on another address.
+var firewallPrivateIp = cidrHost(firewallSubnetPrefix, 3)
 
 // Where sandbox jobs may reach the gateway (sandbox NSG outbound, gateway NSG inbound,
 // TCP 443): the gateway environment's static IP as a /32 once the second pass sets it,
@@ -76,6 +88,27 @@ module logs 'modules/logAnalytics.bicep' = {
   }
 }
 
+// The bypass evidence (WI#16): the firewall log and the DNS resolver policy log, in their own
+// capped workspace. Task code can still fill it with blocked attempts, but each of those is
+// itself recorded until the cap trips.
+module egressLogs 'modules/logAnalytics.bicep' = {
+  name: 'lf-poc-egress-logs'
+  scope: rg
+  params: {
+    name: 'log-lf-sandbox-egress'
+  }
+}
+
+// The sandbox environment's console and system logs (WI#16 fix round): task code controls its
+// stdout, so it gets a third capped workspace and cannot exhaust the evidence workspace's cap.
+module sandboxLogs 'modules/logAnalytics.bicep' = {
+  name: 'lf-poc-sandbox-logs'
+  scope: rg
+  params: {
+    name: 'log-lf-sandbox-console'
+  }
+}
+
 module network 'modules/network.bicep' = {
   name: 'lf-poc-network'
   scope: rg
@@ -91,6 +124,11 @@ module network 'modules/network.bicep' = {
     sandboxSubnetName: 'snet-aca-sandbox'
     sandboxSubnetPrefix: sandboxSubnetPrefix
     sandboxNsgName: 'nsg-lf-aca-sandbox'
+    routeTableName: 'rt-lf-aca-infra'
+    sandboxRouteTableName: 'rt-lf-aca-sandbox'
+    firewallSubnetPrefix: firewallSubnetPrefix
+    firewallManagementSubnetPrefix: firewallManagementSubnetPrefix
+    firewallPrivateIp: firewallPrivateIp
     gatewayDestinationPrefix: gatewayDestinationPrefix
     registryEndpointIp: registryEndpointIp
     registryDataEndpointIp: registryDataEndpointIp
@@ -134,6 +172,69 @@ module acr 'modules/acr.bicep' = {
   ]
 }
 
+// The second egress layer (WI#16): both ACA subnets route 0.0.0.0/0 here.
+module firewall 'modules/firewall.bicep' = {
+  name: 'lf-poc-firewall'
+  scope: rg
+  params: {
+    name: 'afw-lf-agent-poc'
+    policyName: 'afwp-lf-agent-poc'
+    firewallSubnetId: network.outputs.firewallSubnetId
+    firewallManagementSubnetId: network.outputs.firewallManagementSubnetId
+    infraSubnetPrefix: infraSubnetPrefix
+    sandboxSubnetPrefix: sandboxSubnetPrefix
+    expectedPrivateIp: firewallPrivateIp
+    logAnalyticsWorkspaceId: egressLogs.outputs.id
+  }
+}
+
+// The VNet's DNS resolver policy, `.` Block from the first deployment (WI#16). After the
+// registries' module: its privatelink zone links the same VNet, and concurrent VNet-link
+// operations on one VNet can conflict.
+module dnsPolicy 'modules/dnsPolicy.bicep' = {
+  name: 'lf-poc-dns-policy'
+  scope: rg
+  params: {
+    name: 'dnspol-lf-agent-poc'
+    vnetId: network.outputs.vnetId
+    gatewayRegistryName: 'acrlfagentpoc${suffix}'
+    sandboxRegistryName: 'acrlfsandbox${suffix}'
+    logAnalyticsWorkspaceId: egressLogs.outputs.id
+  }
+  dependsOn: [
+    acr
+  ]
+}
+
+// Raw VNet flow logs (WI#16), not subject to a workspace cap.
+module flowLogStorage 'modules/flowLogStorage.bicep' = {
+  name: 'lf-poc-flow-log-storage'
+  scope: rg
+  params: {
+    name: 'stlfflow${suffix}'
+  }
+}
+
+// The one deployment outside the PoC resource group: the flow log is a child of the
+// subscription's existing Network Watcher (flowLogs.bicep). After the DNS policy module (its
+// VNet link follows the registry zone's link) and the firewall (the last subnet join), so it
+// does not race those VNet operations. The gateway DNS zone's link is created later, after the
+// gateway environment, and is not ordered against the flow log (unpinned; the first deploy
+// shows whether the two conflict).
+module flowLogs 'modules/flowLogs.bicep' = {
+  name: 'lf-poc-flow-logs'
+  scope: resourceGroup(networkWatcherResourceGroupName)
+  params: {
+    name: 'fl-lf-aca-sandbox'
+    targetSubnetId: network.outputs.sandboxSubnetId
+    storageAccountId: flowLogStorage.outputs.id
+  }
+  dependsOn: [
+    dnsPolicy
+    firewall
+  ]
+}
+
 // The gateway's environment: it will host the gateway app (WI#13). The tree contract allows
 // at most one app with ingress, and only here (WI#13 tightens it to exactly one).
 module environment 'modules/containerAppsEnv.bicep' = {
@@ -145,22 +246,34 @@ module environment 'modules/containerAppsEnv.bicep' = {
     logAnalyticsWorkspaceId: logs.outputs.id
     infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'
   }
+  // Both egress layers are in force before the environment exists (WI#16).
+  dependsOn: [
+    firewall
+    dnsPolicy
+  ]
 }
 
-// The sandbox jobs' environment (WI#24): its own subnet, NSG and source range.
+// The sandbox jobs' environment (WI#24): its own subnet, NSG and source range. Its logs go
+// to their own capped workspace (WI#16): task code controls its console output.
 module sandboxEnvironment 'modules/containerAppsEnv.bicep' = {
   name: 'lf-poc-aca-sandbox-env'
   scope: rg
   params: {
     name: 'cae-lf-sandbox'
     infraSubnetId: network.outputs.sandboxSubnetId
-    logAnalyticsWorkspaceId: logs.outputs.id
+    logAnalyticsWorkspaceId: sandboxLogs.outputs.id
     infrastructureResourceGroupName: '${resourceGroupName}-aca-sandbox-infra'
   }
+  // Both egress layers are in force before the environment exists (WI#16).
+  dependsOn: [
+    firewall
+    dnsPolicy
+  ]
 }
 
 // Sandbox jobs resolve the gateway app through this zone (the gateway environment's
-// default domain, wildcard A record to its static IP).
+// default domain, wildcard A record to its static IP), which the DNS resolver policy
+// allows through the module's `allow-gateway` rule (WI#16).
 module gatewayDns 'modules/gatewayDns.bicep' = {
   name: 'lf-poc-gateway-dns'
   scope: rg
@@ -168,11 +281,27 @@ module gatewayDns 'modules/gatewayDns.bicep' = {
     zoneName: environment.outputs.defaultDomain
     staticIp: environment.outputs.staticIp
     vnetId: network.outputs.vnetId
+    dnsResolverPolicyName: dnsPolicy.outputs.name
   }
   // After the registries' module: its privatelink zone links the same VNet, and concurrent
-  // VNet-link operations on one VNet can conflict.
+  // VNet-link operations on one VNet can conflict. (It follows the DNS policy module too,
+  // whose policy gains this module's rule, through dnsResolverPolicyName.)
   dependsOn: [
     acr
+  ]
+}
+
+// The egress probe job (WI#16, operator exception 2026-10-10): the only job definition, in
+// the sandbox environment, created once every DNS rule is in place.
+module probeJob 'modules/probeJob.bicep' = {
+  name: 'lf-poc-probe-job'
+  scope: rg
+  params: {
+    name: 'job-lf-egress-probe'
+    environmentId: sandboxEnvironment.outputs.id
+  }
+  dependsOn: [
+    gatewayDns
   ]
 }
 
@@ -192,6 +321,9 @@ output acrLoginServer string = acr.outputs.loginServer
 output sandboxAcrName string = acr.outputs.sandboxName
 output sandboxAcrLoginServer string = acr.outputs.sandboxLoginServer
 output logAnalyticsWorkspaceId string = logs.outputs.id
+output egressLogAnalyticsWorkspaceId string = egressLogs.outputs.id
+output firewallPrivateIp string = firewall.outputs.privateIp
+output probeJobName string = probeJob.outputs.name
 output sandboxPullIdentityId string = identities.outputs.sandboxPullIdentityId
 output sandboxPullClientId string = identities.outputs.sandboxPullClientId
 output gatewayIdentityId string = identities.outputs.gatewayIdentityId

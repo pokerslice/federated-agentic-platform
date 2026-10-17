@@ -4,8 +4,15 @@
 // name (<app>.<default domain>) through this zone and reach it on the static IP.
 //
 // Private DNS zones and their records are global resources (no region, no data).
+//
+// WI#16: the VNet's DNS resolver policy blocks every name outside its allowlist
+// (dnsPolicy.bicep), and this module adds the one entry that depends on the gateway
+// environment: its default domain, as an exact subtree (domain list `dnsdl-lf-gateway`,
+// rule `allow-gateway`, priority 110, on the existing policy). It is safe for the same
+// reason as privatelink.azurecr.io: the VNet-linked private zone above answers for the
+// whole subtree, so no query under it is resolved on the internet.
 
-import { globalLocation, tags } from '../constants.bicep'
+import { location, globalLocation, tags } from '../constants.bicep'
 
 @description('The gateway environment\'s default domain (the zone name).')
 param zoneName string
@@ -15,6 +22,9 @@ param staticIp string
 
 @description('Resource id of the VNet the zone is linked to.')
 param vnetId string
+
+@description('Name of the VNet\'s DNS resolver policy (dnsPolicy.bicep, same resource group).')
+param dnsResolverPolicyName string
 
 resource zone 'Microsoft.Network/privateDnsZones@2024-06-01' = {
   name: zoneName
@@ -45,5 +55,39 @@ resource vnetLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06
     virtualNetwork: {
       id: vnetId
     }
+  }
+}
+
+resource dnsPolicy 'Microsoft.Network/dnsResolverPolicies@2025-05-01' existing = {
+  name: dnsResolverPolicyName
+}
+
+resource gatewayDomainList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
+  name: 'dnsdl-lf-gateway'
+  location: location
+  tags: tags
+  properties: {
+    domains: [
+      '${zoneName}.'
+    ]
+  }
+}
+
+resource allowGateway 'Microsoft.Network/dnsResolverPolicies/dnsSecurityRules@2025-05-01' = {
+  parent: dnsPolicy
+  name: 'allow-gateway'
+  location: location
+  tags: tags
+  properties: {
+    priority: 110
+    action: {
+      actionType: 'Allow'
+    }
+    dnsResolverDomainLists: [
+      {
+        id: gatewayDomainList.id
+      }
+    ]
+    dnsSecurityRuleState: 'Enabled'
   }
 }
