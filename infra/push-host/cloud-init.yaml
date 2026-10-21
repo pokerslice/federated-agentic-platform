@@ -1,0 +1,73 @@
+#cloud-config
+# Push host first-boot configuration (WI#27, fix rounds 1 and 2). infra/modules/pushHost.bicep
+# passes this file to vm-lf-push as customData (loadFileAsBase64), and the tree contract in
+# tests/test_infra.py pins its exact bytes (sha256) and its load-bearing lines.
+#
+# customData is NOT secret: anyone who can read the VM model can read it. Never put a key,
+# token, password or connection string in this file.
+#
+# It runs once per OS disk: on the first boot after the VM is created or reimaged. A reimage
+# runs the customData recorded when the VM was CREATED, never an edited copy of this file, and
+# Azure does not change customData on an existing VM. So an edit reaches the push host only by
+# deleting the VM (`az vm delete`; its OS disk and NIC are deleted with it) and deploying again
+# (docs/poc-design.md, push runbook). Editing it is a reviewed change to the pinned hash.
+#
+# What it does:
+#  1. Stages /etc/docker/daemon.json (written into place in step 4, after the packages are
+#     installed, so no package can replace it): Docker keeps managing iptables (so the
+#     DOCKER-USER chain below filters container traffic), and BuildKit's network-host and
+#     security-insecure entitlements are off, so no Dockerfile step can run in the host's
+#     network namespace (a RUN step asking for host networking) or privileged.
+#  2. A docker.service drop-in whose ExecStartPost inserts DROP rules into DOCKER-USER after
+#     every daemon start (boot or restart): the instance metadata service 169.254.169.254
+#     (every port: the push identity's token is there) and the wireserver 168.63.129.16 on
+#     TCP 80 and 32526 (the host agent). 168.63.129.16 port 53 (Azure DNS) stays open. The
+#     chain is dockerd's own: if it is missing, the script fails instead of creating one that
+#     nothing jumps to. If a rule cannot be inserted, the unit fails and Docker does not run
+#     (fail closed).
+#  3. Updates the installed packages, then installs the container engine, the buildx plugin
+#     (so `docker build` uses BuildKit, which enforces the entitlements; the legacy builder
+#     ignores them) and jq from Azure Linux 3's repository (packages.microsoft.com). Updating
+#     here, before the runbook's gate, means no package change follows the gate.
+#  4. Writes daemon.json into place and (re)starts Docker with every file in place.
+# runcmd stops at the first failing command (`set -eu`), so cloud-init reports an error and the
+# runbook's gate fails. The host itself still reaches the metadata service: the push step
+# (docs/poc-design.md, push runbook) fetches the token on the host, outside any container.
+write_files:
+  - path: /usr/local/share/lf-push/daemon.json
+    permissions: "0644"
+    content: |
+      {
+        "iptables": true,
+        "builder": {
+          "Entitlements": {
+            "network-host": false,
+            "security-insecure": false
+          }
+        }
+      }
+  - path: /usr/local/sbin/lf-docker-user-rules
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Idempotent: each rule is inserted only if it is missing. Any failure fails docker.service.
+      set -eu
+      # dockerd creates DOCKER-USER (and FORWARD's jump to it) before ExecStartPost runs.
+      iptables -S DOCKER-USER >/dev/null
+      add() { iptables -C DOCKER-USER "$@" 2>/dev/null || iptables -I DOCKER-USER "$@"; }
+      add -d 169.254.169.254/32 -j DROP
+      add -d 168.63.129.16/32 -p tcp --dport 80 -j DROP
+      add -d 168.63.129.16/32 -p tcp --dport 32526 -j DROP
+  - path: /etc/systemd/system/docker.service.d/10-lf-metadata-block.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      ExecStartPost=/usr/local/sbin/lf-docker-user-rules
+runcmd:
+  - set -eu
+  - [tdnf, -y, update]
+  - [tdnf, -y, install, moby-engine, moby-cli, moby-buildx, jq]
+  - [install, -D, -m, "0644", /usr/local/share/lf-push/daemon.json, /etc/docker/daemon.json]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, docker.service]
+  - [systemctl, restart, docker.service]

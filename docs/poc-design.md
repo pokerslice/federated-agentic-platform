@@ -40,7 +40,10 @@ infra/
 ├── main.bicep        # subscription scope: creates rg-lf-agent-poc + modules
 ├── constants.bicep   # single source: region, RG names (incl. the Network Watcher's), tags ('global' for private DNS only)
 ├── modules/*.bicep   # VNet+NSGs+routes, ACA environments, ACRs + private endpoints, Log Analytics,
-│                     #   identities, firewall, DNS resolver policy, flow log + storage, probe job
+│                     #   identities, firewall, DNS resolver policy, flow log + storage, probe job,
+│                     #   push host (pushHost.bicep: the VM and its NIC, WI#27)
+├── push-host/
+│   └── cloud-init.yaml  # the push host's first-boot customData, pinned by sha256 (WI#27)
 └── deploy.sh         # operator-run only (dry run by default)
 ```
 
@@ -54,7 +57,7 @@ infra/
 | Default-deny egress (§6) | Docker: internal network containing only sandbox + gateway. ACA (templates; not deployed yet): two layers. The sandbox subnet's NSG allows only its own subnet, the gateway (443), its registry's private endpoint and the two ACA platform image tags; its route table sends everything else to Azure Firewall Basic, which allows the sandbox subnet four platform FQDNs (SNI, 443) and denies the rest; the VNet's DNS resolver policy blocks every name outside an exact allowlist (WI#16). Accepted and unverified residuals: see *Azure runtime* |
 | Ephemeral central execution (§6/§12) | ACA: one Job execution per task, no persistent runtime |
 | No credentials in agent (§6/§7) | control: the gateway holds any server credential and nothing hands one to a sandbox. Guardrail only: admission refuses credential-*shaped* env names (a name heuristic; it cannot see a credential under an innocent name) |
-| Known code only (§6/§7) | **sandboxes on the Docker substrate only**: admission runs only digest-pinned images on `catalogue/images.json`, by resolved image id (R-IMAGE-ALLOWLIST, partial; gateway images WI#30, ACA WI#13, deployed infrastructure digests WI#27) |
+| Known code only (§6/§7) | **sandboxes on the Docker substrate**: admission runs only digest-pinned images on `catalogue/images.json`, by resolved image id. **Deployed infrastructure** (WI#27): the tree contract fails unless every container image the Bicep tree references is a registry@sha256 digest on the same file. **Publishing** (WI#27, templates; not deployed): only the push host in its own subnet can push to the two private registries, and a pushed digest is inert until a tracked change lists it (R-IMAGE-ALLOWLIST, partial; gateway images WI#30, ACA admission WI#13) |
 | MCP catalogue as allowlist (§7) | `catalogue/mcp-catalogue.json`, versioned in git, gated path |
 | Tool metadata is controlled content (§7) | gateway serves tool schemas from the catalogue, not from arbitrary endpoints |
 | Denials create security events (§3) | evidence JSONL `decision:"deny"` lines + reconciliation test. ACA (designed; unshown until the first deploy): the firewall deny log and the DNS Block log in the capped egress evidence workspace (`log-lf-sandbox-egress`), while it is under its cap, plus a VNet flow log, whose coverage of ACA traffic is unverified (WI#16; see *Azure runtime* for what is unrecorded today) |
@@ -340,8 +343,15 @@ at admission until tracked work approves the new id. That is R-IMAGE-ALLOWLIST
 working as intended, not a fault. The push flow (WI#27) replaces local entries with
 registry digests.
 
-The file lists platform workloads only. Today that is just the demo agent image
-(`fa-poc-agent`, local, built on the operator's linux/arm64 Docker Desktop host).
+The file lists platform workloads only. Today that is the demo agent image
+(`fa-poc-agent`, local, built on the operator's linux/arm64 Docker Desktop host) and, since
+WI#27, the WI#16 egress probe job's image (`mcr.microsoft.com` `azurelinux/base/core`, the
+linux/amd64 manifest digest pinned in `infra/modules/probeJob.bicep`), listed because every
+container image the deployed tree references must be on the file (see *Push host and image
+allowlist* under *Azure runtime*). **Side effect, accepted until WI#35:** an entry is valid for
+every role, so listing the probe image also makes a general-purpose OS image with a shell
+(`bash`, `timeout`, the package tools) admissible to any sandbox task, not just to the probe job.
+Its entry's `purpose` says so. WI#35's role-scoped allowlist must move it to an infra-only role.
 Test images live in test-owned allowlists. `tests/test_demo.py` has a preflight test
 that fails with an actionable message when the rebuilt agent image's id is not
 listed.
@@ -352,7 +362,15 @@ admission on the Docker substrate. Still open:
 - **WI#30:** the gateway image. The demo starts it directly, not through a
   substrate.
 - **WI#13:** the ACA substrate.
-- **WI#27:** digests referenced by the deployed infrastructure.
+- **WI#35:** a role-scoped allowlist (sandbox, gateway, infra). Today an entry is valid for
+  every role. It must land before the first gateway digest is listed, and it moves the WI#16
+  probe image (a general-purpose OS image, today admissible to any sandbox task) to an
+  infra-only role.
+- **WI#34:** MCR-based Dockerfiles with direct-URL wheel installs, so the push host can build
+  the images. WI#27's acceptance scenario 1 (a real build and push) is deferred to WI#34 and
+  WI#33 by operator decision 2026-10-21.
+- ~~**WI#27:** digests referenced by the deployed infrastructure.~~ Done: the tree
+  contract (`tests/test_infra.py::test_req28_deployed_infrastructure_references_only_allowlisted_digests`).
 
 **Gateway-only egress** (R-EGRESS-GATEWAY, WI#8; `poc/sandbox/docker/network.py`):
 
@@ -405,8 +423,14 @@ admission on the Docker substrate. Still open:
   allowlist: the demo starts it, not a substrate. Neither is the stand-in gateway
   container in `tests/test_egress.py`.
 - **ACA (WI#13).** The ACA substrate must enforce the same allowlist.
-- **Deployed infrastructure (WI#27).** Pinning the image digests that the deployed
-  infrastructure references is tracked by WI#27.
+- **Deployed infrastructure (WI#27).** Pinned by the tree contract. Effect on Docker
+  admission: the probe image's entry is a registry entry, so a task may now name
+  `mcr.microsoft.com/azurelinux/base/core@sha256:d739e9f6...` on the Docker substrate, if that
+  exact digest is already on the engine (admission never pulls). It is a plain Microsoft base
+  image with a shell, so it gives a task nothing the agent image (Python and `sh`) does not;
+  the sandbox hardening applies to it unchanged. The schema has no field to scope an entry
+  to a substrate, and adding one would make today's parser (exact key set) refuse the file,
+  so none is added.
 - **Local entries.** These are per-host approvals (see *Image allowlist*).
 
 ## MCP gateway (`poc/gateway/`)
@@ -747,35 +771,37 @@ Authored in WI#12; WI#17 added the private registry, WI#24 split the sandbox job
 their own environment, subnet, NSG and registry (option S2 of the WI#19 decision record
 below), and WI#16 added the second egress layer: Azure Firewall Basic, a route table per ACA
 subnet, the VNet's DNS resolver policy, a VNet flow log, two separate capped workspaces and the
-probe job. This section covers the network, egress, environment and identity half of the ACA
+probe job. WI#27 added the push host (a VM in its own subnet, the only machine that can push to
+the two registries) and the image-allowlist contract on the deployed tree. This section covers the network, egress, environment and identity half of the ACA
 substrate. The sandbox jobs, the gateway app and the ACA adapter are WI#13's.
 
 **Templates.** `infra/main.bicep` is subscription-scoped. It creates the one resource group
-and deploys fourteen module deployments (`containerAppsEnv.bicep` twice, `logAnalytics.bicep`
-three times): thirteen into that group, and one, the flow log, into the subscription's
+and deploys fifteen module deployments (`containerAppsEnv.bicep` twice, `logAnalytics.bicep`
+three times): fourteen into that group, and one, the flow log, into the subscription's
 `NetworkWatcherRG` (see below):
 
 | Module | Creates |
 |---|---|
-| `modules/network.bicep` | VNet `vnet-lf-agent-poc` (10.40.0.0/16) with five subnets: `snet-aca-infra` (10.40.0.0/24, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-infra`, route table `rt-lf-aca-infra`); `snet-private-endpoints` (10.40.1.0/27, no delegation, private-endpoint network policies `Enabled`, NSG `nsg-lf-private-endpoints`); `snet-aca-sandbox` (10.40.2.0/26, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-sandbox`, route table `rt-lf-aca-sandbox`); `AzureFirewallSubnet` (10.40.3.0/26) and `AzureFirewallManagementSubnet` (10.40.3.64/26), with no NSG and no route table (WI#16). The two route tables are declared here |
+| `modules/network.bicep` | VNet `vnet-lf-agent-poc` (10.40.0.0/16) with six subnets: `snet-aca-infra` (10.40.0.0/24, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-infra`, route table `rt-lf-aca-infra`); `snet-private-endpoints` (10.40.1.0/27, no delegation, private-endpoint network policies `Enabled`, NSG `nsg-lf-private-endpoints`); `snet-aca-sandbox` (10.40.2.0/26, delegated to `Microsoft.App/environments`, NSG `nsg-lf-aca-sandbox`, route table `rt-lf-aca-sandbox`); `AzureFirewallSubnet` (10.40.3.0/26) and `AzureFirewallManagementSubnet` (10.40.3.64/26), with no NSG and no route table (WI#16); `snet-build` (10.40.4.0/28, no delegation, no default outbound access, NSG `nsg-lf-build`, route table `rt-lf-build`; WI#27). The three route tables are declared here |
 | `modules/containerAppsEnv.bicep` (gateway) | ACA environment `cae-lf-agent-poc` on `snet-aca-infra`: VNet-injected, `internal: true`, Consumption workload profile, no zone redundancy, mTLS between apps; diagnostic setting to Log Analytics. It will host the gateway app (WI#13); the templates allow at most one app with ingress, and only here |
 | `modules/containerAppsEnv.bicep` (sandbox) | ACA environment `cae-lf-sandbox` on `snet-aca-sandbox`, with the same settings and the same diagnostic setting, sending to its own capped workspace `log-lf-sandbox-console` (WI#16). It hosts only the sandbox jobs (WI#13) and, until then, the probe job |
 | `modules/gatewayDns.bicep` | Private DNS zone named after the gateway environment's default domain, a wildcard A record (`*`, TTL 3600) to the gateway environment's static IP, and a VNet link (no auto-registration), so sandbox jobs resolve the gateway app's name across environments. Since WI#16 also the DNS resolver policy's gateway entry: domain list `dnsdl-lf-gateway` (the default domain) and rule `allow-gateway` (priority 110) on the existing policy. Deployed after `acr.bicep` (`dependsOn`), whose zone links the same VNet, and after `dnsPolicy.bicep` |
-| `modules/acr.bicep` | Two Premium registries, both with public network access disabled, no trusted-service bypass, export policy disabled and admin user disabled. The gateway registry `acrlfagentpoc<uniqueString>`: anonymous pull off, AcrPull for both identities, private endpoint `pe-<registry>` on 10.40.1.4 (login server) and 10.40.1.5 (data endpoint) (WI#17). The sandbox registry `acrlfsandbox<uniqueString>`: **anonymous pull on**, no role assignment, private endpoint on 10.40.1.6 and 10.40.1.7 (WI#24). Both endpoints (group `registry`) sit in `snet-private-endpoints`, and their DNS zone groups write into the one private DNS zone `privatelink.azurecr.io`, linked to the VNet (no auto-registration). The sandbox endpoint is created after the gateway endpoint and its zone group (`dependsOn`), not in parallel: same subnet, same zone |
+| `modules/acr.bicep` | Two Premium registries, both with public network access disabled, no trusted-service bypass, export policy disabled and admin user disabled. The gateway registry `acrlfagentpoc<uniqueString>`: anonymous pull off, AcrPull for both pull identities, private endpoint `pe-<registry>` on 10.40.1.4 (login server) and 10.40.1.5 (data endpoint) (WI#17). The sandbox registry `acrlfsandbox<uniqueString>`: **anonymous pull on**, no AcrPull assignment, private endpoint on 10.40.1.6 and 10.40.1.7 (WI#24). AcrPush on each registry for `id-lf-push`, and for nothing else (WI#27). Both endpoints (group `registry`) sit in `snet-private-endpoints`, and their DNS zone groups write into the one private DNS zone `privatelink.azurecr.io`, linked to the VNet (no auto-registration). The sandbox endpoint is created after the gateway endpoint and its zone group (`dependsOn`), not in parallel: same subnet, same zone |
 | `modules/logAnalytics.bicep` (three times) | Workspaces `log-lf-agent-poc` (the gateway environment's logs) and, since WI#16, `log-lf-sandbox-egress` (the bypass evidence: the firewall log and the DNS policy log) and `log-lf-sandbox-console` (the sandbox environment's console and system logs, which task code controls). Each: PerGB2018, 30-day retention, 1 GB/day cap, local (shared-key) auth disabled, and a log search alert `alert-<workspace>-daily-cap` on the documented daily-cap query (`_LogOperation`, `OverQuota`; every 5 minutes, severity 2, no action group) |
-| `modules/firewall.bicep` | Azure Firewall Basic `afw-lf-agent-poc` (WI#16) with policy `afwp-lf-agent-poc` (Basic, threat intelligence in alert mode), two rule collection groups (below), two Standard public IPs `pip-afw-lf-agent-poc` (data plane, on `AzureFirewallSubnet`) and `pip-afw-lf-agent-poc-mgmt` (management, on `AzureFirewallManagementSubnet`), the only public IPs in the PoC, and a diagnostic setting to `log-lf-sandbox-egress` (resource-specific tables `AZFWApplicationRule`, `AZFWNetworkRule`, `AZFWThreatIntel`) |
+| `modules/firewall.bicep` | Azure Firewall Basic `afw-lf-agent-poc` (WI#16) with policy `afwp-lf-agent-poc` (Basic, threat intelligence in alert mode), three rule collection groups (below; `rcg-build` since WI#27), two Standard public IPs `pip-afw-lf-agent-poc` (data plane, on `AzureFirewallSubnet`) and `pip-afw-lf-agent-poc-mgmt` (management, on `AzureFirewallManagementSubnet`), the only public IPs in the PoC, and a diagnostic setting to `log-lf-sandbox-egress` (resource-specific tables `AZFWApplicationRule`, `AZFWNetworkRule`, `AZFWThreatIntel`) |
 | `modules/dnsPolicy.bicep` | DNS resolver policy `dnspol-lf-agent-poc` (WI#16), domain lists `dnsdl-lf-allow` and `dnsdl-lf-block-all`, rules `allow-platform` (100) and `block-all` (65000), the VNet link, and a diagnostic setting to `log-lf-sandbox-egress` (category `DnsResponse` as the resource-specific table `DNSQueryLogs`, `Dedicated`: Microsoft's supported-logs page lists no other table for it; that the setting is accepted is a first-deploy check). Deployed after `acr.bicep` (VNet links) and before both environments |
 | `modules/flowLogStorage.bicep` | Storage account `stlfflow<uniqueString>` for the raw flow logs (WI#16): Standard_LRS StorageV2, no shared key, network ACL deny except trusted Azure services, TLS 1.2, HTTPS only, no anonymous blob access, no cross-tenant replication |
 | `modules/flowLogs.bicep` | VNet flow log `fl-lf-aca-sandbox` on `snet-aca-sandbox` (WI#16): enabled, JSON format version 2, 30-day retention, no traffic analytics, writing to the storage account above. Deployed into `NetworkWatcherRG` as a child of the existing `NetworkWatcher_swedencentral`, after the DNS policy and firewall modules so it does not race VNet operations. Version 2 is what Microsoft's template reference shows for a VNet target, but no page states the required value (its sample records show `flowLogVersion: 4`, the record schema), so the written records' version is a first-deploy check |
 | `modules/probeJob.bicep` | The probe job `job-lf-egress-probe` in `cae-lf-sandbox` (WI#16): the only job definition. See *Probe job and observation plan* below |
-| `modules/identities.bicep` | User-assigned identities `id-lf-sandbox-pull` and `id-lf-gateway` |
+| `modules/identities.bicep` | User-assigned identities `id-lf-sandbox-pull`, `id-lf-gateway` and (WI#27) `id-lf-push` |
+| `modules/pushHost.bicep` | The push host (WI#27): VM `vm-lf-push` and its one NIC `nic-vm-lf-push` in `snet-build`, no public IP, `id-lf-push` attached and nothing else, first-boot cloud-init from `infra/push-host/cloud-init.yaml` as customData (fix round 1). See *Push host and image allowlist* below |
 
 The region (`swedencentral`), the resource group name (`rg-lf-agent-poc`) and the tags
 are set only in `infra/constants.bicep`, and every template imports them from there. So is
 `globalLocation` (`global`), the location ARM requires for the private DNS zone and its
 VNet link; no other resource may use it. The tags are one fixed set for every resource
-(`workItem: WI-12`, the item that created the runtime), not a per-item tag: WI#17, WI#24 and
-WI#16 resources carry it unchanged, and the git history records which item added what.
+(`workItem: WI-12`, the item that created the runtime), not a per-item tag: WI#17, WI#24,
+WI#16 and WI#27 resources carry it unchanged, and the git history records which item added what.
 `tests/test_infra.py::test_region_is_single_sourced` fails if any other template
 hardcodes them or defaults a location. ACA also creates a platform-managed
 infrastructure resource group per environment, `rg-lf-agent-poc-aca-infra` and
@@ -847,13 +873,41 @@ The private-endpoint NSG (`nsg-lf-private-endpoints`) is inbound-only:
 `AllowAcrRegistryEndpointInbound`/`AllowAcrDataEndpointInbound` (120/121: `snet-aca-infra`
 to 10.40.1.4/.5, TCP 443) and
 `AllowSandboxAcrRegistryEndpointInbound`/`AllowSandboxAcrDataEndpointInbound` (130/131:
-`snet-aca-sandbox` to 10.40.1.6/.7, TCP 443), then deny-all in both directions. Each ACA
-subnet therefore reaches only its own registry's endpoint, from both sides. The 120/121
+`snet-aca-sandbox` to 10.40.1.6/.7, TCP 443), and since WI#27
+`AllowBuild{,Sandbox}Acr{Registry,Data}EndpointInbound` (140-143: `snet-build` to each of the
+four addresses, TCP 443), then deny-all in both directions. Each ACA subnet therefore reaches
+only its own registry's endpoint, from both sides; the push host reaches both. The 120/121
 rules used to sit in the shared NSG; they moved here, where they apply. The private-endpoint
 subnet has private-endpoint network policies `Enabled`, so its NSG applies to the endpoints.
 
+The build NSG (`nsg-lf-build`, WI#27) has **no inbound rule** but `DenyAllInbound`: the
+operator reaches the push host with `az vm run-command invoke`, which travels through the VM
+agent and the host, never an inbound port (no SSH ingress, no Bastion).
+
+| Priority | Build outbound rule (`nsg-lf-build`) | Destination | Why |
+|---|---|---|---|
+| 150-153 | `AllowBuildAcrRegistryEndpointOutbound`, `AllowBuildAcrDataEndpointOutbound`, `AllowBuildSandboxAcrRegistryEndpointOutbound`, `AllowBuildSandboxAcrDataEndpointOutbound` | 10.40.1.4, .5, .6, .7 :443 | pushes to both registries through their private endpoints |
+| 200 | `AllowBuildAzureDnsOutbound` | `168.63.129.16:53` | Azure DNS. Documentary only, as above |
+| 300 | `AllowBuildMcrOutbound` | `MicrosoftContainerRegistry` :443 | base images from MCR (the tag the ACA subnets use for it) |
+| 301 | `AllowBuildMcrFrontDoorOutbound` | `AzureFrontDoor.FirstParty` :443 | MCR's front end (`mcr.microsoft.com` and `*.data.mcr.microsoft.com` resolved to it, 2026-10-18) |
+| 302 | `AllowBuildPackagesOutbound` | `AzureFrontDoor.Frontend` :443 | `packages.microsoft.com` (Azure Linux packages; it resolved to 13.107.246.53 and 13.107.213.53, both in this tag only, 2026-10-18) |
+| 303 | `AllowBuildPythonFilesOutbound` | `151.101.0.0/16` :443 | `files.pythonhosted.org` (Fastly; no service tag exists. It resolved to 151.101.{0,64,128,192}.223, and Fastly publishes the range, both 2026-10-18) |
+| 4096 | `DenyAllOutbound` | `*` | default deny |
+
+Until fix round 1 the four 300-303 rules were one `Internet` :443 rule (S-M3). The tags were
+matched read-only (`az network list-service-tags`, swedencentral, change number 233). These
+rules are the NSG half of the build egress only. An NSG cannot name FQDNs, so the FQDN rule is
+the firewall's, and the route table (`0.0.0.0/0` to the firewall, BGP propagation off) means no
+flow to a public address leaves `snet-build` except through it. The NSG checks the real
+destination address before the route hands the flow on. So an allowed SNI sent to an address
+outside these ranges (a server the build step's author controls) is dropped here, whatever the
+firewall would do with it. The pinned Fastly range is the one PyPI's files resolve to today.
+If PyPI moves to another Fastly range, builds fail closed until a reviewed re-pin. `snet-build`
+also has no default outbound access (`defaultOutboundAccess: false`, S-L3), so the VM never
+gets Azure's implicit public outbound address. Its only way out is the route to the firewall.
+
 **Egress, second layer: routes, firewall and DNS resolver policy (WI#16).** Each ACA subnet
-has its own route table, with gateway (BGP) route propagation off:
+(and, since WI#27, `snet-build`) has its own route table, with gateway (BGP) route propagation off:
 
 | Route table | Route | Prefix | Next hop |
 |---|---|---|---|
@@ -861,6 +915,8 @@ has its own route table, with gateway (BGP) route propagation off:
 | `rt-lf-aca-infra` | `registry-endpoint-direct`, `registry-data-endpoint-direct` | 10.40.1.4/32, 10.40.1.5/32 | `VnetLocal` |
 | `rt-lf-aca-sandbox` | `default-to-firewall` | `0.0.0.0/0` | `VirtualAppliance` 10.40.3.4 (the firewall) |
 | `rt-lf-aca-sandbox` | `registry-endpoint-direct`, `registry-data-endpoint-direct` | 10.40.1.6/32, 10.40.1.7/32 | `VnetLocal` |
+| `rt-lf-build` | `default-to-firewall` | `0.0.0.0/0` | `VirtualAppliance` 10.40.3.4 (the firewall) |
+| `rt-lf-build` | `registry-endpoint-direct`, `registry-data-endpoint-direct`, `sandbox-registry-endpoint-direct`, `sandbox-registry-data-endpoint-direct` | 10.40.1.4/32 to 10.40.1.7/32 | `VnetLocal` |
 
 The /32 `VnetLocal` routes keep each subnet's image pulls on its own registry's private
 endpoint. With private-endpoint network policies `Enabled`, a route wider than /32 that covers
@@ -884,20 +940,21 @@ network rules, no TLS inspection):
 |---|---|---|---|---|---|
 | `rcg-platform` (200) | `sandbox-platform` (100) | Allow | 10.40.2.0/26 (`snet-aca-sandbox`) | HTTPS 443 | `mcr.microsoft.com`, `*.data.mcr.microsoft.com`, `packages.aks.azure.com`, `acs-mirror.azureedge.net` |
 | `rcg-platform` (200) | `gateway-platform` (110) | Allow | 10.40.0.0/24 (`snet-aca-infra`) | HTTPS 443 | the four above, plus `login.microsoft.com`, `login.microsoftonline.com`, `*.login.microsoftonline.com`, `*.login.microsoft.com`, `*.identity.azure.net` |
+| `rcg-build` (300) | `build-host` (100) | Allow | 10.40.4.0/28 (`snet-build`) | HTTPS 443 | `mcr.microsoft.com`, `*.data.mcr.microsoft.com`, `packages.microsoft.com`, `files.pythonhosted.org` (WI#27; `pypi.org` removed in fix round 1) |
 | `rcg-deny-all` (65000) | `deny-all` (65000) | Deny | `*` | HTTP 80, HTTPS 443 | `*` |
 
 There is no `sandbox-entra` collection (S2: sandbox jobs have no identity) and no
 `gateway-upstreams` collection (see the deviations below). `login.microsoftonline.com` is
 written as the host of `environment().authentication.loginEndpoint`, because Bicep's linter
 forbids the literal and nothing may silence it; the tree contract resolves that one pinned
-expression to the name. The deny-all group is created after the platform group, and the
-firewall after both.
+expression to the name. The groups are created one at a time: platform, build, deny-all,
+then the firewall after all three.
 
 DNS resolver policy `dnspol-lf-agent-poc`, linked to the VNet:
 
 | Priority | Rule | Action | Domain list |
 |---|---|---|---|
-| 100 | `allow-platform` | Allow | `dnsdl-lf-allow`: `mcr.microsoft.com.`, `packages.aks.azure.com.`, `acs-mirror.azureedge.net.`, `login.microsoftonline.com.`, `login.microsoft.com.`, `identity.azure.net.`, each registry's `<registry>.azurecr.io.` and `<registry>.swedencentral.data.azurecr.io.`, `privatelink.azurecr.io.` |
+| 100 | `allow-platform` | Allow | `dnsdl-lf-allow`: `mcr.microsoft.com.`, `packages.aks.azure.com.`, `acs-mirror.azureedge.net.`, `login.microsoftonline.com.`, `login.microsoft.com.`, `identity.azure.net.`, each registry's `<registry>.azurecr.io.` and `<registry>.swedencentral.data.azurecr.io.`, `privatelink.azurecr.io.`, and (WI#27) `packages.microsoft.com.`, `files.pythonhosted.org.` |
 | 110 | `allow-gateway` | Allow | `dnsdl-lf-gateway`: the gateway environment's default domain (added by `gatewayDns.bicep` once that environment exists) |
 | 65000 | `block-all` | Block | `dnsdl-lf-block-all`: `.` |
 
@@ -1035,7 +1092,14 @@ the exact rule set, no Allow rule of the sandbox NSG may name `Internet`, `Azure
 form of any of these), `*` or `0.0.0.0/0`.
 
 **No stored credentials.** The templates have no secure parameters, no `list*()` calls,
-and no keys or connection strings in any output. The admin user is off on both registries,
+and no keys or connection strings in any output. The one key-shaped value is the push host's
+SSH *public* key (WI#27): a main parameter without a default (`pushHostSshPublicKey`), passed
+at deploy time, so no key material is in the repository. The credential contract exempts
+exactly that parameter, its pass-through and the VM's one `publicKeys` entry, and the VM's
+`disablePasswordAuthentication: true`; anything else key- or password-shaped still fails. The
+push host's customData (its cloud-init, fix round 1) is not a credential and must never hold
+one: it is readable by anyone who can read the VM model. The contract pins its exact bytes and
+scans its decoded text for credential-shaped values. The admin user is off on both registries,
 so gateway images are pulled with managed identity and AcrPull, and sandbox images
 anonymously (no credential at all). Logs reach the workspace through a
 diagnostic setting (destination `azure-monitor`), which avoids the `log-analytics`
@@ -1051,7 +1115,17 @@ reports "deployed" only for exactly one `Succeeded` record; with no record it sa
 was declined and nothing was created. Every call passes `--subscription
 development-platfrom-st` (override with `LF_POC_SUBSCRIPTION`). The script
 never runs `az account set`. Since WI#16 the operator also needs rights to create a flow log
-under the Network Watcher in `NetworkWatcherRG`. Teardown (also deletes the ACA-managed
+under the Network Watcher in `NetworkWatcherRG`. Since WI#27 the script also needs
+`LF_POC_PUSH_HOST_SSH_PUBLIC_KEY` (a one-line OpenSSH `ssh-ed25519` or `ssh-rsa` public key,
+checked before any az call and passed as `pushHostSshPublicKey` to what-if and create in the
+one `--parameters` list), and it reads the subscription feature
+`Microsoft.Compute/EncryptionAtHost` read-only (`az feature show`): `--apply` stops unless it
+is exactly `Registered`, a dry run warns (see *Push host and image allowlist*). Once the push
+host exists (fix round 1, R9), the script reads its deployed SSH public key read-only (`az
+resource list`, then `az resource show`, decided from an exact 0/1 count like the environment
+lookup). It compares type and body with `LF_POC_PUSH_HOST_SSH_PUBLIC_KEY`, ignoring the
+comment. Azure does not change a VM's SSH keys in place, so on a mismatch `--apply` stops
+before any deployment call and a dry run warns. Neither key is ever printed. Teardown (also deletes the ACA-managed
 infrastructure RGs; the flow log lives outside the PoC group, so it is deleted explicitly):
 
 ```
@@ -1085,7 +1159,8 @@ diagnostics, never the compiled template. The tree checks are:
   a NAT gateway, a third route table, a peering, a child subnet or route, a fourth NSG, a
   container app, a second job, or a registry token, scope map, cache rule or credential set
   fails, and so do a newer API version, a `condition` that could switch a resource off, and a
-  `kind` (except `StorageV2` on the one storage account), `zones` or `identity` key.
+  `kind` (except `StorageV2` on the one storage account), `zones` or `identity` key (except
+  the push host VM's `identity`, WI#27).
   Both registries use API version 2025-04-01, the first GA version with
   `anonymousPullEnabled`. Verified: Bicep 0.38.5's `RegistryProperties` type for it lists
   exactly the previous 2023-07-01 properties plus `anonymousPullEnabled`; other parts of the
@@ -1093,16 +1168,17 @@ diagnostics, never the compiled template. The tree checks are:
 - every module deployment carries its template inline (no `templateLink`), evaluates its
   expressions in its own (inner) scope, and deploys in `Incremental` mode, so nothing is
   deployed that the tree check did not see;
-- NSG rules exist only inline in the three NSGs, each pinned exactly (above). The values the
+- NSG rules exist only inline in the four NSGs, each pinned exactly (above). The values the
   rule expressions depend on are pinned too: the subnet prefixes, which are main's
-  `infraSubnetPrefix`, `privateEndpointSubnetPrefix` and `sandboxSubnetPrefix` parameters
-  with their pinned defaults; the four endpoint IPs, which are main's variables pinned to
+  `infraSubnetPrefix`, `privateEndpointSubnetPrefix`, `sandboxSubnetPrefix` and (WI#27)
+  `buildSubnetPrefix` parameters with their pinned defaults; the four endpoint IPs, which are main's variables pinned to
   `cidrHost` of the private-endpoint prefix, host indexes 3 to 6; and the gateway
   destination, main's one derivation from `gatewayStaticIp` (a /32 of it, else the gateway
-  subnet), all passed unchanged to the network module. The VNet has exactly five subnets,
+  subnet), all passed unchanged to the network module. The VNet has exactly six subnets,
   `snet-aca-infra`, `snet-private-endpoints`, `snet-aca-sandbox`, `AzureFirewallSubnet`,
-  `AzureFirewallManagementSubnet` (names resolved from what `main.bicep` passes, order
-  pinned), the first three each bound to its own NSG. The two ACA subnets' properties are
+  `AzureFirewallManagementSubnet`, `snet-build` (names resolved from what `main.bicep` passes,
+  order pinned), all but the firewall's each bound to its own NSG. `snet-build` carries exactly
+  its prefix, its NSG, its route table and `defaultOutboundAccess: false` (no delegation). The two ACA subnets' properties are
   pinned, so each carries exactly its own route table, neither can attach a NAT gateway by
   id, and both stay delegated to `Microsoft.App/environments`. The firewall subnets carry
   exactly their prefix: no NSG, no route table. The private-endpoint subnet is pinned to
@@ -1110,8 +1186,21 @@ diagnostics, never the compiled template. The tree checks are:
   delegation. The VNet's address space and keys are pinned, so it cannot set custom DNS
   servers;
 - every role assignment is AcrPull, scoped to the gateway registry (never the sandbox
-  registry), for exactly the two identities. The identity lookup is pinned to the PoC
-  resource group, so it cannot resolve a same-named identity in another group;
+  registry), for exactly the two pull identities, or (WI#27) AcrPush, one on each registry,
+  for exactly `id-lf-push`. The identity lookups are pinned to the PoC resource group, so
+  they cannot resolve a same-named identity in another group;
+- the push host (WI#27): one VM and its one NIC, alone in their module, exactly the pinned
+  properties (no public IP, key-only login from main's default-less parameter, Trusted
+  Launch, encryption at host, the OS image pinned by version, and since fix round 1 the
+  first-boot cloud-init as customData, its exact bytes pinned by sha256 and its load-bearing
+  lines checked first), the NIC wired to `snet-build` by name, created after the firewall,
+  DNS policy and identities modules and (fix round 1) the flow log; and every container image
+  reference in the tree a registry@sha256 digest on `catalogue/images.json`. In ACA resources,
+  since fix round 3, an allowlist by construction replaces the round-1/2 scan: ASCII keys,
+  unique after case-folding and never an expression; every ARM expression at a pinned
+  (type, path), followed fail-closed; every `image` value a listed literal digest; and, kept
+  from rounds 1 and 2, every image-shaped literal an image reference whatever its key (see
+  *Push host and image allowlist*);
 - exactly two environments, `cae-lf-agent-poc` and `cae-lf-sandbox`, each with exactly the
   expected properties: internal, injected into its pinned subnet, mTLS between apps on, no
   zone redundancy, the Consumption workload profile only, app logs sent with the
@@ -1191,15 +1280,18 @@ diagnostics, never the compiled template. The tree checks are:
   environment (wired from that module's id output), no identity, its image pinned by digest
   to exactly `PROBE_IMAGE`, exactly the pinned properties, and created after the gateway DNS
   module;
-- the only identities are the two user-assigned managed identities, declared in one
-  module that declares nothing else (no federated credential), and no resource
-  carries an `identity` block;
+- the only identities are the three user-assigned managed identities, declared in one
+  module that declares nothing else (no federated credential); no resource carries an
+  `identity` block except the push host VM (exactly `id-lf-push`), and no ACA resource
+  references a user-assigned identity;
 - no `list*()` call, secure parameter or output, or credential-named output anywhere in
   the tree. No key anywhere in it is credential-shaped (it must not contain `key`,
   `secret`, `password`, `token`, `credential`, `certificate`, `connectionString`, `sas`,
-  `customerId`, `instrumentation` and so on), and no value is. The one exception is the
+  `customerId`, `instrumentation` and so on), and no value is. The exceptions are the
   flow-log storage account's `allowSharedKeyAccess` when it is exactly `false` (shared-key
-  access off); set to anything else, it is flagged. Credential-shaped values
+  access off), and (WI#27) the push host's SSH public-key parameter, its pass-through, the
+  VM's one pinned `publicKeys` entry and `disablePasswordAuthentication` when exactly `true`;
+  set to anything else, they are flagged. Credential-shaped values
   are connection strings (`InstrumentationKey=`, `AccountKey=`, `SharedAccessKey`,
   `SharedAccessSignature=`, `AccessKey=`, `Password=`, `Pwd=`, `client_secret=`), SAS
   tokens and Functions keys in URLs (`?sig=`/`&sig=`, `?code=`/`&code=`), PEM blocks,
@@ -1212,7 +1304,7 @@ diagnostics, never the compiled template. The tree checks are:
   does a DNS zone placed in a region), and the flow-log module, the only one that may (and
   must) target `NetworkWatcherRG`, declares nothing but the flow log.
 
-Three source checks read the Bicep sources that `main.bicep` reaches through `module` and
+Four source checks read the Bicep sources that `main.bicep` reaches through `module` and
 `import`, wherever they live (a module outside `infra/` included), plus every `.bicep`
 file in `infra/`:
 
@@ -1220,7 +1312,13 @@ file in `infra/`:
   in any directory Bicep searches for one, so no warning can be silenced;
 - the region guard: placement literals appear only in `constants.bicep`;
 - the stored-credentials scan: no `list*()` call, secure parameter or credential-shaped
-  property in the source (the one exception is the exact text `allowSharedKeyAccess: false`).
+  property in the source (the exceptions are the exact texts `allowSharedKeyAccess: false`
+  and, WI#27, `disablePasswordAuthentication: true`);
+- the image-literal scan (WI#27 fix round 1): every `image:` literal (or the literal of the
+  same-file variable it names), every literal naming an `@sha256:` digest and every literal
+  that starts with a registry-shaped reference is an allowlisted registry digest. It also
+  covers Bicep files that `main.bicep` does not deploy, so a tag cannot wait in an unreferenced
+  module.
 
 `test_tree_contract_rejects_mutation` proves each of these checks bites: it compiles
 mutated scratch copies of `infra/` and expects the intended check to fail with the
@@ -1443,8 +1541,8 @@ WI#16 widens the what-if contract. The one change allowed outside `rg-lf-agent-p
 flow log (`NetworkWatcherRG/.../NetworkWatcher_swedencentral/flowLogs/fl-lf-aca-sandbox`),
 and `Ignore` entries may sit in `NetworkWatcherRG` (the live what-if lists the group and both
 of its Network Watchers as `Ignore`); any other change there fails. The resolved checks mirror
-the tree checks: five subnets (the firewall's bare, the ACA subnets bound to their route
-tables); the routes with their resolved values, and no route wider than /32 covering a
+the tree checks: six subnets (the firewall's bare, the ACA subnets and `snet-build` bound to
+their route tables); the routes with their resolved values, and no route wider than /32 covering a
 registry endpoint except the default route; the firewall's SKU, policy and subnets, exactly
 two public IPs, both attached to it, the rules exactly and, once read back, its private IP
 equal to 10.40.3.4; the DNS rules, `.` Block, the allowlist (with the registries' real names)
@@ -1460,6 +1558,26 @@ its review fix round) succeed, with every PoC resource
 `Create`, the three gateway DNS resources as the expected `Unsupported` entries, the flow
 log `Create` in `NetworkWatcherRG`, and that group and its two Network Watchers `Ignore`. The
 `azure`-marked test accepts it, with and without `LF_POC_GATEWAY_STATIC_IP=10.40.0.200`.
+
+WI#27 adds to the what-if contract: the push host (its NIC in `snet-build` with no public IP,
+the pinned size, image version, security profile and key-only login, exactly `id-lf-push`
+attached; what-if masks the SSH key's path and data), `snet-build` undelegated and bound to its
+NSG and route table, the AcrPull/AcrPush split by principal (AcrPush for the push identity
+only, on exactly the two registries), and every `image` field and `@sha256:` reference in the
+resolved payloads checked against `catalogue/images.json`. Fix round 1 adds: `snet-build`'s
+`defaultOutboundAccess` exactly `false`, the push host's customData present (what-if masks it
+as `*******`; a payload that shows it must carry the pinned bytes), and the image-shaped scan
+of ACA payloads under any key. Fix round 2 makes that scan match hosts case-insensitively and
+reject an expression-valued key in the payloads too. The azure-marked test passes the
+placeholder key `PLACEHOLDER_SSH_PUBLIC_KEY` (an all-zero Ed25519 key: no private key exists
+for it). Evidence: the live read-only what-ifs on 2026-10-17 succeed with and without
+`LF_POC_GATEWAY_STATIC_IP=10.40.0.200`: every PoC resource `Create` (now including the VM, the
+NIC, `id-lf-push`, its two AcrPush assignments, `nsg-lf-build`, `rt-lf-build` and `rcg-build`),
+the same three expected `Unsupported` gateway DNS entries, and the same `Ignore` entries.
+Fix round 1 re-ran both on 2026-10-18 with the same result, and so did fix round 2 (the
+`deploy.sh` dry run with a throwaway public key: 56 to create, 3 unsupported, 3 to ignore). In
+the payload, `snet-build` shows `defaultOutboundAccess: false` and the VM's customData is
+masked.
 
 The already-deployed state is **simulated**: nothing has been deployed, so the live
 what-if only ever returns the first-deploy answer, and the deployed variant is derived
@@ -1584,9 +1702,9 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   (`infra/deploy.sh --apply`).
 - **Getting images into the registry.** With public network access disabled and no
   trusted-service bypass, nothing outside the VNet can push: not the operator's machine,
-  not `az acr build` on shared ACR Tasks agents, not `az acr import`. WI#13 has to choose a
-  push path: a build agent or jump host inside the VNet, or an ACR Tasks agent pool in the
-  VNet (Premium; extra cost). Turning public access back on, even with an IP allowlist,
+  not `az acr build` on shared ACR Tasks agents, not `az acr import`. The push path chosen
+  (operator decision 2026-10-10, built in WI#27) is a build VM in its own subnet: see *Push
+  host and image allowlist*. The rules below are pinned by the tree contract. Turning public access back on, even with an IP allowlist,
   fails the tree contract, so it would be a deliberate, reviewed change. Microsoft
   Defender image scanning, which relies on the trusted-service bypass, cannot reach the
   registry either. Rules for that push path:
@@ -1597,7 +1715,7 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     stays; a push identity is a separate, reviewed pin;
   - the build agent, jump host or ACR Tasks agent pool gets its own subnet and its own NSG,
     never an ACA subnet, the private-endpoint subnet or any existing NSG, whose rules are
-    written per prefix. The sandbox registry needs its own push path too (WI#13);
+    written per prefix. The push host pushes to both registries;
   - no runtime `az acr update` toggles of public network access or the trusted-service
     bypass, not even temporarily for a push.
 - **Out-of-template registry changes are not controlled (open; not addressed by WI#16).** The
@@ -1686,14 +1804,22 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
     jobs change that pin deliberately (and decide whether the probe job stays), and every name
     the observation adds to the DNS allowlist or firewall rules changes
     `EXPECTED_DNS_ALLOWLIST` or `EXPECTED_FIREWALL_RULES` with it.
-  - WI#13 (gateway app and sandbox jobs): `_check_identities` forbids any `identity` block
-    today. Replace that with the precise rule: `UserAssigned` only, the gateway app with
+  - WI#13 (gateway app and sandbox jobs): `_check_identities` forbids an `identity` block on
+    every resource except the push host VM (WI#27: exactly `id-lf-push`), and forbids any
+    reference to a user-assigned identity in a `Microsoft.App/*` resource. Replace the ACA part
+    with the precise rule: `UserAssigned` only, the gateway app with
     exactly `id-lf-gateway`, the sandbox jobs with exactly `id-lf-sandbox-pull` (image
     pull only, `identitySettings` lifecycle `None`), and never `SystemAssigned`. The
     credential check has no exception for ACA's `passwordSecretRef`: it names a registry
     password, and this registry has none (admin user off). WI#13 pulls with the managed
-    identity and must not add one. `RESOURCE_KEYS` forbids a top-level `identity` key
-    on any resource, so it changes with the identity rule. `CREDENTIAL_KEY` also matches
+    identity and must not add one. `RESOURCE_KEYS` forbids a top-level `identity` key on
+    every resource type except the one `TYPE_RESOURCE_KEYS` exception (WI#27:
+    `Microsoft.Compute/virtualMachines`), so WI#13 adds `Microsoft.App/containerApps` and
+    `Microsoft.App/jobs` there with the identity rule. Every expression WI#13's app and jobs
+    carry (the environment id, the registry identity's resource id, image references, ...)
+    must also be added on purpose to the image check's pinned expression-path allowlist
+    (`ACA_EXPRESSION_ALLOWLIST`, WI#27 fix round 3, see *Push host and image allowlist*);
+    until then the tree contract fails them. `CREDENTIAL_KEY` also matches
     `secrets`, `secretRef` and `keyVaultUrl`, so ACA secrets of any kind (including Key
     Vault references) fail until a deliberate, reviewed exception is added. The
     resource-type, apiVersion and environment property allowlists, `EXPECTED_MAIN_PARAMS`
@@ -1725,6 +1851,417 @@ simulated until an operator runs a real what-if after `deploy.sh --apply`.
   to a storage account with `allowSharedKeyAccess: false`; the tree contract then widens the
   diagnostic-setting sink pin deliberately.
 
+### Push host and image allowlist (WI#27)
+
+Both registries have public network access disabled and no trusted-service bypass (WI#17,
+WI#24), so nothing outside the VNet can push to them. WI#27 adds the one machine that can: a
+small VM in its own subnet, with the only push-capable identity in the tree (operator
+decision 2026-10-10). It also closes the deployed-infrastructure part of R-IMAGE-ALLOWLIST
+(#28): every container image the Bicep tree references must be a digest on
+`catalogue/images.json`. Nothing is pushed or deployed by this item.
+
+**Acceptance scenarios.** Scenarios 2 and 3 (the push path is private and push-capable for the
+push identity alone; the deployed tree references only allowlisted digests) are delivered, as
+templates and the tree contract. **Scenario 1 (a real build and push; both registries hold the
+digest) is DEFERRED by operator decision 2026-10-21** to WI#34 (digest-pinned MCR Dockerfile
+bases and direct-URL wheel installs) and WI#33 (the first deploy). It cannot run before them:
+`poc/agent/Dockerfile` pulls its base image from Docker Hub, and its Python installs resolve
+through the package index; the push host can reach neither (see *Before the first push* below),
+and nothing is deployed yet. No image has been built or pushed.
+
+**Control mapping.**
+
+| Control (#28 / story #27) | Realisation | Evidence |
+|---|---|---|
+| The deployed infrastructure references only allowlisted digests | Outside `Microsoft.App/*` resources, `_check_image_allowlist` checks every `image` field and every `@sha256:` string, resolved through the template's variables and the literals its deployment passes. **In every resource whose type case-folds to `microsoft.app/`, since fix round 3 an allowlist by construction** (operator decision 2026-10-21, after the round-1/2 scan, which chased expressions function by function, was bypassed three rounds running): (1) every key in the whole compiled resource is ASCII, is not an expression, and no object holds two keys equal after case-folding (ARM matches property names case-insensitively, so `InitContainers`, `ımage` with a dotless i, or `image` beside `IMAGE` can no longer hide from a key lookup); (2) every ARM expression sits at a path pinned in `ACA_EXPRESSION_ALLOWLIST`, keyed by the case-folded type and the case-folded JSON path with array items wildcarded, and anything else fails with its path. The list is exactly what the tree uses today, eleven paths: `name`, `location` and `tags` on both types; the environment's `properties.vnetConfiguration.infrastructureSubnetId` and `properties.infrastructureResourceGroup`; the job's `properties.environmentId`, `properties.template.containers[*].image` and `…containers[*].resources.cpu`. They are all scalar leaves, so no `properties`, `template`, container list or container can be an expression (fix round 1's literal-JSON rule, now a pin on the list); (3) an allowlisted expression may call only `parameters()`, `variables()` and `json()` of a number (a user-defined `__bicep.*` function is not one of them), names each variable and parameter literally (a `$fxv#` file variable or a computed name fails closed), and is followed: a variable into the template (evaluated by `_arm_eval`), a parameter into what the deployment passes (a literal, or an expression `_arm_eval` resolves in the passing template). A module output is accepted only where the allowlist entry names a resource type, and only if the output's declared value is one `resourceId()` call of exactly that type (the environment id, the subnet id): a resource id string, which can carry no container. Anything else fails closed; a followed value may hold no expression of its own; (4) every value under a key that case-folds to `image` resolves to a literal `<registry>/<path>@sha256:<digest>` on the file, whatever its shape (`alpine:3` fails like a tag); (5) kept from rounds 1 and 2, every image-shaped literal under any key, hosts matched case-insensitively. Each reference is matched against a registry entry on `catalogue/images.json` with the runtime's own parser and matcher (`poc/sandbox/images.py`). **Kept out only by the resource inventory:** other image-bearing types (`Microsoft.App/sessionPools` `customContainerTemplate`, Container Instances, `Microsoft.Resources/deploymentScripts` `azCliVersion`, `Microsoft.Web/sites` `linuxFxVersion`) are not on the type allowlist; adding one needs an image-path rule in this check first | `test_req28_deployed_infrastructure_references_only_allowlisted_digests` (`@verifies REQ-28`); `test_aca_expression_allowlist_is_exactly_what_the_tree_uses` (every pinned path used, every expression pinned, no pinned path at or above a literal-JSON position). Mutations `wi27-image-*`: a tag, an unlisted digest, a listed digest under another registry, a registry-less name, a second container by tag, an image inside a `json()`/`union()`/`concat()` expression at each of the three levels, and a tag under `imageName`. Fix round 2: an image under an expression-valued key (`any()`), and, each under a non-image key, an upper-case host, a host split by `concat()` or by interpolation (`format()`), a tag in a variable, and a tag passed by main. Fix round 3 (`wi27-r3-*`). Ten passed both `image_allowlist` and `source_images` before this round (shown against the round-2 checks): `InitContainers` from `loadJsonContent()` (M1), from a module output (M2) and from a user-defined `variables()` (M5); a dotless-i `ımage` key (M8); `InitContainers` from a variable whose image main passes as `alpine:3` (reviewer F1); a `$fxv#` file variable under `env[*].value`, and one at the image path holding the listed digest (it fails closed anyway; it also passed the probe-job pin); a second `command` spelled `Command`; a plain `variables()` at `containers[*].args`; and a module output of another resource type at `environmentId`. Two more were already caught and pin rules 3 and 4 at the image path: `alpine:3` passed to the container's own image, and a user-defined function there returning the listed digest. **The matcher is load-bearing:** the mutation test runs `wi27-r3-expression-at-a-non-allowlisted-path` with a deliberately wrong prefix matcher (`_aca_expression_path_prefix_match`, admitting any path whose containing object holds a pinned path) and requires it to pass, then requires the exact matcher to fail it. The live what-if payloads get rules 1, 4 and 5 and admit no expression at all in a `Microsoft.App/*` payload, so an unresolved `reference()` fails (what-if negatives `image-uppercase-host-in-a-job`, `expression-valued-key-in-a-job`; fix round 3: `init-containers-unresolved-reference`, `duplicate-case-key` and `dotless-i-image-key`, which passed the round-2 loop, and `init-containers-cased-with-a-tag` and `registry-less-init-image`, which it already caught; the live what-if, read-only, passed under this rule on 2026-10-21) |
+| No image literal waits in an undeployed Bicep file (fix round 1, R4) | `_check_source_images`, a source check over main's closure and every `.bicep` under `infra/`. Every `image:` literal (or the same-file variable it names), every `@sha256:` literal and every registry-shaped literal is an allowlisted registry digest. Since fix round 2 it is case-insensitive like the tree scan (hosts, `image:`, `@sha256:`); only an ARM resource type name as ARM writes it (`Microsoft.App/jobs@2024-03-01`), of a provider namespace the tree pins, is not registry-shaped. **It is authoring discipline, not the control:** it reads quoted literals, so a reference assembled by interpolation (`'${host}/repo:tag'`, as in M2), loaded from a file (`loadJsonContent()`, `loadTextContent()`, as in M1) or returned by a user-defined function never shows up as one literal. Round 2's statement that the lint sees what the tree check does not follow (module outputs) was wrong for those; the compiled-tree check above is the control | `test_no_unlisted_image_literal_in_any_bicep_source` sits beside the REQ-28 test, not inside it: REQ-28 is about what is deployed, and this lint covers files that are not. Mutations `wi27-orphan-module-with-a-tag`, `wi27-orphan-module-with-a-tag-in-a-variable`, `wi27-orphan-module-with-an-uppercase-host` |
+| Only the push host can push, through the private endpoints | `nsg-lf-build` and the private-endpoint NSG admit `snet-build` to the four endpoint IPs on 443; `rt-lf-build` keeps all four `/32`s `VnetLocal`; public network access stays `Disabled`, bypass `None` | `_check_network`, `_check_routes`, `_check_registry`; the existing `decoy-acr-*public-network-access*` and `*-trusted-service-bypass` mutations |
+| AcrPush is held by the push identity alone, on the two registries alone | `acr.bicep`: one AcrPush assignment per registry for `id-lf-push`; AcrPull stays a copy loop over exactly the two pull identities on the gateway registry | `_check_role_assignments`; mutations `wi27-acrpush-on-gateway-identity`, `wi27-acrpush-not-scoped-to-sandbox-registry`, `wi27-acrpush-for-the-pull-identities` |
+| The push identity is attached to nothing in either ACA environment | only the push host VM may carry an `identity` block, and it must be exactly `id-lf-push`; no `Microsoft.App/*` resource may reference a user-assigned identity at all | `_check_identities`; mutations `wi27-push-identity-on-the-probe-job`, `wi27-push-identity-as-a-job-registry-identity`, and (fix round 3, R-F5) `wi27-push-identity-on-an-aca-app` (a container app in the sandbox environment carrying `id-lf-push`) |
+| No public IP, no SSH ingress, no password | the NIC's one IP configuration has no public IP; `nsg-lf-build` has no inbound rule but `DenyAllInbound`; `disablePasswordAuthentication: true` | `_check_push_host`; mutations `wi27-push-host-public-ip`, `wi27-build-nsg-ssh-inbound`, `wi27-push-host-password-login` |
+| No build step reaches the push identity's token or the host agent (fix round 1, S-M1; fix round 2) | cloud-init customData from `infra/push-host/cloud-init.yaml` sets up three things. A `docker.service` drop-in whose `ExecStartPost` inserts `DOCKER-USER` drops for 169.254.169.254 and for 168.63.129.16 on TCP 80 and 32526, after every daemon start; since fix round 2 it fails if dockerd's chain is missing rather than create one. BuildKit's `network-host` and `security-insecure` entitlements off, with the buildx plugin installed (fix round 2) so `docker build` uses BuildKit, which enforces them; the legacy builder would ignore them. `daemon.json` is written after the packages are installed (fix round 2), so no package file replaces it. Docker managing iptables. The tree contract pins the file's exact bytes (sha256) and its runcmd order. The runbook's gate fails closed before any build: since fix round 2 it also shows a host-network build refused, `FORWARD` jumping to `DOCKER-USER`, the negative probe beside a positive control, and that no earlier gate passed on the disk | `_check_push_host`. Mutations `wi27-cloud-init-*`: the metadata-service drop, the wireserver drops on TCP 80 (fix round 3, R-F2) and 32526, the drop-in (rules not reapplied on restart), the `network-host` and (fix round 3) `security-insecure` entitlements switched on, the header, any other byte; fix round 2: buildx, the chain, daemon.json's place, the update's place, fail-fast and `wi27-push-host-without-cloud-init`, `wi27-push-host-cloud-init-from-another-file`. Runbook step 2 |
+| Build egress only to MCR, the Azure Linux repository and the Python file host | `rcg-build`/`build-host`, from `snet-build` only, by SNI. Since fix round 1 the NSG admits HTTPS only to those hosts' ranges: MCR's two tags, `AzureFrontDoor.Frontend`, and Fastly's 151.101.0.0/16. `snet-build` has no default outbound access | `_check_firewall`, `_check_network`. Mutations `wi27-firewall-build-*`, `wi27-build-nsg-back-to-internet`, `wi27-build-subnet-default-outbound-access` |
+| No pull-through cache, no tokens or scope maps | not in the resource-type allowlist | `_check_resource_inventory`; mutations `wi27-acr-cache-rule`, `acr-sandbox-scope-map`, `acr-sandbox-token` |
+| A pushed digest runs only after a tracked change lists it | `catalogue/images.json` is a protected path; admission reads it at every task (#25 Docker, #13 ACA) | `tests/test_sandbox.py` (`@verifies REQ-28`, Docker); ACA is WI#13's |
+
+**As built.**
+
+| Item | Value |
+|---|---|
+| Subnet | `snet-build` 10.40.4.0/28 (main's `buildSubnetPrefix`): the first free block after 10.40.3.0/24 (10.40.0.0/24 gateway, 10.40.1.0/27 private endpoints, 10.40.2.0/26 sandbox, 10.40.3.0/26 and 10.40.3.64/26 firewall). A /28 leaves 11 usable addresses for one NIC. No delegation. `defaultOutboundAccess: false` (fix round 1) |
+| NSG | `nsg-lf-build`: see *Egress* above. Inbound: `DenyAllInbound` only (stricter than "nothing beyond AzureLoadBalancer": the VM is no load-balancer backend). Outbound HTTPS only to `MicrosoftContainerRegistry`, `AzureFrontDoor.FirstParty`, `AzureFrontDoor.Frontend` and 151.101.0.0/16 (fix round 1; it was `Internet`) |
+| Route table | `rt-lf-build`: `0.0.0.0/0` to the firewall (10.40.3.4), the four registry endpoint `/32`s `VnetLocal`, BGP propagation off |
+| Firewall | `rcg-build` (300) / `build-host` (100), source 10.40.4.0/28, HTTPS 443: `mcr.microsoft.com`, `*.data.mcr.microsoft.com`, `packages.microsoft.com`, `files.pythonhosted.org` (`pypi.org` removed in fix round 1) |
+| DNS allowlist | adds `packages.microsoft.com.`, `files.pythonhosted.org.` (`mcr.microsoft.com.` was already there; `pypi.org.` removed in fix round 1) |
+| Identity | `id-lf-push` (user-assigned), AcrPush on both registries, attached to `vm-lf-push` only |
+| VM | `vm-lf-push`, `Standard_D2als_v6` (2 vCPU, 4 GiB, x64, NVMe disk controller), OS image `MicrosoftCBLMariner:azure-linux-3:azure-linux-3-gen2:3.20260923.01` (pinned version; Gen2, `TrustedLaunchSupported`, read with `az vm image show` 2026-10-17), Trusted Launch with Secure Boot and vTPM on, encryption at host on, OS disk `StandardSSD_LRS` deleted with the VM, VM agent on, extension operations on (run-command needs them), admin user `lfpush` with SSH key login only, customData `loadFileAsBase64('../push-host/cloud-init.yaml')` (fix round 1) |
+| Cloud-init | `infra/push-host/cloud-init.yaml`, readable and checked in, pinned by sha256 in `tests/test_infra.py` (`PUSH_HOST_CLOUD_INIT_SHA256`). It stages `daemon.json` under `/usr/local/share/lf-push/` (`iptables: true`, builder entitlements `network-host` and `security-insecure` false), writes `/usr/local/sbin/lf-docker-user-rules` (fails if dockerd's `DOCKER-USER` chain is missing; idempotent `iptables -C \|\| iptables -I` for the three drops) and the `docker.service` drop-in that runs that script as `ExecStartPost`. Its runcmd stops at the first failure (`set -eu`) and runs in a pinned order (fix round 2): `tdnf -y update`; install `moby-engine`, `moby-cli`, `moby-buildx` and `jq`; copy `daemon.json` into `/etc/docker/` (after the packages, so none of them replaces it); enable and restart Docker. The package names are unverified until the first boot; a missing one fails cloud-init, and so the gate. It holds no secret: customData is readable by anyone who can read the VM model. It runs on the first boot of each OS disk, with the customData recorded when the VM was created: a reimage reruns that recorded copy, and Azure does not change customData on an existing VM. **To change cloud-init, delete the VM (`az vm delete`; its OS disk and NIC are deleted with it), then deploy** (fix round 2, reviewer N2). Deploying an edited file over an existing VM is expected to fail at the VM (customData cannot change; not tried), and `deploy.sh` cannot warn beforehand: Azure does not return customData, so there is nothing to compare |
+| NIC | `nic-vm-lf-push`: one dynamic private IP in `snet-build`, no public IP, no NIC-level NSG (the subnet's applies) |
+| Order | after the firewall and DNS policy modules (both egress layers in force before the VM boots), the identities module and (fix round 1, R10) the flow log module, so the NIC's join to `snet-build` does not race the other VNet operations |
+| Output | `pushHostName` (the run-command target) |
+
+Why each build name is safe to admit from `snet-build`:
+
+- `mcr.microsoft.com` and `*.data.mcr.microsoft.com`: Microsoft publishes everything there;
+  the data subtree is MCR's own (the platform collections carry the same reviewed wildcard),
+  and its layer hosts are regional, so an exact name would break on redirection.
+- `packages.microsoft.com`: Azure Linux 3's package repository (the container engine and
+  `jq`), Microsoft-published only.
+- `files.pythonhosted.org`: the Python package index's file host. The image builds install
+  wheels by direct URL with a pinned sha256 (`pip install --no-index --require-hashes
+  --only-binary=:all:`), so a file that does not match its hash is refused and no source build
+  runs. Anyone can publish there, which is why the hashes matter. The index API (`pypi.org`)
+  is not admitted since fix round 1 (S-M3): with direct URLs it is not needed, and that is one
+  less host serving content anyone can publish. Upload (`upload.pypi.org`) was never admitted.
+- In DNS, a policy entry only lets a name resolve; the DNS policy covers the whole VNet, so
+  sandbox task code can also resolve these names (and their subtrees), but the firewall admits
+  connections to them from `snet-build` alone. Queries under them reach Microsoft's and the
+  PSF's nameservers, which no task can read.
+
+**Push runbook (operator; nothing here has run yet).** One-time prerequisites. Register the
+subscription feature `Microsoft.Compute/EncryptionAtHost` (`az feature register --namespace
+Microsoft.Compute --name EncryptionAtHost`, then `az provider register -n Microsoft.Compute`
+once it reports `Registered`); `deploy.sh --apply` refuses until then. Make an SSH public key
+for `LF_POC_PUSH_HOST_SSH_PUBLIC_KEY` whose private half nobody keeps:
+
+```
+d="$(mktemp -d)" && ssh-keygen -q -t ed25519 -N '' -C lf-push-placeholder -f "$d/k" \
+  && cat "$d/k.pub" && rm -rf "$d"
+```
+
+Keep that public key for every later run: Azure does not change a VM's SSH keys in place, and
+`deploy.sh` refuses `--apply` with a different one (fix round 1). With no inbound rule the key
+is unusable anyway; it exists because Azure requires a credential on a Linux VM.
+
+First deploy only (fix round 1, S-M3): show that an allowed SNI sent to an address outside
+the build ranges cannot leave `snet-build`. From the push host (run-command), with an IPv4
+address the operator owns and listens on (outside all four NSG destinations):
+`curl -sS -m 10 --connect-to files.pythonhosted.org:443:<operator-ip>:443
+https://files.pythonhosted.org/`. It must fail, and the operator's server must log no
+connection. Then two fronting probes (fix round 2, security N5), each against an endpoint the
+operator owns and logs, each expected to be refused (an error status, never the operator's
+content, and no request in the operator's log):
+
+- SNI `files.pythonhosted.org`, Host an operator-owned Fastly service:
+  `curl -sS -m 10 -H 'Host: <operator-service>.global.ssl.fastly.net' https://files.pythonhosted.org/`.
+- SNI `packages.microsoft.com`, Host an operator-owned Azure Front Door endpoint:
+  `curl -sS -m 10 -H 'Host: <operator-endpoint>.azurefd.net' https://packages.microsoft.com/`.
+
+Record all three results. A success of any of them is a blocker for the first push until the
+design changes or the operator explicitly accepts it.
+
+Every build session, as operator-gated ARM calls (`--subscription development-platfrom-st -g
+rg-lf-agent-poc -n vm-lf-push` omitted for brevity):
+
+1. **Fresh OS disk** (fix round 1, S-M2): `az vm reimage`, then `az vm start`. Never pass
+   `--custom-data`: it would replace the pinned cloud-init. The OS disk is replaced by a new
+   one from the pinned image version (its `deleteOption` is `Delete`, so the old disk goes),
+   and cloud-init runs again on first boot. Nothing a previous session's build steps left
+   behind survives. Whether reimage wants the VM running or deallocated is unverified until
+   the first run; either order ends with a fresh disk, booted once. A skipped reimage stops the
+   session: the gate refuses a disk it has already passed on (fix round 2, security N7). The
+   reimage reruns the cloud-init recorded when the VM was created, never an edited file (see
+   *Cloud-init* above).
+2. **Gate, fail closed** (fix round 1, S-M1, R3; fix round 2). Run one script with `az vm
+   run-command invoke --command-id RunShellScript`, and go on only if its output ends with
+   `GATE-OK`:
+
+   ```
+   set -eu
+   marker=/var/lib/lf-push/gate-passed
+   [ ! -e "$marker" ] || { echo "gate already passed on this OS disk: reimage first"; exit 1; }
+   cloud-init status --wait >/dev/null || exit 1
+   systemctl is-active --quiet docker || exit 1
+   jq -e '.iptables == true and .builder.Entitlements["network-host"] == false
+     and .builder.Entitlements["security-insecure"] == false' /etc/docker/daemon.json >/dev/null || exit 1
+   iptables -S FORWARD | grep -qx -- '-A FORWARD -j DOCKER-USER' || exit 1
+   iptables -C DOCKER-USER -d 169.254.169.254 -j DROP || exit 1
+   iptables -C DOCKER-USER -d 168.63.129.16 -p tcp --dport 80 -j DROP || exit 1
+   iptables -C DOCKER-USER -d 168.63.129.16 -p tcp --dport 32526 -j DROP || exit 1
+   iptables -S DOCKER-USER
+   docker buildx version || exit 1
+   if build="$(printf 'FROM scratch\nLABEL lf.gate=entitlement\n' | docker build --network host - 2>&1)"; then
+     echo "a host-network build was accepted"; exit 1
+   fi
+   printf '%s\n' "$build" | grep -q 'network.host' || { printf '%s\n' "$build" | tail -n 5; exit 1; }
+   probe=mcr.microsoft.com/azurelinux/base/core@sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31
+   out="$(docker run --rm "$probe" bash -c 'for t in 169.254.169.254:80 168.63.129.16:80 168.63.129.16:32526 168.63.129.16:53; do
+     if timeout 5 bash -c "exec 3<>/dev/tcp/${t%:*}/${t#*:}"; then echo "REACHABLE $t"; else echo "blocked $t"; fi
+   done')" || exit 1
+   echo "$out"
+   want="$(printf '%s\n' 'blocked 169.254.169.254:80' 'blocked 168.63.129.16:80' \
+     'blocked 168.63.129.16:32526' 'REACHABLE 168.63.129.16:53')"
+   [ "$out" = "$want" ] || exit 1
+   mkdir -p /var/lib/lf-push && date -u +%Y-%m-%dT%H:%M:%SZ >"$marker"
+   echo GATE-OK
+   ```
+
+   The gate checks, in order:
+   - **No earlier gate on this disk** (fix round 2, security N7). The gate writes a marker
+     file after everything else passed; a disk fresh from the image has none, so a marker
+     means the reimage was skipped. Chosen over comparing the OS disk's `timeCreated` with the
+     session start: the marker is read in the same script, on the disk itself, with no extra
+     ARM read and no clock comparison. Build containers get no bind mount, so they cannot write
+     it; a step that escaped to the host could delete it, but such a step already holds the
+     host. A gate that failed writes no marker, so it can be rerun on the same disk.
+   - Cloud-init finished (its runcmd stops at the first failure) and Docker runs.
+   - **`daemon.json` survived the package install** (fix round 2, reviewer N3): `jq` reads
+     the three settings back from `/etc/docker/daemon.json`.
+   - **`FORWARD` jumps to `DOCKER-USER`** (fix round 2, reviewer N1), so the drops are on the
+     path container traffic takes; each drop is in place, and `iptables -S DOCKER-USER` prints
+     the chain for the record.
+   - **A host-network build is refused** (fix round 2, security N2): buildx is present, and a
+     one-line build asking for `--network host` must fail with an error naming the
+     `network.host` entitlement; a failure for any other reason fails the gate too. The file
+     carries a `LABEL` so that a builder ignoring the entitlement (the legacy one) visibly
+     accepts the build instead of failing on an image with nothing in it. The error's wording
+     is unverified until the first run; if BuildKit words it differently, the gate fails closed
+     and the expected text is a reviewed change.
+   - **A negative probe with a positive control** (fix round 2, security N3, reviewer N1): a
+     container (the allowlisted MCR base image, by digest) must fail to open TCP to the
+     metadata service and the wireserver's ports 80 and 32526, and must open TCP to the
+     wireserver's DNS port 53, which no drop covers. The control shows the probe can reach the
+     very address it reports blocked, so "blocked" is the drops, not a broken probe. The output
+     must be exactly those four lines. That a probe failure means "blocked" rests on the image
+     having `bash` and `timeout`, unverified until the first run; a probe that cannot run at
+     all fails the gate (`|| exit 1`).
+
+   Build nothing without `GATE-OK`. **Change no package after the gate** (fix round 2,
+   security N4): cloud-init has already run `tdnf -y update` before Docker started. A package
+   change after the gate (a Docker or iptables update can restart services and drop rules)
+   means starting over: reimage, then the gate.
+3. Ship the build context: a tarball of exactly the files `poc/agent/Dockerfile.dockerignore`
+   admits, base64-embedded in the run-command script, unpacked on the VM, with its sha256
+   compared against the operator's local value before anything is built. The VM has no Git
+   egress, by design. Python dependencies are **installed by direct URL and hash**, not shipped
+   in the context: each requirement line is `name @ https://files.pythonhosted.org/...whl
+   --hash=sha256:...`, installed with `pip install --no-index --require-hashes
+   --only-binary=:all:`, so the build never asks `pypi.org` (not reachable) for anything. WI#34
+   converts the lock files and Dockerfile to that form.
+4. Build: `docker build -f poc/agent/Dockerfile --target gateway -t
+   <gateway-acr>.azurecr.io/fa-poc-gateway:<git-sha> .` or `--target agent -t
+   <sandbox-acr>.azurecr.io/fa-poc-agent:<git-sha>`. **Never `--network host`**, for
+   `docker build` or `docker run`, on this VM: the daemon refuses host networking for build
+   steps (entitlement off, enforced by BuildKit, which buildx makes the builder; the gate shows
+   the refusal), and the runbook never asks for it elsewhere; the gate's own refused build is
+   the one exception. **The gateway image is
+   built in its own session** (fix round 1, S-M2): reimage, gate, build the gateway image, push
+   it, deallocate. Sandbox images are built in a different session, never alongside it. The
+   sandbox registry is anonymous-pull, so only sandbox images go there, never gateway or
+   MCP-server images.
+5. Log in with the push identity, on the host (the metadata service is blocked for
+   containers, not for the host), without the az CLI and without Entra egress. Get a token
+   from the instance metadata service
+   (`curl -s -H Metadata:true 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/'`),
+   exchange it at `https://<registry>.azurecr.io/oauth2/exchange`
+   (`grant_type=access_token&service=<registry>.azurecr.io&access_token=<token>`) for an ACR
+   refresh token, and pipe that to `docker login <registry>.azurecr.io -u
+   00000000-0000-0000-0000-000000000000 --password-stdin`. Every call goes to the host's
+   metadata endpoint or the registry's private endpoint.
+6. `docker push`, then read the digest back: `docker inspect --format '{{index .RepoDigests
+   0}}'` gives `<registry>.azurecr.io/<repo>@sha256:<digest>` (run-command returns only the
+   last 4 KB of output, so print just these lines). Then `docker logout` for each registry.
+7. `az vm deallocate` (compute stops billing; the disk does not).
+8. A tracked change adds each digest to `catalogue/images.json` as a registry entry
+   (`{"name": "<repo>", "registry": "<registry>.azurecr.io", "digest": "sha256:...",
+   "purpose": ...}`; protected path, security-reviewer). Until it lands, the digest is inert:
+   admission refuses it on every substrate, whoever asks. A local entry it replaces is
+   removed in the same change. **WI#35 (a role-scoped allowlist: sandbox, gateway, infra)
+   must land before the first gateway digest is listed.** Today an entry is valid for every
+   role, so a listed gateway image would also be admissible as a sandbox image.
+
+**Before the first push: the Dockerfile (WI#34).** `poc/agent/Dockerfile` is pinned by
+digest but pulls `python:3.12-slim` from Docker Hub, which `build-host` does not admit. Its
+`pip install -r` also resolves through `pypi.org`, which fix round 1 removed. So the push host
+cannot build it as it stands. WI#34 moves the bases to digest-pinned MCR images and the
+installs to direct URLs with hashes. That is a `poc/**` change outside this item, and
+acceptance scenario 1 is deferred to it and to WI#33's first deploy (above).
+
+**Residual risks (WI#27).**
+
+- **The Azure RBAC rights that amount to push rights** (fix round 1, S-L4; fix round 3, R-F7).
+  Each of these lets its holder run code next to the push identity, carry that identity
+  somewhere else, or push without it. Whoever holds any of them can push, whatever the templates
+  say. The list is the known set, not a proof of completeness: any right that changes the
+  registries or their role assignments outside the templates belongs here too (see
+  *Out-of-template registry changes are not controlled* in the residuals above):
+  - `Microsoft.Compute/virtualMachines/runCommand/action` on `vm-lf-push`: code runs as root
+    on the push host.
+  - `Microsoft.Compute/virtualMachines/runCommands/write`: managed run commands, the same.
+  - `Microsoft.Compute/virtualMachines/extensions/write`: a Custom Script or other extension,
+    the same.
+  - `Microsoft.Compute/virtualMachines/write`: changes the VM model, for example to attach
+    another user-assigned identity.
+  - `Microsoft.Compute/virtualMachines/reimage/action`: `az vm reimage --custom-data`
+    replaces the cloud-init, which runs as root on the next first boot (the gate in step 2
+    checks outcomes and may then fail, but the code has already run).
+  - `Microsoft.ManagedIdentity/userAssignedIdentities/assign/action` on `id-lf-push`:
+    attaches the identity to a resource outside the templates. One example is an ACA job in
+    the sandbox environment, whose NSG already admits the sandbox registry's endpoint. That
+    job could then push to the anonymous-pull sandbox registry.
+  - `Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write` on
+    `id-lf-push` (fix round 2, security N6): adds a federated credential, so a workload from
+    any OIDC issuer the writer names (a CI pipeline, a cluster elsewhere) gets the push
+    identity's tokens directly, from anywhere, without touching the VM. The registries' public
+    network access stays disabled, so a push still needs a path into the VNet, but the token
+    no longer stays on the push host.
+  - `Microsoft.Authorization/roleAssignments/write` on either registry or any scope above it
+    (fix round 3, R-F7): grants AcrPush (or Owner) to any other principal, which then pushes
+    with its own token.
+  - `Microsoft.ContainerRegistry/registries/write` (fix round 3, R-F7): changes the registry
+    itself, for example public network access back to `Enabled`, the trusted-service bypass,
+    network rules or the admin user, so a push no longer needs the private path or the push
+    identity. The Premium child resources listed in the out-of-template residual (tokens and
+    scope maps, connected registries, ...) have `.../write` rights of their own, to the same
+    effect.
+
+  Contributor on the resource group includes all of these except
+  `Microsoft.Authorization/roleAssignments/write` (Contributor's `NotActions` exclude
+  `Microsoft.Authorization/*/Write`; Owner, User Access Administrator and Role Based Access
+  Control Administrator hold it). Push rights are therefore as wide as those RBAC rights. For
+  the PoC the control is who holds Contributor and the role-assignment roles (the operator
+  alone).
+  **Recommended past the PoC:** an Azure Policy deny on `assign/action` for `id-lf-push`
+  except to `vm-lf-push`, on any federated identity credential under `id-lf-push`, on VM
+  extensions other than run-command, and on registry property changes away from the pinned
+  values (public network access, bypass, admin user). Add a custom operator role instead of
+  Contributor, and just-in-time elevation (PIM) for run-command on the push host.
+- **The allowlist fixes which bytes run, not how they were built** (fix round 1, S-M2).
+  A digest goes on `catalogue/images.json` because the push host reported it. The push host
+  is therefore trusted for provenance. A build step that compromised the builder, or a holder
+  of one of the rights above, could push bytes other than the reviewed Dockerfile's and
+  report their digest. Several things narrow this. Every session starts from a reimaged disk.
+  The gateway image is built in its own session. Only reviewed Dockerfiles with digest-pinned
+  bases and hash-pinned wheels are built, and the operator reads the digest back from the
+  registry. There is no reproducible-build comparison or signed build attestation in the PoC.
+- **Build steps share the VM with the push identity.** Since fix round 1 the metadata and
+  wireserver drops are pinned in the template (cloud-init) and gated before every build. They
+  filter container traffic only. A build step that escapes its container to the host reaches
+  the metadata service like the push step does. Docker's user-namespace remapping
+  (`userns-remap`) would make container root unprivileged on the host. It is not enabled: it
+  changes storage paths and ownership in ways not verified on Azure Linux 3. Only reviewed
+  Dockerfiles run.
+- **Accepted residual: SNI vs destination inside the allowed ranges (`snet-build`).** The
+  firewall admits a build flow by its TLS SNI. Whether Azure Firewall Basic also checks that
+  the destination belongs to that name is WI#16's open "SNI vs destination IP" question
+  (*Decision record*, acceptance checks "SNI and fronting"). Since fix round 1 the NSG confines
+  `snet-build`'s HTTPS to MCR's two tags, `AzureFrontDoor.Frontend` and Fastly's
+  151.101.0.0/16. So a mismatched SNI reaches only an address in those shared front ends; the
+  first-deploy check above tests that. It does not follow that every reachable server is one of
+  the four named services (fix round 2, security N5). Anyone can rent an endpoint inside those
+  ranges, a Fastly service or an Azure Front Door endpoint, and a build step could reach it
+  with an admitted SNI and its own Host header, if the front end tolerates fronting (an SNI
+  that differs from the Host). Azure Front Door blocks SNI/Host mismatches on customer
+  resources [S11]; Microsoft's first-party front ends and Fastly were not checked. The two
+  first-deploy fronting probes test both CDNs. And `files.pythonhosted.org` itself is a slow
+  exfiltration channel: which files a build downloads shows up in PyPI's public download
+  statistics. A build step can also fetch any file anyone has published there. So this
+  residual does not rest on the network. It rests on two things: only reviewed Dockerfiles
+  run, and the push host holds nothing worth stealing except the push identity's token, which
+  the metadata drops keep from containers. WI#34 has a stronger option: build with `docker
+  build --network=none` and ship the hash-pinned wheels in the build context, so no build step
+  has a network at all (base images are pulled by the daemon, not by a build step).
+- **The image check fails closed on uniqueString registry names** (fix round 1, R6). The tree
+  check resolves an image reference only through literals: template variables, and literals
+  main passes. A reference built from main's `uniqueString` registry name (for example
+  `acrlfsandbox${suffix}.azurecr.io/fa-poc-agent@sha256:...`) does not resolve, so it fails as
+  "not a resolvable literal". It is never waved through. WI#13 (ACA jobs pulling from the
+  sandbox registry) and WI#30 (the gateway image) must extend the check, by resolving the
+  registry name or passing a literal, before they can reference a private-registry image.
+- **customData is readable.** Anyone who can read the VM model (Reader on the VM) can read
+  the cloud-init. It holds no secret, and the contract scans it for credential-shaped values.
+- **The VM agent depends on host-local endpoints.** run-command and extension status use the
+  wireserver and the host agent plugin (168.63.129.16), which no NSG or route governs (see the
+  WI#16 residuals). Extension packages are fetched from Azure Storage first. Since fix round 1
+  the NSG drops that before the firewall would; before, the firewall denied it. The agent is
+  expected to fall back to the host plugin. Unverified until the first deploy.
+- **CNAME targets.** The build names may resolve through CNAMEs that only `.` matches (for
+  example `files.pythonhosted.org` to `dualstack.python.map.fastly.net`); the same open
+  question as WI#16's platform names. The first push shows it, and the fix is a reviewed
+  exact Allow entry.
+- **Patching.** The image version is pinned at creation and every reimage returns to it.
+  Since fix round 2 cloud-init runs `tdnf -y update` on each first boot, before it installs
+  the engine and before Docker starts, so every session is patched to the repository's current
+  packages before the gate, and nothing changes packages after it (runbook step 2). The
+  installed versions therefore differ between sessions. Moving the image version is a
+  reviewed re-pin.
+- **OS disk export.** The implicitly created OS disk keeps Azure's default disk export policy;
+  exporting it is an RBAC-gated operation (same control as above).
+- **Quota.** What-if's preflight accepted `Standard_D2als_v6` on 2026-10-17 (and again on
+  2026-10-18); a deployment-time quota change would show at `--apply`.
+- **Tags are mutable, digests are not.** The registry keeps tags for the operator's
+  convenience; admission and the tree accept digests only.
+
+**Cost.** Deallocated outside builds, the push host bills its Standard SSD OS disk only (a few
+USD a month). `Standard_D2als_v6` running costs roughly USD 0.08-0.10 an hour in the region
+(estimate; check the pricing calculator). So a few build hours a month stay within the
+story's USD 8-15 a month. **There is no auto-shutdown.** A VM forgotten in the running state
+costs about USD 60-70 a month. An auto-shutdown schedule (`Microsoft.DevTestLab/schedules`)
+was considered and not added (fix round 1, R8). That resource provider is not registered on
+the subscription (read-only `az provider show`, 2026-10-18), registering it is an operator
+decision, and the schedule would widen the resource inventory. Every runbook session ends
+with `az vm deallocate`. The NIC, the subnet, the route table and the identity are free; the
+firewall collection adds nothing to the firewall's fixed cost.
+
+**Deviations from the story's approach.**
+
+- **Size.** `Standard_D2als_v6`, not B1s/B2s. B1s and B2s are restricted for this
+  subscription in swedencentral (`az vm list-skus`: `NotAvailableForSubscription`, read
+  2026-10-18; the region itself lists them). The newer B-series families (Basv2, Bsv2) are
+  not restricted but have a zero core quota on the subscription (what-if preflight
+  `QuotaExceeded`, 2026-10-17). A B-series size after a quota grant is a one-line re-pin.
+- **Build egress names.** "MCR plus the package index" is four names since fix round 1: MCR's
+  two (its data subtree is the one wildcard, Microsoft-only), the OS package repository the VM
+  needs for its container engine, and PyPI's file host, which the image builds install from by
+  direct URL. No Docker Hub, no `pypi.org`.
+- **`deploy.sh`.** It requires `LF_POC_PUSH_HOST_SSH_PUBLIC_KEY` and checks the EncryptionAtHost
+  feature before `--apply`. Since fix round 1 it also refuses `--apply` when the key differs
+  from the deployed VM's. All three checks are covered by the stub-based tests.
+- **WI#24 pin changed on purpose.** The sandbox registry now carries a role assignment
+  (AcrPush for `id-lf-push`); it still has no AcrPull assignment and stays anonymous-pull.
+- **Fix round 1 pin changes, each deliberate and named.** The build NSG's `Internet` :443 rule
+  was replaced by four narrower rules (S-M3). `pypi.org` left `BUILD_FQDNS` and the DNS
+  allowlist (S-M3). `snet-build` gained `defaultOutboundAccess: false` (S-L3). The push host VM
+  gained customData, pinned by hash (S-M1). Its ordering gained the flow log (R10). The image
+  check gained the ACA literal-template rule and the image-shaped scan (S-L1, R5). A new source
+  check scans image literals (R4). The credential contract needed no exception for customData:
+  its key is not credential-shaped and its base64 value matches no credential pattern. The
+  decoded text is scanned on its own.
+- **Fix round 2 pin changes, each deliberate and named.** The cloud-init is re-pinned (sha256
+  `0488…` to `ed9e…`): `moby-buildx` added (N2), `daemon.json` staged and copied into place
+  after the packages (N3), `tdnf -y update` first (N4), runcmd fail-fast, and the rules script
+  no longer creates `DOCKER-USER` (N4). `PUSH_HOST_CLOUD_INIT_REQUIRED` gained two lines
+  (`moby-buildx`, the chain check), `PUSH_HOST_CLOUD_INIT_FORBIDDEN` two (creating the chain,
+  writing `/etc/docker/daemon.json` directly), and a runcmd order pin is new. The image check's
+  any-key scan in ACA resources gained four rules (no expression-valued key, case-insensitive
+  hosts, fail-closed on string-building expressions, `variables()` and passed parameters
+  followed: N1, N6), and the source lint became case-insensitive (N6). The one exemption both
+  gained, an ARM resource type name, is case-sensitive on `Microsoft.`, which the round-1
+  lower-case pattern could never match, so it excuses nothing round 1 flagged. No pin was
+  weakened. The runbook gate gained the marker, the `daemon.json` read-back, the `FORWARD`
+  jump, the refused host-network build and the positive control.
+- **Fix round 3 pin changes, each deliberate and named.** The `Microsoft.App/*` part of the image
+  check is redesigned as an allowlist by construction (operator decision 2026-10-21; see the
+  control mapping above). New pins: `ACA_EXPRESSION_ALLOWLIST` (eleven paths, exactly the tree's;
+  WI#13 and any new ACA resource add theirs on purpose) and `ACA_LITERAL_POSITIONS`.
+  `ACA_EXPRESSION_FUNCTIONS` narrows from five functions to three (`resourceId()` and
+  `reference()` leave: no ACA resource in the tree calls either), and `_ARM_FUNCTION_CALL` reads
+  dotted names, so `__bicep.variables()` is not `variables()`. Round 1's literal-JSON rule for
+  `properties`, `template`, `containers` and `initContainers` is no longer a separate assertion:
+  each of those positions is outside the allowlist, so an expression there fails the path rule,
+  and `ACA_LITERAL_POSITIONS` pins that no allowlisted path may be one of them or lie above one.
+  Seven existing mutations still fail `image_allowlist`, now on the path rule, so their expected
+  messages changed: `wi27-image-hidden-in-expression`, `wi27-image-hidden-in-containers-expression`,
+  `wi27-image-hidden-in-template-expression`, `wi27-image-split-by-concat-under-another-key`,
+  `wi27-image-split-by-interpolation-under-another-key`, `wi27-image-in-a-variable-under-another-key`
+  and `wi27-image-passed-by-main-under-another-key`. The SSH key's credential-scan exemption
+  (`SSH_KEY_PARAMS`) holds in its own two templates only, main's `pushHostSshPublicKey` and the push
+  host module's `sshPublicKey` with its deployment parameter (R-F6; mutation
+  `wi27-ssh-key-param-outside-the-push-host-module`, which passed before). The probe image's
+  `catalogue/images.json` entry gains the every-role note in its `purpose` (R-F4). No hash pin
+  changed (the cloud-init is untouched) and no pin was weakened.
+
+
 ### Probe job and observation plan (WI#16)
 
 The probe job exists so that the platform's real needs show up in the logs while `.` is
@@ -1737,11 +2274,12 @@ the linux/amd64 manifest of the `3.0` tag (index digest
 on 2026-10-15 in two ways: `docker buildx imagetools inspect mcr.microsoft.com/azurelinux/base/core:3.0`
 lists it as the linux/amd64 manifest, and the MCR registry API returns it as the
 `Docker-Content-Digest` of that manifest, which is also the sha256 of the manifest body. The
-digest is pinned in `probeJob.bicep` and in the tree contract (`PROBE_IMAGE`). The container
+digest is pinned in `probeJob.bicep`, in the tree contract (`PROBE_IMAGE`) and, since WI#27,
+on `catalogue/images.json`. The container
 runs `sleep 120` and exits 0: no agent code, no lookups of its own. 0.25 vCPU and 0.5 GiB,
 manual trigger, one replica, a 600-second timeout and no retries. No identity block, no
 secrets, no registry credentials (MCR is anonymous and already reachable through both
-layers; the private registries accept no pushes until WI#13 chooses a push path). It runs as
+layers; the private registries take pushes only from the push host, WI#27). It runs as
 the image's default user (root): ACA jobs have no run-as setting, and the image runs nothing
 but `sleep`.
 
@@ -2053,8 +2591,9 @@ need for the endpoint.
     Entra or Azure Monitor if the platform needs them, which neither of the other logs
     sees, but only if VNet flow logs record ACA traffic, which Microsoft lists as
     unsupported (as built, WI#16: an open first-deploy check).
-  - The probe image is a digest-pinned MCR image. The platform can already pull it, and the
-    private registries accept no pushes until WI#13 chooses a push path. Private-registry
+  - The probe image is a digest-pinned MCR image (on `catalogue/images.json` since WI#27).
+    The platform can already pull it; the private registries hold nothing until the operator
+    pushes from the push host (WI#27). Private-registry
     pulls, the gateway app's start and revision, and the Entra flows can only be observed
     at WI#13's first deploy, so the logs get a second review then.
   - The probe job has no identity block. It is the only job definition WI#16 deploys, and
@@ -2222,7 +2761,10 @@ from inside a running sandbox job):
   - Sandbox jobs carry no identity at all, which replaces lifecycle `None`.
   - `id-lf-sandbox-pull` and the "AcrPull for exactly two identities" pin go away: one
     identity, one AcrPull.
-  - The second registry needs its own pins and its own push path.
+  - The second registry's pins (WI#24) and its push path (the push host, WI#27) exist. What
+    WI#13 still adds is pulling from it: a job image reference built from the registry's
+    `uniqueString` name fails the image check closed until WI#13 extends it (see *Push host
+    and image allowlist*, residuals).
   - WI#13's acceptance gains the checks above.
   - Its criterion (c) is reworded so the bypass record is the flow-log or firewall-log
     entry, attributed as described above.

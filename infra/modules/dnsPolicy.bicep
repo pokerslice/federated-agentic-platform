@@ -20,8 +20,19 @@
 // because the VNet-linked private zone of that name answers for the whole subtree (its link
 // keeps the default resolution policy, so there is no fallback to internet resolution).
 //
+// The push host's build sources (WI#27) are in the list because snet-build resolves through
+// this policy like every subnet of the VNet: packages.microsoft.com (Microsoft's package
+// repository) and files.pythonhosted.org (the Python package index's file host; its subtree
+// is the Python Software Foundation's, nobody else creates names there). pypi.org is not
+// listed: the builds install wheels by direct URL and hash (fix round 1, S-M3).
+// mcr.microsoft.com is already listed for the platform. A DNS entry only lets a name
+// resolve; whether anything may connect to it is the firewall's per-source rule, which admits
+// these names from snet-build alone. Sandbox task code can therefore resolve them but not
+// reach them; queries for names under them reach those zones' own nameservers (Microsoft's,
+// the PSF's), which no task can read.
+//
 // Not in the list yet, by design: the exact `hcp` names and CNAME-target names the platform
-// is seen to resolve. They come from the Block log during the probe job's observation, and
+// (and the push host) is seen to resolve. They come from the Block log during the probe job's observation, and
 // each is reviewed individually before it is added.
 //
 // Logs: the DnsResponse category goes to the capped egress evidence workspace
@@ -76,6 +87,9 @@ resource allowList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
       '${sandboxRegistryName}.${location}.data.azurecr.io.'
       // The stated exception to the parent rule (see above).
       'privatelink.azurecr.io.'
+      // The push host's build sources (WI#27; the firewall admits them from snet-build only).
+      'packages.microsoft.com.'
+      'files.pythonhosted.org.'
     ]
   }
 }

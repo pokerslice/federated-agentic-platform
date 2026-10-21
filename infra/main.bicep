@@ -1,15 +1,15 @@
-// PoC Azure runtime (WI#12; sandbox environment, per-subnet NSGs and sandbox registry
-// WI#24; firewall, routes, DNS resolver policy, flow log and probe job WI#16), subscription
-// scope: creates the one resource group and deploys every PoC resource into it. The one
-// exception is the VNet flow log, a child of the subscription's existing Network Watcher in
-// NetworkWatcherRG (flowLogs.bicep). Region and RG names come from constants.bicep only.
+// PoC Azure runtime, subscription scope (WI#12; later items: see docs/poc-design.md, "Azure
+// runtime"). Creates the one resource group and deploys every PoC resource into it, except
+// the VNet flow log, a child of the existing Network Watcher in NetworkWatcherRG
+// (flowLogs.bicep). Region and RG names come from constants.bicep only.
 //
-// This template authors the runtime only. The operator deploys it with
-// infra/deploy.sh (see docs/poc-design.md, "Azure runtime"). Tear it down with
-// `az group delete -n rg-lf-agent-poc` plus the flow log in NetworkWatcherRG (see deploy.sh).
+// The operator deploys it with infra/deploy.sh and tears it down with
+// `az group delete -n rg-lf-agent-poc` plus the flow log (see deploy.sh).
 //
-// No credential appears anywhere: no secure params, no keys or connection
-// strings in outputs or env wiring. Identity is user-assigned managed identity.
+// No credential appears anywhere: no secure params, no keys or connection strings in outputs
+// or env wiring; identities are user-assigned managed identities. The one key-shaped value
+// is the push host's SSH *public* key (WI#27), a parameter without a default: Azure requires
+// a credential on a Linux VM, password login is off and nothing reaches the VM's SSH port.
 
 targetScope = 'subscription'
 
@@ -33,6 +33,12 @@ param firewallSubnetPrefix string = '10.40.3.0/26'
 @description('AzureFirewallManagementSubnet (WI#16; Firewall Basic requires it, at least a /26).')
 param firewallManagementSubnetPrefix string = '10.40.3.64/26'
 
+@description('Push host subnet (WI#27): the build VM\'s NIC only. A /28 (11 usable addresses after the five Azure reserves).')
+param buildSubnetPrefix string = '10.40.4.0/28'
+
+@description('The push host admin user\'s SSH public key (WI#27), OpenSSH one-line form. No default and not a secret: the VM accepts key login only and no inbound rule reaches it, so the key is only Azure\'s required Linux credential. infra/deploy.sh passes LF_POC_PUSH_HOST_SSH_PUBLIC_KEY.')
+param pushHostSshPublicKey string
+
 @description('Second deployment pass (WI#24): the gateway environment\'s static IP, from the first pass\'s containerAppsEnvironmentStaticIp output; must lie inside infraSubnetPrefix (the deployment fails otherwise). Empty until then: sandbox-to-gateway rules target the whole gateway subnet.')
 param gatewayStaticIp string = ''
 
@@ -40,14 +46,15 @@ param gatewayStaticIp string = ''
 // place, so they always sit inside it. cidrHost is 0-based over a prefix's usable hosts
 // (index 0 = .1), and Azure reserves .0-.3 of every subnet, so indexes 3/4 are .4/.5 (the
 // gateway registry: login server, regional data endpoint) and 5/6 are .6/.7 (the sandbox
-// registry). The NSGs allow exactly these addresses, each from its own ACA subnet.
+// registry). The NSGs allow exactly these addresses, each from its own ACA subnet (and all
+// four from snet-build, the push host; WI#27).
 var registryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 3)
 var registryDataEndpointIp = cidrHost(privateEndpointSubnetPrefix, 4)
 var sandboxRegistryEndpointIp = cidrHost(privateEndpointSubnetPrefix, 5)
 var sandboxRegistryDataEndpointIp = cidrHost(privateEndpointSubnetPrefix, 6)
 
 // The firewall's private IP: the first address Azure hands out in AzureFirewallSubnet
-// (cidrHost index 3 = .4, as above). Both ACA subnets' default route points here; the
+// (cidrHost index 3 = .4, as above). Both ACA subnets' and snet-build's default route points here; the
 // firewall module fails the deployment if the firewall came up on another address.
 var firewallPrivateIp = cidrHost(firewallSubnetPrefix, 3)
 
@@ -126,6 +133,10 @@ module network 'modules/network.bicep' = {
     sandboxNsgName: 'nsg-lf-aca-sandbox'
     routeTableName: 'rt-lf-aca-infra'
     sandboxRouteTableName: 'rt-lf-aca-sandbox'
+    buildSubnetName: 'snet-build'
+    buildSubnetPrefix: buildSubnetPrefix
+    buildNsgName: 'nsg-lf-build'
+    buildRouteTableName: 'rt-lf-build'
     firewallSubnetPrefix: firewallSubnetPrefix
     firewallManagementSubnetPrefix: firewallManagementSubnetPrefix
     firewallPrivateIp: firewallPrivateIp
@@ -139,6 +150,8 @@ module network 'modules/network.bicep' = {
 
 var sandboxPullIdentityName = 'id-lf-sandbox-pull'
 var gatewayIdentityName = 'id-lf-gateway'
+// AcrPush on both registries, attached to the push host only (WI#27).
+var pushIdentityName = 'id-lf-push'
 
 module identities 'modules/identities.bicep' = {
   name: 'lf-poc-identities'
@@ -146,6 +159,7 @@ module identities 'modules/identities.bicep' = {
   params: {
     sandboxPullIdentityName: sandboxPullIdentityName
     gatewayIdentityName: gatewayIdentityName
+    pushIdentityName: pushIdentityName
   }
 }
 
@@ -159,6 +173,7 @@ module acr 'modules/acr.bicep' = {
       sandboxPullIdentityName
       gatewayIdentityName
     ]
+    pushIdentityName: pushIdentityName
     privateEndpointSubnetId: network.outputs.privateEndpointSubnetId
     registryEndpointIp: registryEndpointIp
     registryDataEndpointIp: registryDataEndpointIp
@@ -183,6 +198,7 @@ module firewall 'modules/firewall.bicep' = {
     firewallManagementSubnetId: network.outputs.firewallManagementSubnetId
     infraSubnetPrefix: infraSubnetPrefix
     sandboxSubnetPrefix: sandboxSubnetPrefix
+    buildSubnetPrefix: buildSubnetPrefix
     expectedPrivateIp: firewallPrivateIp
     logAnalyticsWorkspaceId: egressLogs.outputs.id
   }
@@ -305,6 +321,28 @@ module probeJob 'modules/probeJob.bicep' = {
   ]
 }
 
+// The push host (WI#27): created once both egress layers are in force, with the push
+// identity (looked up by name, so ordered after the identities module), and after the flow
+// log (fix round 1, R10): its NIC joins snet-build, a VNet operation, so like the flow log it
+// does not race the other VNet operations.
+module pushHost 'modules/pushHost.bicep' = {
+  name: 'lf-poc-push-host'
+  scope: rg
+  params: {
+    name: 'vm-lf-push'
+    subnetId: network.outputs.buildSubnetId
+    identityName: pushIdentityName
+    adminUsername: 'lfpush'
+    sshPublicKey: pushHostSshPublicKey
+  }
+  dependsOn: [
+    identities
+    firewall
+    dnsPolicy
+    flowLogs
+  ]
+}
+
 output resourceGroupName string = rg.name
 output location string = location
 output containerAppsEnvironmentId string = environment.outputs.id
@@ -324,6 +362,7 @@ output logAnalyticsWorkspaceId string = logs.outputs.id
 output egressLogAnalyticsWorkspaceId string = egressLogs.outputs.id
 output firewallPrivateIp string = firewall.outputs.privateIp
 output probeJobName string = probeJob.outputs.name
+output pushHostName string = pushHost.outputs.name
 output sandboxPullIdentityId string = identities.outputs.sandboxPullIdentityId
 output sandboxPullClientId string = identities.outputs.sandboxPullClientId
 output gatewayIdentityId string = identities.outputs.gatewayIdentityId

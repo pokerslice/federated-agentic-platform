@@ -17,6 +17,14 @@
 #                              With the environment deployed and the variable unset,
 #                              --apply refuses (it would widen the rules back to the whole
 #                              gateway subnet) and a dry run warns.
+#   LF_POC_PUSH_HOST_SSH_PUBLIC_KEY=<key>  required (WI#27): the push host admin user's SSH
+#                              public key, OpenSSH one-line form (ssh-ed25519 or ssh-rsa).
+#                              Not a secret and never used: password login is off and nothing
+#                              reaches the VM's SSH port (run-command only). Keep the same value
+#                              for every run; Azure does not change a VM's SSH keys in place.
+#                              Once the VM exists, the script compares the value with the
+#                              deployed key (read-only, never printed): --apply refuses a
+#                              different key, a dry run warns.
 #   LF_POC_SUBSCRIPTION=<name>     target subscription (default development-platfrom-st).
 # ----
 # Only a human operator runs this. Agents and CI never run it (docs/poc-design.md,
@@ -35,6 +43,20 @@
 # always stops it, as does a set value while that environment does not exist yet (the
 # address is only known after the first pass). main.bicep rejects an address outside the
 # gateway subnet on its own as well.
+#
+# Push host (WI#27). One-time prerequisites, both operator-run: the subscription feature
+# Microsoft.Compute/EncryptionAtHost must be Registered (the VM sets encryption at host;
+# --apply checks it read-only with `az feature show` and stops otherwise, a dry run warns),
+# and a public key for LF_POC_PUSH_HOST_SSH_PUBLIC_KEY. To make one whose private half nobody
+# keeps (docs/poc-design.md, push runbook):
+#   d="$(mktemp -d)" && ssh-keygen -q -t ed25519 -N '' -C lf-push-placeholder -f "$d/k" \
+#     && cat "$d/k.pub" && rm -rf "$d"
+#
+# Push host cloud-init (WI#27, fix round 2): Azure does not change customData on an existing
+# VM, and this script cannot read it back to compare. After an edit to
+# infra/push-host/cloud-init.yaml, delete the VM first (its OS disk and NIC go with it), then
+# deploy; a reimage would rerun the old cloud-init:
+#   az vm delete -g rg-lf-agent-poc -n vm-lf-push --subscription development-platfrom-st
 #
 # Teardown (deletes everything, including both ACA-managed infrastructure RGs). The VNet
 # flow log (WI#16) lives under the subscription's Network Watcher in NetworkWatcherRG, so
@@ -112,12 +134,34 @@ if [[ -n "$STATIC_IP" ]]; then
     || die "LF_POC_GATEWAY_STATIC_IP $STATIC_IP is outside the gateway subnet $GATEWAY_PREFIX"
 fi
 
+# The push host's SSH public key (WI#27): checked before any az call. One line, an OpenSSH
+# public key type and base64 body, an optional comment; never anything private.
+PUSH_KEY="${LF_POC_PUSH_HOST_SSH_PUBLIC_KEY:-}"
+[[ -n "$PUSH_KEY" ]] || die "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY is not set: the push host needs an SSH public key" \
+  "(see the header of this script for a one-line way to make one)"
+key_re='^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/]+={0,2}( [^[:space:]]+)?$'
+[[ "$PUSH_KEY" =~ $key_re && "$PUSH_KEY" != *PRIVATE* ]] \
+  || die "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY is not a one-line OpenSSH public key (ssh-ed25519 or ssh-rsa)"
+
 # Fail fast: an active session that can see the target subscription.
 ACCOUNT="$(az account show --subscription "$SUBSCRIPTION" --query '{name:name, user:user.name}' -o tsv 2>/dev/null)" \
   || die "no az session for subscription '$SUBSCRIPTION' (run: az login)"
 echo "subscription: $SUBSCRIPTION  ($ACCOUNT)"
 echo "region:       $LOCATION"
 echo "rg:           $RESOURCE_GROUP"
+
+# The push host sets encryption at host, which needs this subscription feature (WI#27).
+# Read-only; decided from the exact state string only. --apply stops unless Registered (a
+# failed deployment can leave the firewall running); a dry run warns.
+EAH_STATE="$(az feature show --namespace Microsoft.Compute --name EncryptionAtHost \
+  --subscription "$SUBSCRIPTION" --query properties.state -o tsv 2>/dev/null)" || EAH_STATE="unknown (lookup failed)"
+if [[ "$EAH_STATE" != "Registered" ]]; then
+  eah_msg="feature Microsoft.Compute/EncryptionAtHost is '$EAH_STATE', not Registered; the push host needs it:"
+  eah_msg="$eah_msg az feature register --namespace Microsoft.Compute --name EncryptionAtHost --subscription $SUBSCRIPTION"
+  eah_msg="$eah_msg (then, once it reports Registered: az provider register -n Microsoft.Compute --subscription $SUBSCRIPTION)"
+  [[ "$APPLY" -ne 1 ]] || die "$eah_msg"
+  echo "deploy.sh: WARNING: $eah_msg; --apply would refuse" >&2
+fi
 
 # The deployed gateway environment's static IP (read-only). Existence is decided from
 # structured answers only, never from error text: an exact true/false from `group exists`,
@@ -147,9 +191,43 @@ if [[ "$ENV_COUNT" == 1 ]]; then
     || die "gateway environment $GATEWAY_ENV exists but reports no usable static IP: '$DEPLOYED_IP'"
 fi
 
-# The same parameters go to what-if and create. bash 3.2 (macOS) treats an empty array
-# as unset under `set -u`, hence the ${PARAMS[@]+...} expansions below.
-PARAMS=()
+# The push host's deployed SSH public key (WI#27, fix round 1 R9), read-only. Azure does not
+# change a VM's SSH keys in place, so a different key would fail the deployment part-way, with
+# the firewall already billing. Existence is decided like the environment's (an exact 0/1
+# count, then a show); the keys are compared by type and body (a comment is ignored) and are
+# never printed.
+PUSH_VM="$(awk "/^module pushHost /{m=1} m && /^    name: '/{sub(/^    name: '/, \"\"); sub(/'\$/, \"\"); print; exit}" "$TEMPLATE")"
+[[ "$PUSH_VM" =~ ^[a-z0-9-]+$ ]] || die "could not read the push host VM name from $TEMPLATE: '$PUSH_VM'"
+VM_COUNT=0
+if [[ "$RG_EXISTS" == true ]]; then
+  VM_COUNT="$(az resource list --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION" \
+    --resource-type Microsoft.Compute/virtualMachines --query "length([?name=='$PUSH_VM'])" -o tsv)" \
+    || die "could not list virtual machines in $RESOURCE_GROUP"
+  [[ "$VM_COUNT" == 0 || "$VM_COUNT" == 1 ]] \
+    || die "unexpected count of virtual machines named $PUSH_VM in $RESOURCE_GROUP: '$VM_COUNT'"
+fi
+if [[ "$VM_COUNT" == 1 ]]; then
+  DEPLOYED_KEY="$(az resource show --subscription "$SUBSCRIPTION" --resource-group "$RESOURCE_GROUP" \
+    --name "$PUSH_VM" --resource-type Microsoft.Compute/virtualMachines \
+    --query 'properties.osProfile.linuxConfiguration.ssh.publicKeys[0].keyData' -o tsv)" \
+    || die "could not read push host $PUSH_VM's SSH public key"
+  read -r deployed_type deployed_body _ <<<"$DEPLOYED_KEY" || true
+  read -r push_type push_body _ <<<"$PUSH_KEY"
+  [[ "${deployed_type:-}" =~ ^(ssh-ed25519|ssh-rsa)$ && "${deployed_body:-}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
+    || die "push host $PUSH_VM exists but reports no usable SSH public key"
+  if [[ "$deployed_type $deployed_body" != "$push_type $push_body" ]]; then
+    key_msg="LF_POC_PUSH_HOST_SSH_PUBLIC_KEY differs from the key deployed on $PUSH_VM, and Azure does not"
+    key_msg="$key_msg change a VM's SSH keys in place (the deployment would fail part-way). Pass the deployed"
+    key_msg="$key_msg key (az vm show -g $RESOURCE_GROUP -n $PUSH_VM --subscription $SUBSCRIPTION --query"
+    key_msg="$key_msg osProfile.linuxConfiguration.ssh.publicKeys[0].keyData -o tsv) or delete the VM first"
+    [[ "$APPLY" -ne 1 ]] || die "$key_msg"
+    echo "deploy.sh: WARNING: $key_msg; --apply would refuse" >&2
+  fi
+fi
+
+# The same parameters go to what-if and create, as one --parameters list: the push host's
+# public key always, gatewayStaticIp on the second pass.
+PARAMS=(--parameters "pushHostSshPublicKey=$PUSH_KEY")
 if [[ -z "$DEPLOYED_IP" ]]; then
   [[ -z "$STATIC_IP" ]] || die "LF_POC_GATEWAY_STATIC_IP is set but gateway environment $GATEWAY_ENV" \
     "does not exist yet; its static IP is only known after the first pass (unset it)"
@@ -157,7 +235,7 @@ if [[ -z "$DEPLOYED_IP" ]]; then
 elif [[ -n "$STATIC_IP" ]]; then
   [[ "$STATIC_IP" == "$DEPLOYED_IP" ]] \
     || die "LF_POC_GATEWAY_STATIC_IP $STATIC_IP does not match $GATEWAY_ENV's deployed static IP $DEPLOYED_IP"
-  PARAMS=(--parameters "gatewayStaticIp=$STATIC_IP")
+  PARAMS+=("gatewayStaticIp=$STATIC_IP")
   echo "gateway:      $STATIC_IP/32 (second pass; matches the deployed static IP)"
 elif [[ "$APPLY" -eq 1 ]]; then
   die "$GATEWAY_ENV is deployed (static IP $DEPLOYED_IP): set LF_POC_GATEWAY_STATIC_IP=$DEPLOYED_IP;" \
@@ -180,7 +258,7 @@ az deployment sub what-if \
   --location "$LOCATION" \
   --name "$DEPLOYMENT_NAME" \
   --template-file "$TEMPLATE" \
-  ${PARAMS[@]+"${PARAMS[@]}"}
+  "${PARAMS[@]}"
 
 if [[ "$APPLY" -ne 1 ]]; then
   echo "dry run only; nothing was created. Re-run with --apply to deploy."
@@ -200,7 +278,7 @@ if ! az deployment sub create \
   --location "$LOCATION" \
   --name "$DEPLOYMENT_NAME" \
   --template-file "$TEMPLATE" \
-  ${PARAMS[@]+"${PARAMS[@]}"} \
+  "${PARAMS[@]}" \
   --confirm-with-what-if; then
   echo "deploy.sh: deployment failed or was aborted; it may have created resources that keep" \
     "running and billing (Azure Firewall Basic is about USD 290 a month). Check, then fix and" \

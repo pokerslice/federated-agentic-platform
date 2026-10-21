@@ -7,7 +7,14 @@
 //    Anonymous pull is ON (it is registry-wide), so sandbox jobs need no identity and the
 //    sandbox subnet needs no Entra egress (WI#19 option S2). Task code can therefore pull
 //    every image in it: only images every task may read go here, never gateway or
-//    MCP-server images. It carries no role assignment.
+//    MCP-server images. It carries no AcrPull assignment (pulls are anonymous).
+//
+// Push (WI#27): the push identity (id-lf-push) holds AcrPush on exactly these two
+// registries and nothing else holds a push-capable role anywhere in the tree. It is attached
+// to the push host VM only (pushHost.bicep), never to anything in either ACA environment. The
+// VM reaches both registries through these same private endpoints (snet-build is admitted on
+// 443 by the private-endpoint NSG), so pushing needs no public endpoint and no trusted-service
+// bypass. A pushed digest is inert until a tracked change adds it to catalogue/images.json.
 //
 // Both are Premium (private link needs it), with public network access disabled and no
 // trusted-service bypass, so neither has a public data or login path, and the export
@@ -21,7 +28,8 @@
 // The admin user is disabled on both, so no registry password exists to leak. Tokens,
 // scope maps, cache rules and credential sets are child resources the tree contract
 // forbids: on the sandbox registry a token with push rights would let one task poison
-// the images later tasks run.
+// the images later tasks run. No pull-through cache either (cache rules, credential sets):
+// every image in a registry is one the operator built and pushed from the push host.
 
 import { location, globalLocation, tags } from '../constants.bicep'
 
@@ -37,6 +45,9 @@ param sandboxName string
 
 @description('Names of user-assigned managed identities (in this resource group) granted AcrPull on the gateway registry.')
 param pullIdentityNames string[]
+
+@description('Name of the user-assigned managed identity (in this resource group) granted AcrPush on both registries (the push host\'s; WI#27).')
+param pushIdentityName string
 
 @description('Resource id of the private-endpoint subnet both registries\' private endpoints are placed in.')
 param privateEndpointSubnetId string
@@ -59,11 +70,18 @@ param sandboxRegistryDataEndpointIp string
 // Built-in role: AcrPull
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 
+// Built-in role: AcrPush (pull + push; WI#27), the push identity's only role.
+var acrPushRoleId = '8311e382-0749-4cb8-b61a-304f252e45ec'
+
 resource pullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = [
   for identityName in pullIdentityNames: {
     name: identityName
   }
 ]
+
+resource pushIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: pushIdentityName
+}
 
 resource registry 'Microsoft.ContainerRegistry/registries@2025-04-01' = {
   name: name
@@ -119,7 +137,7 @@ resource sandboxRegistry 'Microsoft.ContainerRegistry/registries@2025-04-01' = {
 
 // Named from the identity's resource id (known before deployment), not its
 // principal id (known only at runtime), so what-if can analyse the assignment.
-// AcrPull on the gateway registry only; the sandbox registry has no role assignment.
+// AcrPull on the gateway registry only; the sandbox registry has no AcrPull assignment.
 resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
   for (identityName, i) in pullIdentityNames: {
     name: guid(registry.id, pullIdentity[i].id, acrPullRoleId)
@@ -131,6 +149,28 @@ resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
     }
   }
 ]
+
+// AcrPush for the push identity (WI#27), one assignment per registry, named like the AcrPull
+// assignments (registry id, identity resource id, role).
+resource acrPush 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(registry.id, pushIdentity.id, acrPushRoleId)
+  scope: registry
+  properties: {
+    principalId: pushIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPushRoleId)
+  }
+}
+
+resource sandboxAcrPush 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(sandboxRegistry.id, pushIdentity.id, acrPushRoleId)
+  scope: sandboxRegistry
+  properties: {
+    principalId: pushIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPushRoleId)
+  }
+}
 
 // Private DNS zones are global resources (no region, no data residency).
 resource privateDnsZone 'Microsoft.Network/privateDnsZones@2024-06-01' = {

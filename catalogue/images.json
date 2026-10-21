@@ -4,5 +4,11 @@
     "registry": "local",
     "digest": "sha256:a6806eb218ce12035ab480a9de690e2e6cd455d897c31f8d8800d966e44ff472",
     "purpose": "demo agent stub image (poc/agent/Dockerfile --target agent), built by poc/agent/demo.py on the operator's host (linux/arm64); local image id, approved per host until the push flow (WI#27) gives it a registry digest"
+  },
+  {
+    "name": "azurelinux/base/core",
+    "registry": "mcr.microsoft.com",
+    "digest": "sha256:d739e9f630a2e7d5ec02f88b8c5e567b8f44282a98dcb28072be33d859dbaa31",
+    "purpose": "WI#16 egress probe job, no agent code (infra/modules/probeJob.bicep): the linux/amd64 manifest of mcr.microsoft.com/azurelinux/base/core:3.0, read 2026-10-15; listed by WI#27 because every container image the deployed tree references must be on this allowlist. CAUTION: entries are valid for every role until WI#35, so this listing also makes a general-purpose OS image with a shell admissible to any sandbox task; WI#35 must move it to an infra-only role"
   }
 ]

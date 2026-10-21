@@ -1,10 +1,12 @@
-// VNet + five subnets (R-EGRESS-GATEWAY, SAD §6; WI#24, firewall subnets and routes WI#16):
+// VNet + six subnets (R-EGRESS-GATEWAY, SAD §6; WI#24, firewall subnets and routes WI#16,
+// push host WI#27):
 //
 //   snet-aca-infra                 the gateway's ACA environment          nsg-lf-aca-infra          rt-lf-aca-infra
 //   snet-private-endpoints         the two registries' private endpoints  nsg-lf-private-endpoints  -
 //   snet-aca-sandbox               the sandbox jobs' ACA environment      nsg-lf-aca-sandbox        rt-lf-aca-sandbox
 //   AzureFirewallSubnet            the firewall's data plane              -                         -
 //   AzureFirewallManagementSubnet  the firewall's management (Basic SKU)  -                         -
+//   snet-build                     the push host VM (WI#27)               nsg-lf-build              rt-lf-build
 //
 // One NSG per non-firewall subnet: every rule is written against subnet prefixes or /32s,
 // and no subnet may inherit another's allowances. DenyAllOutbound / DenyAllInbound @4096
@@ -15,7 +17,7 @@
 // the Internet, and customer route tables should be avoided as they can disrupt the service;
 // on AzureFirewallSubnet one would only redirect the firewall's own egress.
 //
-// Route tables (WI#16). Each ACA subnet has its own: 0.0.0.0/0 to the firewall's private
+// Route tables (WI#16; snet-build WI#27). Each ACA subnet and snet-build has its own: 0.0.0.0/0 to the firewall's private
 // IP, gateway (BGP) route propagation off, plus a /32 VnetLocal route to each of that
 // subnet's own registry endpoint IPs. The /32s keep image pulls on the private endpoint:
 // with private-endpoint network policies Enabled, a route wider than /32 that covers an
@@ -57,12 +59,29 @@
 // accepts the sandbox subnet on TCP 443 at the gateway destination only.
 //
 // Private-endpoint NSG. Inbound only: snet-aca-infra to the gateway registry endpoint's
-// two IPs and snet-aca-sandbox to the sandbox registry endpoint's two IPs, 443 each;
-// nothing else in or out. The private-endpoint subnet enforces NSGs because its
+// two IPs, snet-aca-sandbox to the sandbox registry endpoint's two IPs and (WI#27)
+// snet-build to all four (the push host pushes to both registries), 443 each; nothing else
+// in or out. The private-endpoint subnet enforces NSGs because its
 // private-endpoint network policies are Enabled. A private endpoint someone creates in
 // that subnet outside this template stays unreachable. No AzureContainerRegistry or
 // Storage service tag is allowed anywhere: either would open every tenant's registries
 // or storage accounts in the region.
+//
+// Build NSG (WI#27). The push host VM: no inbound rule at all (DenyAllInbound overrides
+// AllowVnetInBound and AllowAzureLoadBalancerInBound; the operator reaches the VM with
+// `az vm run-command`, which travels through the VM agent and the host, never inbound). Out:
+// both registries' private endpoints (four /32s on 443), a documentary Azure DNS rule, and
+// HTTPS to the build sources' address ranges only (fix round 1, S-M3; no Internet rule): MCR
+// through the two service tags the ACA subnets use for it (MicrosoftContainerRegistry,
+// AzureFrontDoor.FirstParty), packages.microsoft.com through AzureFrontDoor.Frontend, and
+// files.pythonhosted.org through Fastly's 151.101.0.0/16 (no service tag exists for it; the
+// range is the one it resolved to and Fastly publishes, read 2026-10-18: if PyPI moves, builds
+// fail closed and the range is re-pinned in review). These rules are the NSG half of the build
+// egress only: the subnet's route table sends 0.0.0.0/0 to the firewall (BGP propagation off),
+// whose `build-host` collection admits exactly the build FQDNs by SNI and denies the rest. The
+// NSG checks the real destination address, so an allowed SNI sent to an address outside these
+// ranges is dropped here; inside them (shared Microsoft and Fastly front ends) the SNI vs
+// destination question of WI#16 remains (docs/poc-design.md, push host residuals).
 //
 // The platform tags that remain on both ACA subnets are tenant-wide, so these NSGs alone
 // do NOT give R-EGRESS-GATEWAY's gateway-only property on ACA. WI#16 adds the second layer
@@ -104,6 +123,18 @@ param sandboxSubnetPrefix string
 
 @description('Sandbox ACA subnet NSG name.')
 param sandboxNsgName string
+
+@description('Push host subnet name (WI#27).')
+param buildSubnetName string
+
+@description('Push host subnet prefix (WI#27).')
+param buildSubnetPrefix string
+
+@description('Push host subnet NSG name (WI#27).')
+param buildNsgName string
+
+@description('Push host subnet route table name (WI#27).')
+param buildRouteTableName string
 
 @description('Gateway ACA subnet route table name.')
 param routeTableName string
@@ -565,6 +596,63 @@ resource privateEndpointNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01'
           destinationPortRange: '443'
         }
       }
+      // ---- Private-endpoint inbound (WI#27): push host -> both registries' endpoints
+      {
+        name: 'AllowBuildAcrRegistryEndpointInbound'
+        properties: {
+          description: 'Image pushes: build subnet -> gateway registry private endpoint login-server IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 140
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildAcrDataEndpointInbound'
+        properties: {
+          description: 'Image pushes: build subnet -> gateway registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 141
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryDataEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildSandboxAcrRegistryEndpointInbound'
+        properties: {
+          description: 'Image pushes: build subnet -> sandbox registry private endpoint login-server IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 142
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: sandboxRegistryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildSandboxAcrDataEndpointInbound'
+        properties: {
+          description: 'Image pushes: build subnet -> sandbox registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Inbound'
+          access: 'Allow'
+          priority: 143
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: sandboxRegistryDataEndpointIp
+          destinationPortRange: '443'
+        }
+      }
       // ---- Private-endpoint: default deny, both directions -------------
       {
         name: 'DenyAllInbound'
@@ -598,7 +686,177 @@ resource privateEndpointNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01'
   }
 }
 
-// ---- Route tables (WI#16): one per ACA subnet ------------------------------
+// ---- Build NSG (WI#27): the push host --------------------------------------
+resource buildNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
+  name: buildNsgName
+  location: location
+  tags: tags
+  properties: {
+    securityRules: [
+      // ---- Build inbound: nothing (run-command reaches the VM through its agent)
+      {
+        name: 'DenyAllInbound'
+        properties: {
+          description: 'Default-deny inbound; overrides the AllowVnetInBound and AllowAzureLoadBalancerInBound defaults.'
+          direction: 'Inbound'
+          access: 'Deny'
+          priority: 4096
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+      // ---- Build outbound: pushes via both registries' private endpoints
+      {
+        name: 'AllowBuildAcrRegistryEndpointOutbound'
+        properties: {
+          description: 'Image pushes: build subnet -> gateway registry private endpoint login-server IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 150
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildAcrDataEndpointOutbound'
+        properties: {
+          description: 'Image pushes: build subnet -> gateway registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 151
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: registryDataEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildSandboxAcrRegistryEndpointOutbound'
+        properties: {
+          description: 'Image pushes: build subnet -> sandbox registry private endpoint login-server IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 152
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: sandboxRegistryEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildSandboxAcrDataEndpointOutbound'
+        properties: {
+          description: 'Image pushes: build subnet -> sandbox registry private endpoint data-endpoint IP, 443 only.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 153
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: sandboxRegistryDataEndpointIp
+          destinationPortRange: '443'
+        }
+      }
+      // ---- Build outbound: DNS (documentary), then HTTPS to the build sources' address ranges only;
+      // the route table hands these flows to the firewall, which admits only the build-host FQDNs by SNI
+      {
+        name: 'AllowBuildAzureDnsOutbound'
+        properties: {
+          description: 'Azure DNS. Documentary: NSGs do not filter 168.63.129.16 without the AzurePlatformDNS tag.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 200
+          protocol: '*'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: '168.63.129.16'
+          destinationPortRange: '53'
+        }
+      }
+      {
+        name: 'AllowBuildMcrOutbound'
+        properties: {
+          description: 'Build egress: MCR (base images), 443 only; then the firewall build-host FQDN rule.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 300
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'MicrosoftContainerRegistry'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildMcrFrontDoorOutbound'
+        properties: {
+          description: 'Build egress: MCR front end (AzureFrontDoor.FirstParty), 443 only; then the firewall build-host FQDN rule.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 301
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureFrontDoor.FirstParty'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildPackagesOutbound'
+        properties: {
+          description: 'Build egress: packages.microsoft.com (AzureFrontDoor.Frontend), 443 only; then the firewall build-host FQDN rule.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 302
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'AzureFrontDoor.Frontend'
+          destinationPortRange: '443'
+        }
+      }
+      {
+        name: 'AllowBuildPythonFilesOutbound'
+        properties: {
+          description: 'Build egress: files.pythonhosted.org (Fastly 151.101.0.0/16), 443 only; then the firewall build-host FQDN rule.'
+          direction: 'Outbound'
+          access: 'Allow'
+          priority: 303
+          protocol: 'Tcp'
+          sourceAddressPrefix: buildSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: '151.101.0.0/16'
+          destinationPortRange: '443'
+        }
+      }
+      // ---- Build outbound: default deny --------------------------------
+      {
+        name: 'DenyAllOutbound'
+        properties: {
+          description: 'Default-deny egress; overrides AllowVnetOutBound and AllowInternetOutBound.'
+          direction: 'Outbound'
+          access: 'Deny'
+          priority: 4096
+          protocol: '*'
+          sourceAddressPrefix: '*'
+          sourcePortRange: '*'
+          destinationAddressPrefix: '*'
+          destinationPortRange: '*'
+        }
+      }
+    ]
+  }
+}
+
+// ---- Route tables (WI#16): one per ACA subnet, and snet-build's (WI#27) -----
 resource routeTable 'Microsoft.Network/routeTables@2024-05-01' = {
   name: routeTableName
   location: location
@@ -656,6 +914,55 @@ resource sandboxRouteTable 'Microsoft.Network/routeTables@2024-05-01' = {
       }
       {
         name: 'registry-data-endpoint-direct'
+        properties: {
+          addressPrefix: '${sandboxRegistryDataEndpointIp}/32'
+          nextHopType: 'VnetLocal'
+        }
+      }
+    ]
+  }
+}
+
+// The push host's (WI#27): the default route to the firewall and /32 VnetLocal routes to all
+// four registry endpoint IPs, so pushes stay on the private endpoints.
+resource buildRouteTable 'Microsoft.Network/routeTables@2024-05-01' = {
+  name: buildRouteTableName
+  location: location
+  tags: tags
+  properties: {
+    disableBgpRoutePropagation: true
+    routes: [
+      {
+        name: 'default-to-firewall'
+        properties: {
+          addressPrefix: '0.0.0.0/0'
+          nextHopType: 'VirtualAppliance'
+          nextHopIpAddress: firewallPrivateIp
+        }
+      }
+      {
+        name: 'registry-endpoint-direct'
+        properties: {
+          addressPrefix: '${registryEndpointIp}/32'
+          nextHopType: 'VnetLocal'
+        }
+      }
+      {
+        name: 'registry-data-endpoint-direct'
+        properties: {
+          addressPrefix: '${registryDataEndpointIp}/32'
+          nextHopType: 'VnetLocal'
+        }
+      }
+      {
+        name: 'sandbox-registry-endpoint-direct'
+        properties: {
+          addressPrefix: '${sandboxRegistryEndpointIp}/32'
+          nextHopType: 'VnetLocal'
+        }
+      }
+      {
+        name: 'sandbox-registry-data-endpoint-direct'
         properties: {
           addressPrefix: '${sandboxRegistryDataEndpointIp}/32'
           nextHopType: 'VnetLocal'
@@ -743,6 +1050,22 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
           addressPrefix: firewallManagementSubnetPrefix
         }
       }
+      {
+        // The push host VM (WI#27). No delegation; its own NSG and route table. No default
+        // outbound access (fix round 1, S-L3): the VM never gets Azure's implicit public SNAT
+        // address, so its only way out is the route to the firewall.
+        name: buildSubnetName
+        properties: {
+          addressPrefix: buildSubnetPrefix
+          defaultOutboundAccess: false
+          networkSecurityGroup: {
+            id: buildNsg.id
+          }
+          routeTable: {
+            id: buildRouteTable.id
+          }
+        }
+      }
     ]
   }
 }
@@ -755,4 +1078,5 @@ output infraSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subn
 output privateEndpointSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, privateEndpointSubnetName)
 output sandboxSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, sandboxSubnetName)
 output firewallSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'AzureFirewallSubnet')
+output buildSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, buildSubnetName)
 output firewallManagementSubnetId string = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'AzureFirewallManagementSubnet')
