@@ -41,7 +41,6 @@ import anyio
 import mcp_types as types
 import pytest
 from mcp import Client, MCPError, StdioServerParameters
-
 from packaging.requirements import Requirement
 
 from poc.evidence import (

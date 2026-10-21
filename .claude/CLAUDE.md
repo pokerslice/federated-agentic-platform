@@ -26,8 +26,8 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 - `pytest` (from repo root; suites live under `tests/`)
 
 ## Lint Command
-- none yet — add ruff when poc/ gains Python code, then record it here and in
-  `.claude/gate.json` `verify_allowlist`
+- `ruff check poc tests` (from repo root; config in `pyproject.toml` `[tool.ruff]`,
+  ruff pinned exactly in its `lint` dependency group)
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq

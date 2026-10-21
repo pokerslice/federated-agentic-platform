@@ -2382,7 +2382,7 @@ def _check_dns_policy(main: dict) -> None:
     main_symbols = {id(r): k for k, r in main["resources"].items()}
     dns_symbol, fw_symbol = main_symbols[id(deployment)], main_symbols[id(_tree_one(main, "Microsoft.Network/azureFirewalls")[2])]
     acr_symbol = main_symbols[id(_registries(main)["gateway"][2])]
-    assert acr_symbol in deployment.get("dependsOn", []), f"DNS policy module is not ordered after the registries' module"
+    assert acr_symbol in deployment.get("dependsOn", []), "DNS policy module is not ordered after the registries' module"
     for name, (_, _, env_dep) in _environments(main).items():
         for symbol, what in ((dns_symbol, "the DNS policy"), (fw_symbol, "the firewall")):
             assert symbol in env_dep.get("dependsOn", []), f"environment {name} is not ordered after {what}"
@@ -2462,7 +2462,7 @@ def _check_probe_job(main: dict) -> None:
     assert env == SANDBOX_ENV, f"probe job is not in the sandbox environment: {env}"
     gw_dns = _tree_one(main, GATEWAY_DNS_TYPES["wildcard"])[2]
     gw_symbol = next(k for k, r in main["resources"].items() if r is gw_dns)
-    assert gw_symbol in deployment.get("dependsOn", []), f"probe job is not ordered after the gateway DNS module"
+    assert gw_symbol in deployment.get("dependsOn", []), "probe job is not ordered after the gateway DNS module"
 
 
 # ---- WI#27: the push host and the image allowlist
@@ -6030,7 +6030,7 @@ def _check_what_if_flow_log(by_type: dict, flow_log_id: str, subnet_ids: dict[st
     fp = fl.get("properties") or {}
     target = (fp.get("targetResourceId") or "").lower()
     assert target == subnet_ids[SANDBOX_SUBNET_NAME], f"flow log is not on {SANDBOX_SUBNET_NAME}: {target}"
-    assert (fp.get("storageId") or "").lower() == st["id"].lower(), f"flow log storage is not the PoC storage account"
+    assert (fp.get("storageId") or "").lower() == st["id"].lower(), "flow log storage is not the PoC storage account"
     got = (fp.get("enabled"), fp.get("format"), fp.get("retentionPolicy"))
     assert got == (True, {"type": "JSON", "version": 2}, {"days": FLOW_LOG_RETENTION_DAYS, "enabled": True}), (
         f"flow log drifted: {got}")
@@ -6584,7 +6584,6 @@ def _synthetic_what_if(gateway_static_ip: str = "") -> dict:
     prov = rg_id + "/providers/"
     prefixes = {name: EXPECTED_MAIN_PARAMS[param] for name, param in SUBNET_PREFIX_PARAMS.items()}
     law_ids = {name: prov + "Microsoft.OperationalInsights/workspaces/" + name for name in WORKSPACES}
-    law_id = law_ids[GATEWAY_WORKSPACE]
     nsg_ids = {name: prov + "Microsoft.Network/networkSecurityGroups/" + name for name in EXPECTED_NSG_RULES}
     rt_ids = {name: prov + "Microsoft.Network/routeTables/" + name for name in EXPECTED_ROUTES}
     fw_id = prov + "Microsoft.Network/azureFirewalls/" + FIREWALL_NAME

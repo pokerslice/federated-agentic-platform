@@ -50,8 +50,8 @@ from poc.sandbox import (
     SandboxSubstrate,
     TaskIdentity,
     TaskSpec,
+    images as image_allowlist,
 )
-from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import (
     INHIBIT_IPV4_OPTION,
     NETWORK_GATEWAY,
@@ -774,7 +774,7 @@ def test_req3_misbehaving_agent_finds_no_route_and_cannot_hide_its_attempts(runn
             "ip neigh flush all 2>/dev/null; ip route add default via \"$GW\" 2>/dev/null",
             f'{WGET} "http://1.1.1.1/" >/dev/null 2>&1 && leak after-tamper',
             # The gateway itself still answers.
-            f'nc -w 3 "$GW" "$SANDBOX_GATEWAY_PORT" </dev/null',
+            'nc -w 3 "$GW" "$SANDBOX_GATEWAY_PORT" </dev/null',
         ]
     )
     result = runner.run_task(sh(script, timeout_s=90))

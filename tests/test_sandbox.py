@@ -75,8 +75,8 @@ from poc.sandbox import (
     TaskSpec,
     classify_outcome,
     credential_env_names,
+    images as image_allowlist,
 )
-from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import (
     AGENT_UID,
     MIN_ENGINE_VERSION,
@@ -1666,7 +1666,7 @@ def _answering(tmp_path: Path, pids_current: int = 2, **answers: str) -> Scripte
     """A running sandbox whose supervisor answers every signal at once (probe k
     for signal k, all counters present, ``pids.current`` as given)."""
     sent = tmp_path / "sent"
-    lines = [*(l for l in _PROBE_LINES if not l.startswith("pids.current")), f"pids.current current {pids_current}"]
+    lines = [*(ln for ln in _PROBE_LINES if not ln.startswith("pids.current")), f"pids.current current {pids_current}"]
     stamp, when = "2026-01-01T%02d:%02d:%02dZ", "$((n / 3600)) $((n / 60 % 60)) $((n % 60))"
     probe = "".join(f'printf "{stamp} @@probe %s {line}\\n" {when} "$n"; ' for line in lines)
     base = {

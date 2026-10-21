@@ -56,9 +56,9 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import IO, Any, Protocol
 

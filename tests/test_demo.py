@@ -48,8 +48,7 @@ from typing import Any
 
 import pytest
 
-from poc.agent import demo as demo_mod
-from poc.agent import plan, stub
+from poc.agent import demo as demo_mod, plan, stub
 from poc.agent.demo import (
     AGENT_FILES,
     BUILD_FILES,
@@ -78,11 +77,11 @@ from poc.agent.demo import (
     gateway_user,
     image_refs,
     mount_source,
-    parse_sockets,
-    run_demo,
     parse_forwarding,
     parse_process_listing,
+    parse_sockets,
     require_terminator,
+    run_demo,
     split_tables,
     stale_resources,
     sweep_stale,
@@ -92,7 +91,6 @@ from poc.evidence import (
     WRITER_RUNNER,
     EvidenceRecord,
     EvidenceWriter,
-    SourcedRecord,
     read_merged_chain,
     read_records,
     reconcile_file,
@@ -107,8 +105,7 @@ from poc.gateway import (
     load_catalogue,
     qualified_name,
 )
-from poc.gateway.demo_server import LIVE_METADATA_MARKER
-from poc.gateway.demo_server import UNREGISTERED_TOOL as SERVED_BUT_UNREGISTERED
+from poc.gateway.demo_server import LIVE_METADATA_MARKER, UNREGISTERED_TOOL as SERVED_BUT_UNREGISTERED
 from poc.sandbox import (
     DEFAULT_ACTOR,
     EGRESS_NO_ROUTE,
@@ -123,8 +120,8 @@ from poc.sandbox import (
     SandboxSubstrate,
     TaskIdentity,
     TaskSpec,
+    images as image_allowlist,
 )
-from poc.sandbox import images as image_allowlist
 from poc.sandbox.docker import NETWORK_LABEL, SANDBOX_LABEL, TASK_ID_LABEL, network_name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

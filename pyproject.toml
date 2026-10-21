@@ -22,6 +22,24 @@ test = [
     "pytest>=8",
     "packaging>=24",  # tests/test_gateway.py parses the lockfile and pyproject requirements with it
 ]
+# Exact pin, outside requirements-lock.txt: that lock covers `dependencies` and the
+# `test` group only (tests/test_gateway.py holds it to exactly that set).
+lint = [
+    "ruff==0.16.10",
+]
+
+[tool.ruff]
+# The code's existing width; only the import sorter's wrapping uses it (E501 is not selected).
+line-length = 120
+
+[tool.ruff.lint]
+# ruff's long-standing default set (E4, E7, E9, F) plus import sorting, spelled out:
+# the pinned ruff's implicit default is several hundred rules wider.
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+# Keep `NAME as ALIAS` inside its parenthesised `from` import instead of splitting it out.
+combine-as-imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

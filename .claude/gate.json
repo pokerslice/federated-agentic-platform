@@ -36,6 +36,7 @@
   ],
   "verify_allowlist": [
     "pytest",
-    "pytest -q"
+    "pytest -q",
+    "ruff check poc tests"
   ]
 }
