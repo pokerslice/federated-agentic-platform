@@ -1,0 +1,84 @@
+[
+  {
+    "name": "Check out",
+    "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "with": {
+      "persist-credentials": "false"
+    }
+  },
+  {
+    "name": "Check every workflow with the pinned actionlint",
+    "env": {
+      "ACTIONLINT_VERSION": "1.7.12",
+      "ACTIONLINT_SHA256": "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+    },
+    "run": [
+      "mkdir -p \"$RUNNER_TEMP/actionlint\"",
+      "curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \\",
+      "  --output \"$RUNNER_TEMP/actionlint.tar.gz\" \\",
+      "  \"https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz\"",
+      "echo \"${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz\" | sha256sum --check --strict",
+      "tar -xzf \"$RUNNER_TEMP/actionlint.tar.gz\" -C \"$RUNNER_TEMP/actionlint\" actionlint",
+      "\"$RUNNER_TEMP/actionlint/actionlint\" -version",
+      "\"$RUNNER_TEMP/actionlint/actionlint\" -shellcheck= -pyflakes="
+    ]
+  },
+  {
+    "name": "Set up Python",
+    "uses": "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
+    "with": {
+      "python-version": "3.12"
+    }
+  },
+  {
+    "name": "Install the locked test environment",
+    "run": [
+      "python -m pip install --require-hashes --only-binary=:all: -r requirements-lock.txt"
+    ]
+  },
+  {
+    "name": "Install the pinned linter",
+    "run": [
+      "python -m pip install --only-binary=:all: ruff==0.16.10"
+    ]
+  },
+  {
+    "name": "Install the pinned Bicep CLI",
+    "env": {
+      "BICEP_VERSION": "0.38.5",
+      "BICEP_SHA256": "7853e83d533d93afc67d8ccec87b982edbd334137616ade14b994c6b774bde24"
+    },
+    "run": [
+      "mkdir -p \"$RUNNER_TEMP/bin\"",
+      "curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \\",
+      "  --output \"$RUNNER_TEMP/bin/bicep\" \\",
+      "  \"https://github.com/Azure/bicep/releases/download/v${BICEP_VERSION}/bicep-linux-x64\"",
+      "echo \"${BICEP_SHA256}  $RUNNER_TEMP/bin/bicep\" | sha256sum --check --strict",
+      "chmod 0755 \"$RUNNER_TEMP/bin/bicep\"",
+      "echo \"$RUNNER_TEMP/bin\" >> \"$GITHUB_PATH\"",
+      "\"$RUNNER_TEMP/bin/bicep\" --version"
+    ]
+  },
+  {
+    "name": "Show the Docker daemon",
+    "run": [
+      "docker info --format 'Docker {{.ServerVersion}} on {{.OperatingSystem}}'"
+    ]
+  },
+  {
+    "name": "Lint",
+    "run": "ruff check poc tests"
+  },
+  {
+    "name": "Test",
+    "env": {
+      "LF_POC_APPLY_CI_SKIPS": "1",
+      "LF_POC_CI_SENTINEL": "/tmp/lf-poc-ci-sentinel.json"
+    },
+    "run": [
+      "rm -f \"$LF_POC_CI_SENTINEL\"",
+      "python -m pytest -q -rs",
+      "python tests/conftest.py --check-sentinel \"$LF_POC_CI_SENTINEL\""
+    ]
+  }
+]

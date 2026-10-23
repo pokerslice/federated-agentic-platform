@@ -1,0 +1,111 @@
+# The quality gate (WI#38): the one required check on main (.github/rulesets/protect-main.json) once
+# WI#38's outward steps apply that ruleset. It runs the whole bar: every workflow parsed and checked by
+# actionlint, ruff, then the full pytest suite, Docker-backed and infra suites included. The only skips
+# allowed are the reviewed entries in tests/ci_skip_allowlist.json. tests/conftest.py refuses a CI run
+# whose invocation differs from the Test step's, fails the session on what it can detect (an unlisted
+# skip, an xfail, a reported deselection, a narrowing option, an extra conftest.py, a test file that
+# contributed nothing, a truncated session), and writes a sentinel at a clean end that the Test step
+# checks, so an early exit fails the job too.
+#
+# No credential beyond the read-only job GITHUB_TOKEN: contents read only, the checkout does not keep
+# it, no secret is referenced, no OIDC token is requested, no expression appears anywhere, and
+# pull_request_target is never used. Every action is pinned by commit sha. The test environment
+# installs from the hash-pinned lock; actionlint and the Bicep CLI are pinned by version and sha256.
+# The linter is pinned by version only, binary wheels only, until WI#37 hash-pins it.
+# tests/test_repo_hosting.py holds this file to exactly this document and every workflow to an
+# allow-listed shape.
+name: quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Lets the operator prove a change to this file on its own branch before it gates anything.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  quality:
+    name: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A real YAML parser and the workflow schema over every file in .github/workflows, so a file
+      # GitHub would reject fails here rather than never reporting the check. The sha256 is the
+      # release's published digest, re-checked on download. shellcheck and pyflakes integration is
+      # off: the runner's copies are unpinned, and the gate must not move with the image.
+      - name: Check every workflow with the pinned actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint" -version
+          "$RUNNER_TEMP/actionlint/actionlint" -shellcheck= -pyflakes=
+
+      - name: Set up Python
+        uses: "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97" # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the locked test environment
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-lock.txt
+
+      # pyproject.toml's exact lint pin, binary wheels only. Not hash-pinned yet: follow-up WI#37.
+      - name: Install the pinned linter
+        run: |
+          python -m pip install --only-binary=:all: ruff==0.16.10
+
+      # tests/test_infra.py compiles every template with the standalone Bicep CLI and pins its
+      # version (test_bicep_cli_is_the_pinned_version), so the runner gets exactly that release.
+      # The sha256 is GitHub's recorded digest for the release asset, re-checked on download.
+      - name: Install the pinned Bicep CLI
+        env:
+          BICEP_VERSION: 0.38.5
+          BICEP_SHA256: 7853e83d533d93afc67d8ccec87b982edbd334137616ade14b994c6b774bde24
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/bin/bicep" \
+            "https://github.com/Azure/bicep/releases/download/v${BICEP_VERSION}/bicep-linux-x64"
+          echo "${BICEP_SHA256}  $RUNNER_TEMP/bin/bicep" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/bin/bicep"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bicep" --version
+
+      # The docker-marked suites need a live daemon; they fail rather than skip without one.
+      - name: Show the Docker daemon
+        run: |
+          docker info --format 'Docker {{.ServerVersion}} on {{.OperatingSystem}}'
+
+      - name: Lint
+        run: ruff check poc tests
+
+      # The exact invocation tests/conftest.py accepts in CI mode. The session writes the sentinel only
+      # at a clean end; the check after it fails unless every collected test passed or is an
+      # allowlisted skip.
+      - name: Test
+        env:
+          LF_POC_APPLY_CI_SKIPS: "1"
+          LF_POC_CI_SENTINEL: "/tmp/lf-poc-ci-sentinel.json"
+        run: |
+          rm -f "$LF_POC_CI_SENTINEL"
+          python -m pytest -q -rs
+          python tests/conftest.py --check-sentinel "$LF_POC_CI_SENTINEL"

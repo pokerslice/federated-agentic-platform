@@ -1,0 +1,13 @@
+{
+  "//": "The only tests the quality workflow may skip (WI#38), pinned to exactly these two in tests/test_repo_hosting.py (CI_SKIPS). Applied only when LF_POC_APPLY_CI_SKIPS=1 (set by .github/workflows/quality.yml); any other skip fails the session (tests/conftest.py). Each entry needs what the GitHub runner never holds: an Azure credential (an azure-marked test) or the operator's harness (a test taking the forge_harness fixture). Each entry is reviewed: add one only under tracked work, with the reason it cannot run in CI.",
+  "skips": [
+    {
+      "nodeid": "tests/test_infra.py::test_subscription_what_if_validates_without_creating_anything",
+      "reason": "needs a live `az login` session on the PoC subscription (read-only what-if); CI holds no Azure credential by design. The same what-if contract runs offline in CI via the synthetic what-if tests."
+    },
+    {
+      "nodeid": "tests/test_repo_hosting.py::test_the_harness_loader_resolves_the_github_repo",
+      "reason": "runs the operator's harness forge loader and port (~/.claude/forge), which the GitHub runner does not have; locally it fails, never skips, without them. The CI-safe forge.env content checks in the same file run everywhere."
+    }
+  ]
+}
