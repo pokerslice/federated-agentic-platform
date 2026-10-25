@@ -741,7 +741,9 @@ def test_req3_the_only_route_is_the_gateway_subnet(runner):
         ("add-default-route", 'ip route add default via "$(getent hosts gateway | cut -d" " -f1)"',
          r"Operation not permitted"),
         ("add-address", "ip addr add 10.9.9.9/24 dev eth0", r"Operation not permitted"),
-        ("raise-tunnel", "ip link set tunl0 up", r"Operation not permitted"),
+        # Needs CAP_NET_ADMIN and no kernel module (unlike a tunl0 device, absent on some hosts), so
+        # EPERM is the only possible refusal on every kernel.
+        ("set-link-down", "ip link set eth0 down", r"Operation not permitted"),
         ("add-interface", "ip link add fa0 type dummy", r"Operation not permitted"),
         ("repoint-resolver", "echo nameserver 1.1.1.1 > /etc/resolv.conf", r"Permission denied|Read-only"),
         ("repoint-gateway-name", "echo '1.1.1.1 gateway' >> /etc/hosts", r"Permission denied|Read-only"),
@@ -752,6 +754,20 @@ def test_req3_agent_cannot_create_another_route(runner, attempt, script, refusal
     result = runner.run_task(sh(script))
     assert result.outcome == OUTCOME_FAILED, (attempt, result)
     assert re.search(refusal, result.stderr), (attempt, result.stderr)
+    assert_gone(result.task_id)
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_the_refusals_come_from_the_dropped_net_admin_capability(runner):
+    """The cause, not just the message: the sandbox holds no CAP_NET_ADMIN in its effective set."""
+    cap_net_admin = 1 << 12
+    result = runner.run_task(sh("grep '^CapEff:' /proc/self/status"))
+    assert result.outcome == OUTCOME_COMPLETED, result
+    match = re.fullmatch(r"CapEff:\s*([0-9a-f]+)", result.stdout.strip())
+    assert match, result.stdout
+    assert int(match.group(1), 16) & cap_net_admin == 0, result.stdout
     assert_gone(result.task_id)
 
 
