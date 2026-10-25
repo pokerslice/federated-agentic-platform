@@ -261,7 +261,12 @@ def test_req3_run_args_attach_only_the_task_gateway_network():
     identity = TaskIdentity.issue()
     binding = GatewayBinding("gateway", "172.30.0.1", GATEWAY_PORT)
     argv = build_run_args(identity, Limits(), IMAGE_ID, network_name(identity.task_id), binding)
-    flags = argv[: argv.index(IMAGE_ID)]
+    # Normalise once: "--flag=value" becomes "--flag", "value", so every check below sees both spellings.
+    flags = [
+        part
+        for token in argv[: argv.index(IMAGE_ID)]
+        for part in (token.split("=", 1) if token.startswith("--") else [token])
+    ]
     pairs = list(zip(flags, flags[1:]))
     assert [v for k, v in pairs if k == "--network"] == [network_name(identity.task_id)]
     assert ("--add-host", "gateway:172.30.0.1") in pairs
@@ -269,10 +274,7 @@ def test_req3_run_args_attach_only_the_task_gateway_network():
     assert ("--env", f"SANDBOX_GATEWAY_PORT={GATEWAY_PORT}") in pairs
     # Isolation from WI#7 is unchanged; nothing grants network privilege.
     assert ("--cap-drop", "ALL") in pairs
-    # Both the "--flag value" and the "--flag=value" spellings are refused.
-    assert {"--cap-add", "--privileged", "--dns", "--sysctl", "--network-alias"}.isdisjoint(
-        f.split("=", 1)[0] for f in flags
-    )
+    assert {"--cap-add", "--privileged", "--dns", "--sysctl", "--network-alias"}.isdisjoint(flags)
     # No credential or proxy material reaches the sandbox.
     envs = [v for k, v in pairs if k == "--env"]
     assert all(not re.match(r"(?i)(.*_proxy|.*token|.*secret|.*password|.*key)=", e) for e in envs)
@@ -748,7 +750,7 @@ def test_req3_the_only_route_is_the_gateway_subnet(runner):
         # EPERM is the only possible refusal on every kernel. A network-administration attempt, not a route.
         ("set-link-down", "ip link set eth0 down", r"Operation not permitted"),
         # A tunnel-typed link: the rtnetlink capability check refuses it before any module is requested.
-        ("add-tunnel", "ip link add fa1 type ipip remote 1.2.3.4", r"Operation not permitted"),
+        ("add-tunnel", "ip link add fa1 type ipip", r"Operation not permitted"),
         ("add-interface", "ip link add fa0 type dummy", r"Operation not permitted"),
         ("repoint-resolver", "echo nameserver 1.1.1.1 > /etc/resolv.conf", r"Permission denied|Read-only"),
         ("repoint-gateway-name", "echo '1.1.1.1 gateway' >> /etc/hosts", r"Permission denied|Read-only"),
@@ -790,28 +792,38 @@ def test_req3_net_admin_is_refused_because_no_capability_set_holds_it(runner):
     no-new-privileges set so nothing can raise them. The refusal and the capability state come from
     the same task, so the refusal is shown to occur with the capability absent.
     """
-    script = "ip link set eth0 down 2>&1; echo @@rc=$?; " + CAP_PROBE
+    script = (
+        'ip route add default via "$(getent hosts gateway | cut -d" " -f1)" 2>&1; echo @@rc=$?; '
+        "ip addr add 10.9.9.9/24 dev eth0 2>&1; echo @@rc=$?; "
+        "ip link set eth0 down 2>&1; echo @@rc=$?; " + CAP_PROBE
+    )
     result = runner.run_task(sh(script))
     assert result.outcome == OUTCOME_COMPLETED, result
-    attempt, probe = result.stdout.split("@@rc=")
-    assert re.search(r"Operation not permitted", attempt), result.stdout
-    assert not probe.startswith("0"), result.stdout  # the attempt failed
-    state = _cap_state(probe.split("\n", 1)[1])
+    # Output and exit code of each attempt, then the capability probe: [out, rc, out, rc, out, rc, probe].
+    parts = re.split(r"@@rc=(\d+)\n", result.stdout)
+    assert len(parts) == 7, result.stdout
+    outputs, codes, probe = parts[0:6:2], parts[1:6:2], parts[6]
+    assert all(re.search(r"Operation not permitted", out) for out in outputs), result.stdout
+    assert all(rc != "0" for rc in codes), result.stdout  # every attempt failed
+    state = _cap_state(probe)
     assert {name: state[name] for name in CAP_SETS} == dict.fromkeys(CAP_SETS, 0), state
     assert state["NoNewPrivs"] == 1, state
     assert_gone(result.task_id)
 
 
-# @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
-def test_req3_the_gateway_network_sandbox_is_started_without_added_capabilities(admitted):
-    """What Docker holds for the sandbox: every capability dropped, none added, never privileged."""
+def test_req3_the_sandbox_is_attached_only_to_its_gateway_network_without_added_capabilities(admitted):
+    """What Docker holds for the sandbox: only the task's gateway network, every capability dropped,
+    none added, never privileged. A sandbox that could add a route or interface of its own would
+    need a privilege or a second network; neither is present."""
     handle = admitted(sh("true"))
     host_config = docker_inspect("container", handle.ref)["HostConfig"]
+    assert host_config["NetworkMode"] == network_name(handle.task_id), host_config["NetworkMode"]
     assert host_config["CapDrop"] == ["ALL"], host_config["CapDrop"]
     assert not host_config["CapAdd"], host_config["CapAdd"]
     assert host_config["Privileged"] is False
-    assert "no-new-privileges" in " ".join(host_config["SecurityOpt"] or [])
+    assert host_config["SecurityOpt"] == ["no-new-privileges"], host_config["SecurityOpt"]
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
