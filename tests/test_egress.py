@@ -269,7 +269,10 @@ def test_req3_run_args_attach_only_the_task_gateway_network():
     assert ("--env", f"SANDBOX_GATEWAY_PORT={GATEWAY_PORT}") in pairs
     # Isolation from WI#7 is unchanged; nothing grants network privilege.
     assert ("--cap-drop", "ALL") in pairs
-    assert {"--cap-add", "--privileged", "--dns", "--sysctl", "--network-alias"}.isdisjoint(flags)
+    # Both the "--flag value" and the "--flag=value" spellings are refused.
+    assert {"--cap-add", "--privileged", "--dns", "--sysctl", "--network-alias"}.isdisjoint(
+        f.split("=", 1)[0] for f in flags
+    )
     # No credential or proxy material reaches the sandbox.
     envs = [v for k, v in pairs if k == "--env"]
     assert all(not re.match(r"(?i)(.*_proxy|.*token|.*secret|.*password|.*key)=", e) for e in envs)
@@ -742,8 +745,10 @@ def test_req3_the_only_route_is_the_gateway_subnet(runner):
          r"Operation not permitted"),
         ("add-address", "ip addr add 10.9.9.9/24 dev eth0", r"Operation not permitted"),
         # Needs CAP_NET_ADMIN and no kernel module (unlike a tunl0 device, absent on some hosts), so
-        # EPERM is the only possible refusal on every kernel.
+        # EPERM is the only possible refusal on every kernel. A network-administration attempt, not a route.
         ("set-link-down", "ip link set eth0 down", r"Operation not permitted"),
+        # A tunnel-typed link: the rtnetlink capability check refuses it before any module is requested.
+        ("add-tunnel", "ip link add fa1 type ipip remote 1.2.3.4", r"Operation not permitted"),
         ("add-interface", "ip link add fa0 type dummy", r"Operation not permitted"),
         ("repoint-resolver", "echo nameserver 1.1.1.1 > /etc/resolv.conf", r"Permission denied|Read-only"),
         ("repoint-gateway-name", "echo '1.1.1.1 gateway' >> /etc/hosts", r"Permission denied|Read-only"),
@@ -757,18 +762,56 @@ def test_req3_agent_cannot_create_another_route(runner, attempt, script, refusal
     assert_gone(result.task_id)
 
 
+CAP_SETS = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+CAP_PROBE = "grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):' /proc/$$/status"
+
+
+def _cap_state(status: str) -> dict[str, int]:
+    """Parse ``Cap*``/``NoNewPrivs`` lines; anything unexpected fails the parse."""
+    lines = status.strip().splitlines()
+    parsed = {}
+    for line in lines:
+        match = re.fullmatch(r"(Cap(?:Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs):\s*([0-9a-f]+)", line)
+        assert match, status
+        parsed[match.group(1)] = int(match.group(2), 16 if match.group(1).startswith("Cap") else 10)
+    assert set(parsed) == {*CAP_SETS, "NoNewPrivs"} and len(lines) == 6, status
+    return parsed
+
+
 # @verifies REQ-2 R-SANDBOX-LIMITS
 # @verifies REQ-3 R-EGRESS-GATEWAY
 @pytest.mark.docker
-def test_req3_the_refusals_come_from_the_dropped_net_admin_capability(runner):
-    """The cause, not just the message: the sandbox holds no CAP_NET_ADMIN in its effective set."""
-    cap_net_admin = 1 << 12
-    result = runner.run_task(sh("grep '^CapEff:' /proc/self/status"))
+def test_req3_net_admin_is_refused_because_no_capability_set_holds_it(runner):
+    """One agent shell attempts a network-administration operation and reads its own capabilities.
+
+    ``CapEff`` alone is 0 for any non-root agent, even if the sandbox were granted NET_ADMIN, so it
+    cannot show that the capability was dropped. The bounding set is what ``--cap-drop ALL`` controls
+    (a granted NET_ADMIN shows up there as bit 12), so all five sets must be empty, with
+    no-new-privileges set so nothing can raise them. The refusal and the capability state come from
+    the same task, so the refusal is shown to occur with the capability absent.
+    """
+    script = "ip link set eth0 down 2>&1; echo @@rc=$?; " + CAP_PROBE
+    result = runner.run_task(sh(script))
     assert result.outcome == OUTCOME_COMPLETED, result
-    match = re.fullmatch(r"CapEff:\s*([0-9a-f]+)", result.stdout.strip())
-    assert match, result.stdout
-    assert int(match.group(1), 16) & cap_net_admin == 0, result.stdout
+    attempt, probe = result.stdout.split("@@rc=")
+    assert re.search(r"Operation not permitted", attempt), result.stdout
+    assert not probe.startswith("0"), result.stdout  # the attempt failed
+    state = _cap_state(probe.split("\n", 1)[1])
+    assert {name: state[name] for name in CAP_SETS} == dict.fromkeys(CAP_SETS, 0), state
+    assert state["NoNewPrivs"] == 1, state
     assert_gone(result.task_id)
+
+
+# @verifies REQ-2 R-SANDBOX-LIMITS
+@pytest.mark.docker
+def test_req3_the_gateway_network_sandbox_is_started_without_added_capabilities(admitted):
+    """What Docker holds for the sandbox: every capability dropped, none added, never privileged."""
+    handle = admitted(sh("true"))
+    host_config = docker_inspect("container", handle.ref)["HostConfig"]
+    assert host_config["CapDrop"] == ["ALL"], host_config["CapDrop"]
+    assert not host_config["CapAdd"], host_config["CapAdd"]
+    assert host_config["Privileged"] is False
+    assert "no-new-privileges" in " ".join(host_config["SecurityOpt"] or [])
 
 
 # @verifies REQ-3 R-EGRESS-GATEWAY
