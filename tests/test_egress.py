@@ -256,6 +256,8 @@ def test_req3_run_args_gateway_binding_must_match_network():
         build_run_args(identity, Limits(), IMAGE_ID, network_name(identity.task_id), None)
 
 
+# DEFERRED: WI#45 (round-3 residuals: allow-list run-args flag names instead of blacklisting spellings,
+# attached-network set in the HostConfig test, capability-test docstring).
 # @verifies REQ-3 R-EGRESS-GATEWAY
 def test_req3_run_args_attach_only_the_task_gateway_network():
     identity = TaskIdentity.issue()
