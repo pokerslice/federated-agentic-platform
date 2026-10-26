@@ -1964,6 +1964,39 @@ def test_wi42_a_gateway_stop_failure_survives_a_signal_that_lands_in_it(tmp_path
     assert [str(e) for e in term.replaced] == ["processes survived stop: ['42']"]
 
 
+def test_wi42_what_the_gateway_stop_found_survives_a_signal_taken_before_the_stop_begins(tmp_path, monkeypatch):
+    """The sandbox run is over, the first SIGTERM is taken at the entry of the gateway's stop: nothing was kept yet."""
+    term = _fresh_termination()
+    monkeypatch.setattr(demo_mod, "_TERMINATION", term)
+    log = tmp_path / "runner.jsonl"
+    gateway = _GatewayAtRest(tmp_path)
+    monkeypatch.setattr(gateway, "exposed", lambda: set(gateway.expected) | {("tcp", "0.0.0.0", 4444)})
+    monkeypatch.setattr(gateway, "kill_all", lambda: None)
+    monkeypatch.setattr(gateway, "wipe_tmp", lambda: None)
+    calls: list[str] = []
+    monkeypatch.setattr(gateway, "serve", lambda task_id: _serve_in_the_model(gateway, task_id, _ServingClient()))
+    real_stop, entered = gateway.stop, []
+
+    def stop_taken_at_its_entry(task_id):
+        if not entered:  # the first call, from run(): the signal is taken before the shield is entered
+            entered.append(task_id)
+            raise demo_mod.Terminated(128 + signal.SIGTERM)
+        return real_stop(task_id)
+
+    monkeypatch.setattr(gateway, "stop", stop_taken_at_its_entry)
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls), gateway, EvidenceWriter(log))
+    with pytest.raises(demo_mod.Terminated):
+        _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    tid = calls[0].split()[1]
+    assert entered == [tid] and not gateway._serving  # the gateway is stopped, and the sandbox torn down
+    chain = [r for r in read_records(log) if r.task_id == tid]
+    assert [(r.target, r.reason) for r in chain if r.event == "egress_attempt"] == [
+        ("gateway:tcp/0.0.0.0:4444", GATEWAY_EXPOSED_SOCKET)
+    ]
+    assert chain[-1].detail["status"] == "error"
+    assert reconcile_file(log, expected_task_ids=[tid]) == []
+
+
 def test_wi42_main_reports_143_for_a_signal_that_lands_after_the_work(tmp_path, monkeypatch):
     """The late landing point: the work is done, nothing is interruptible, the status is still 143."""
 
@@ -2004,7 +2037,27 @@ def test_wi42_main_tells_the_operator_what_the_signal_replaced(tmp_path, monkeyp
 
     monkeypatch.setattr(demo_mod, "run_demo", run_with_a_failing_cleanup)
     assert demo_mod.main(["--evidence-dir", str(tmp_path)]) == 128 + signal.SIGTERM
-    assert "error: sandbox fa-sbx-x still present after teardown" in capsys.readouterr().err
+    assert capsys.readouterr().err.count("error: sandbox fa-sbx-x still present after teardown") == 1  # once, not twice
+
+
+def test_wi42_main_tells_the_operator_the_errors_being_handled_where_the_signal_was_taken(tmp_path, monkeypatch, capsys):
+    """A signal taken outside any shield replaces nothing a shield could keep: the error rides on __context__."""
+
+    def run_signalled_while_handling_errors(*a, **k):
+        with demo_mod._TERMINATION.interruptible():
+            try:
+                raise DemoError("gateway fa-gw-x is not locked down: root filesystem is writable")
+            except DemoError:
+                try:
+                    raise SandboxError("sandbox network fa-net-x rejected")
+                except SandboxError:
+                    os.kill(os.getpid(), signal.SIGTERM)  # taken in the handler of both
+
+    monkeypatch.setattr(demo_mod, "run_demo", run_signalled_while_handling_errors)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path)]) == 128 + signal.SIGTERM
+    err = capsys.readouterr().err
+    assert err.count("error: sandbox network fa-net-x rejected") == 1
+    assert err.count("error: gateway fa-gw-x is not locked down: root filesystem is writable") == 1
 
 
 @pytest.mark.parametrize(
