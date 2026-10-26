@@ -35,7 +35,9 @@ detection, not enforcement; see ``exposed_sockets``.
 
 Host side: standard library plus ``poc.sandbox``/``poc.evidence`` only, so any
 Python 3.12+ runs it. The images (``poc/agent/Dockerfile``) are built on first
-use and tagged with a digest of exactly the files they are built from.
+use and tagged with a digest of exactly the files they are built from. The
+build is reproducible (``build_command``), so the agent image's id is the one
+``catalogue/images.json`` approves for the engine's platform.
 """
 
 from __future__ import annotations
@@ -130,6 +132,10 @@ BUILD_FILES = (DOCKERFILE, "poc/agent/Dockerfile.dockerignore", "poc/agent/requi
 AGENT_IMAGE = "fa-poc-agent"
 GATEWAY_IMAGE = "fa-poc-gateway"
 IMAGE_LABEL = "fa.demo-image"
+# Every timestamp in the images (file mtimes, image config, history) is this
+# fixed unix time, so a rebuild of the same inputs gives the same image id
+# (WI#43). Changing it changes every approved agent image id.
+SOURCE_DATE_EPOCH = 0
 
 GATEWAY_LABEL = "fa.gateway"
 GATEWAY_DEADLINE_LABEL = "fa.gateway.deadline"  # unix time after which the container and its network are stale
@@ -363,22 +369,67 @@ def image_refs(root: Path = REPO_ROOT) -> dict[str, str]:
     return {"agent": f"{AGENT_IMAGE}:{tag}", "gateway": f"{GATEWAY_IMAGE}:{tag}"}
 
 
+def build_command(
+    target: str, ref: str, root: Path = REPO_ROOT, platform: str | None = None, no_cache: bool = False
+) -> list[str]:
+    """``docker`` argv that builds one image target (pure; WI#43).
+
+    The one build command for every host: the operator's, the CI runner's, and
+    the derivation of the approved agent image ids (``derive_agent_image_id``).
+    The fixed SOURCE_DATE_EPOCH, the Dockerfile's staging and the attestations
+    left off make the image id a function of the build inputs and the platform
+    (poc/agent/Dockerfile; docs/poc-design.md, "Image allowlist"). ``platform``
+    None builds for the engine's own platform.
+    """
+    argv = [
+        "build", "--file", str(root / DOCKERFILE), "--target", target, "--tag", ref,
+        "--label", f"{IMAGE_LABEL}={target}",
+        "--build-arg", f"SOURCE_DATE_EPOCH={SOURCE_DATE_EPOCH}",
+        "--provenance=false", "--sbom=false",
+    ]
+    if platform is not None:
+        argv += ["--platform", platform]
+    if no_cache:
+        argv.append("--no-cache")
+    return [*argv, str(root)]
+
+
+def build_image(
+    target: str, ref: str, docker_bin: str = "docker", root: Path = REPO_ROOT,
+    platform: str | None = None, no_cache: bool = False,
+) -> str:
+    """Build one image target as ``ref``; returns its image id."""
+    # BuildKit honours Dockerfile.dockerignore. No git details of the checkout
+    # (BUILDX_GIT_LABELS would put them in the image's labels, so in its id).
+    env = {k: v for k, v in os.environ.items() if k != "BUILDX_GIT_LABELS"}
+    env.update(DOCKER_BUILDKIT="1", BUILDX_GIT_INFO="0")
+    _docker(docker_bin, *build_command(target, ref, root, platform, no_cache), timeout=BUILD_TIMEOUT_S, env=env)
+    return _docker(docker_bin, "image", "inspect", "--format", "{{.Id}}", ref).stdout.strip()
+
+
+def derive_agent_image_id(platform: str, docker_bin: str = "docker", root: Path = REPO_ROOT) -> str:
+    """Build the agent image for ``platform`` from scratch (no build cache); returns its id.
+
+    How a catalogue/images.json entry for the agent image is derived for review,
+    on the operator's host, never read from a CI run. The image is tagged
+    ``fa-poc-agent:<build digest>-<platform>``, apart from the tag the demo uses,
+    so a foreign-platform build never stands in for the demo's own image.
+    """
+    ref = f"{AGENT_IMAGE}:{build_digest(root)}-{platform.replace('/', '-')}"
+    return build_image("agent", ref, docker_bin, root, platform=platform, no_cache=True)
+
+
 def ensure_images(
     docker_bin: str = "docker", root: Path = REPO_ROOT, say: Callable[[str], None] = print
 ) -> DemoImages:
     """Build the agent and gateway images unless this exact code is already built."""
     refs = image_refs(root)
     built = []
-    env = {**os.environ, "DOCKER_BUILDKIT": "1"}  # BuildKit honours Dockerfile.dockerignore
     for target, ref in refs.items():
         if _docker(docker_bin, "image", "inspect", ref, check=False).returncode == 0:
             continue
         say(f"building image {ref} ...")
-        _docker(
-            docker_bin, "build", "--file", str(root / DOCKERFILE), "--target", target, "--tag", ref,
-            "--label", f"{IMAGE_LABEL}={target}", str(root),
-            timeout=BUILD_TIMEOUT_S, env=env,
-        )
+        build_image(target, ref, docker_bin, root)
         built.append(ref)
     agent_id = _docker(docker_bin, "image", "inspect", "--format", "{{.Id}}", refs["agent"]).stdout.strip()
     return DemoImages(agent=refs["agent"], gateway=refs["gateway"], built=tuple(built), agent_id=agent_id)
