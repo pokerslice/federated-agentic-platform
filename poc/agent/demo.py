@@ -1310,6 +1310,13 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         if not callable(findings):
             return observed
         try:
+            # A signal taken between ``inner.run`` and ``run``'s own stop leaves the
+            # gateway unstopped, so nothing is kept yet. Stop it here (shielded; a
+            # no-op once stopped) so its findings are in the chain.
+            self.gateway.stop(handle.task_id)
+        except Exception:  # its failure is kept in ``stop_findings``, read next
+            pass
+        try:
             unexpected, failed = findings(handle.task_id)
             extra = ([self._stop_failed_attempt()] if failed is not None else []) + self._exposed_attempts(unexpected)
         except Exception:  # an observation must never mask the run's own error
@@ -1401,7 +1408,8 @@ def run_demo(
     cleanup_errors: list[str] = []
     try:
         # The only region a SIGTERM may abort. Every cleanup below is outside it
-        # (this except clause) or shielded, so a signal can never cut one short.
+        # (this except clause) or shielded; the one instant a signal can still cut a
+        # cleanup short is the entry of a shield, which the abort sweep covers.
         with _TERMINATION.interruptible():
             images = ensure_images(docker_bin, root, say)
             try:
@@ -1564,16 +1572,18 @@ def _print_aborted(terminated: Terminated) -> None:
     superseded -- a sandbox that may remain, a gateway that could not be stopped --
     would otherwise vanish without a trace.
     """
-    seen: set[int] = set()
-    for exc in [*_TERMINATION.replaced, terminated]:
-        if id(exc) in seen or (exc is terminated and not getattr(exc, "__notes__", ())):
-            continue
-        seen.add(id(exc))
-        if exc is terminated:
-            for note in exc.__notes__:
-                print(f"error: {note}", file=sys.stderr)
-        else:
-            _print_errors(exc)
+    to_print: dict[int, BaseException] = {id(exc): exc for exc in _TERMINATION.replaced}
+    # Also the errors being handled where the signal was taken (``__context__``): a
+    # signal that is not taken at the end of a shield leaves them only there. The
+    # walk stops at another signal or at an error that is already to be printed.
+    context = terminated.__context__
+    while context is not None and not isinstance(context, Terminated) and id(context) not in to_print:
+        to_print[id(context)] = context
+        context = context.__context__
+    for exc in to_print.values():
+        _print_errors(exc)
+    for note in getattr(terminated, "__notes__", ()):
+        print(f"error: {note}", file=sys.stderr)
 
 
 def _run(args: argparse.Namespace) -> int:

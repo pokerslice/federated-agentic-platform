@@ -190,8 +190,9 @@ both: the run was not observed to its end. When the substrate reports what it
 observed until the error (`observed_egress`; `DockerSubstrate` does), the attempts are
 recorded, `last_probe_seq` is filled in and any limit already found exceeded is listed
 in `limits_exceeded`; otherwise `last_probe_seq` is `null`. The demo's
-`GatewayBoundSubstrate` does not pass `observed_egress` through yet (board item #31), so
-its `error` outcomes carry the marker with `last_probe_seq: null` and no attempts.
+`GatewayBoundSubstrate` passes `observed_egress` through to the sandbox substrate, so its
+`error` outcomes carry the sandbox's observations, and also what the gateway's stop found
+(an unexpected socket, a failure to stop).
 
 **Limits** (`Limits`): `cpus` (rate cap: throttles, does not kill) ·
 `memory_mb` (swap disabled; breach = OOM kill) · `pids` (whole sandbox, including
@@ -737,20 +738,24 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   - *Where it may interrupt.* The first SIGTERM raises only while `run_demo` is doing the
     run itself (images, gateway start, the task). It never raises inside a cleanup: the
     gateway's stop and close, the substrate's teardown (including the cleanup of a failed
-    admission) and the cleanup of an aborted run are shielded, and a signal that lands in one
-    is raised when the cleanup is complete. A signal that lands anywhere else is recorded
-    and reported as 143 at the end. Later SIGTERMs are only recorded.
+    admission) are shielded, and a signal that lands in one inside the run is raised when the
+    cleanup is complete. The cleanup of an aborted run, and the gateway's close after a
+    completed one, run outside the region: a signal that lands there is only recorded. A
+    signal that lands anywhere else is recorded and reported as 143 at the end. Later
+    SIGTERMs are only recorded.
   - *What it sweeps.* The sandboxes the run admitted are recorded from the moment their
     admission passes until their teardown has completed. If the signal lands where no
     teardown is guaranteed to run (the instant a teardown is entered), the aborted run
     removes those sandboxes, then the gateway.
   - *What it reports.* A cleanup failure that the signal supersedes is still printed to
-    stderr, and what the gateway's stop found (an unexpected socket, a failure to stop) is
-    still written to the evidence chain.
+    stderr, and so is an error that was being handled where the signal was taken. What the
+    gateway's stop found (an unexpected socket, a failure to stop) is still written to the
+    evidence chain, also when the signal was taken before the stop began.
   - *The bound.* A second SIGTERM cannot abort a cleanup that is stuck: only SIGKILL can,
     and that leaves what SIGKILL leaves (below). Every Docker call is bounded at 120 s, so
-    on a daemon that has stopped answering the whole unwinding takes up to about 30 minutes at
-    worst, not forever. An orchestrator with a short grace period (30 s) will SIGKILL first.
+    on a daemon that has stopped answering the whole unwinding takes on the order of 40 minutes
+    at worst (the abort path retries a teardown that failed), not forever. An orchestrator
+    with a short grace period (30 s) will SIGKILL first.
   - *The edges.* A SIGTERM before the interpreter's first line (start-up, imports) kills the
     process by the signal: nothing exists yet to clean up. A SIGTERM that arrives after the
     last check of the pending signals, in the instants before the process exits, cannot be
