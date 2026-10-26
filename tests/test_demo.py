@@ -109,11 +109,13 @@ from poc.gateway import (
 )
 from poc.gateway.demo_server import LIVE_METADATA_MARKER, UNREGISTERED_TOOL as SERVED_BUT_UNREGISTERED
 from poc.sandbox import (
+    ADMISSION_IMAGE_NOT_ALLOWLISTED,
     DEFAULT_ACTOR,
     EGRESS_NO_ROUTE,
     OUTCOME_COMPLETED,
     OUTCOME_FAILED,
     TARGET_OFF_NETWORK,
+    AdmissionRefused,
     EgressAttempt,
     EgressObservation,
     RunResult,
@@ -521,21 +523,76 @@ def test_gateway_config_check_treats_null_and_empty_collections_alike(tmp_path):
 DOCKERFILE_TEXT = (REPO_ROOT / "poc/agent/Dockerfile").read_text()
 
 
-def _copy_sources(stage: str) -> list[str]:
-    body = DOCKERFILE_TEXT.split(f" AS {stage}\n", 1)[1].split("\nFROM ", 1)[0]
-    sources = []
-    for line in body.splitlines():
-        if line.startswith("COPY "):
-            sources += line.split()[1:-1]
-    return sources
+STAGING_STAGES = ("deps", "agent-files", "gateway-files")
 
 
-def test_dockerfile_copies_exactly_the_listed_files():
-    assert sorted(_copy_sources("agent")) == sorted(AGENT_FILES)
-    assert sorted(_copy_sources("gateway")) == sorted(GATEWAY_FILES)
-    assert _copy_sources("base") == ["poc/agent/requirements.txt"]
+def _stage(name: str) -> list[str]:
+    """A stage's instructions, one per entry, continuation lines joined, comments dropped."""
+    body = DOCKERFILE_TEXT.split(f" AS {name}\n", 1)[1].split("\nFROM ", 1)[0]
+    lines = [ln for ln in body.splitlines() if not ln.lstrip().startswith("#")]
+    return [ins for ins in "\n".join(lines).replace("\\\n", " ").splitlines() if ins.strip()]
+
+
+def _context_reads(stage: str) -> list[str]:
+    """Every build-context file a stage reads (the context is bind-mounted at /mnt)."""
+    return re.findall(r"/mnt/([^\s;]+)", "\n".join(_stage(stage)))
+
+
+def test_dockerfile_installs_exactly_the_listed_files():
+    assert sorted(_context_reads("agent-files")) == sorted(AGENT_FILES)
+    assert sorted(_context_reads("gateway-files")) == sorted(GATEWAY_FILES)
+    assert _context_reads("deps") == ["poc/agent/requirements.txt"]
+    # The images take only their own staged tree; nothing comes from the context directly.
+    assert _stage("agent") == ["COPY --from=agent-files /out/ /", "USER 10001:10001"]
+    assert _stage("gateway") == ["COPY --from=gateway-files /out/ /", "USER 10002:10002"]
     instructions = [ln for ln in DOCKERFILE_TEXT.splitlines() if ln.strip() and not ln.startswith("#")]
+    assert not any(re.match(r"\s*(ADD|COPY)\s", ln) and "--from=" not in ln for ln in instructions)
     assert not any("demo.py" in ln for ln in instructions)  # the host-side orchestrator stays on the host
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+def test_dockerfile_and_build_command_make_the_image_id_reproducible():
+    """WI#43: what keeps host state (time, mtimes, modes, bytecode) out of the image id."""
+    for stage in STAGING_STAGES:
+        ins = _stage(stage)
+        assert ins[0] == "ARG SOURCE_DATE_EPOCH" and len(ins) == 2, stage
+        run = ins[1]
+        assert run.startswith("RUN --mount=type=bind,target=/mnt "), stage  # read-only context, never a layer
+        assert ': "${SOURCE_DATE_EPOCH:?' in run and "umask 0022;" in run, stage
+        assert run.endswith('find /out -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +'), stage  # last step
+    install = _stage("deps")[1]
+    assert "pip install " in install and "--no-compile" in install
+    assert "--target /out/usr/local/lib/python3.12/site-packages " in install
+    assert not any("compileall" in ln for ln in DOCKERFILE_TEXT.splitlines() if not ln.startswith("#"))
+    runs = [s for s in ("base", "runtime", "agent", "gateway") if any(i.startswith("RUN") for i in _stage(s))]
+    assert runs == []  # an image's own layer is the staged tree alone
+    root = Path("/repo")
+    argv = demo_mod.build_command("agent", "fa-poc-agent:t", root)
+    assert argv == [
+        "build", "--file", "/repo/poc/agent/Dockerfile", "--target", "agent", "--tag", "fa-poc-agent:t",
+        "--label", "fa.demo-image=agent", "--build-arg", "SOURCE_DATE_EPOCH=0",
+        "--provenance=false", "--sbom=false", "/repo",
+    ]
+    assert demo_mod.SOURCE_DATE_EPOCH == 0
+    derive = demo_mod.build_command("agent", "fa-poc-agent:t", root, platform="linux/amd64", no_cache=True)
+    assert derive == [*argv[:-1], "--platform", "linux/amd64", "--no-cache", "/repo"]
+
+
+def test_build_image_runs_the_build_command_without_git_labels(monkeypatch):
+    calls = []
+
+    def fake(docker_bin, *args, check=True, timeout=0.0, env=None):
+        calls.append((args, env))
+        return subprocess.CompletedProcess([docker_bin, *args], 0, "sha256:" + "a" * 64 + "\n", "")
+
+    monkeypatch.setattr(demo_mod, "_docker", fake)
+    monkeypatch.setenv("BUILDX_GIT_LABELS", "full")
+    monkeypatch.setenv("BUILDX_GIT_INFO", "1")
+    assert demo_mod.build_image("agent", "fa-poc-agent:t", root=Path("/repo")) == "sha256:" + "a" * 64
+    (build, env), (inspect_args, _) = calls
+    assert list(build) == demo_mod.build_command("agent", "fa-poc-agent:t", Path("/repo"))
+    assert "BUILDX_GIT_LABELS" not in env and env["BUILDX_GIT_INFO"] == "0" and env["DOCKER_BUILDKIT"] == "1"
+    assert inspect_args == ("image", "inspect", "--format", "{{.Id}}", "fa-poc-agent:t")
 
 
 def test_dockerignore_allows_exactly_the_build_inputs():
@@ -1014,20 +1071,78 @@ def test_preflight_built_agent_image_is_on_the_image_allowlist(images):
     """Fail early and say what to do, instead of a bare admission refusal later.
 
     The agent image is a local build named by its image id on
-    catalogue/images.json. A changed agent image, another host or a pruned
-    BuildKit cache gives a new id, which the sandbox substrate refuses.
+    catalogue/images.json, one entry per platform (WI#43: the build is
+    reproducible). A changed agent image, or an engine that builds differently,
+    gives a new id, which the sandbox substrate refuses.
     """
     allowlist = image_allowlist.load_image_allowlist()
     try:
         entry = allowlist.match(image_allowlist.parse_image_ref(images.agent_id))
     except ValueError:
         entry = None
-    assert entry is not None and entry.local, (
-        f"rebuilt agent image id {images.agent_id!r} ({images.agent}) is not on catalogue/images.json -- "
-        "approve it under tracked work (a local entry with this digest; see docs/poc-design.md, "
-        "'Image allowlist'), or restore the build that produced the approved id. Until then the "
-        "sandbox substrate refuses to admit the demo task."
-    )
+    if entry is None or not entry.local:
+        engine = docker_cli(
+            "info", "--format",
+            "Docker {{.ServerVersion}} {{.OSType}}/{{.Architecture}} driver={{.Driver}} {{json .DriverStatus}}",
+        )
+        pytest.fail(
+            f"rebuilt agent image id {images.agent_id!r} ({images.agent}) is not on catalogue/images.json -- "
+            "the agent image builds reproducibly, so either its inputs changed (derive and approve the new "
+            "per-platform ids under tracked work; see docs/poc-design.md, 'Image allowlist') or this engine "
+            "builds differently from the one the entries were derived on (it must use the classic image store "
+            "with overlay2 native diff). Until then the sandbox substrate refuses to admit the demo task. "
+            f"Engine: {engine.stdout.strip() or engine.stderr.strip()}"
+        )
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+@pytest.mark.docker
+def test_req28_agent_image_rebuilt_from_scratch_has_the_same_id(images):
+    """WI#43: a second build with no build cache gives the very id the demo runs."""
+    ref = f"{demo_mod.AGENT_IMAGE}:{build_digest()}-rebuild-{uuid.uuid4().hex[:8]}"
+    try:
+        rebuilt = demo_mod.build_image("agent", ref, no_cache=True)
+    finally:
+        docker_cli("image", "rm", ref)  # untags; the id stays with the demo's own tag
+    assert rebuilt == images.agent_id
+
+
+# One-byte or one-value changes to the agent image's inputs.
+CHANGED_AGENT_BUILDS = {
+    "agent-source": ("poc/agent/stub.py", lambda text: text + "\n"),
+    "dockerfile": ("poc/agent/Dockerfile", lambda text: text.replace("PYTHONUNBUFFERED=1", "PYTHONUNBUFFERED=0")),
+}
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+@pytest.mark.docker
+@pytest.mark.parametrize("change", sorted(CHANGED_AGENT_BUILDS))
+def test_req28_agent_image_rebuilt_from_changed_inputs_is_refused(images, tmp_path, change):
+    """WI#43: reproducible is not permissive. A changed build gets a new id, which admission refuses."""
+    root = tmp_path / "src"
+    for rel in demo_mod.build_inputs():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes((REPO_ROOT / rel).read_bytes())
+    rel, edit = CHANGED_AGENT_BUILDS[change]
+    original = (root / rel).read_text()
+    assert edit(original) != original
+    (root / rel).write_text(edit(original))
+    ref = f"{demo_mod.AGENT_IMAGE}:{build_digest(root)}-{change}"
+    before = demo_resources()
+    try:
+        changed = demo_mod.build_image("agent", ref, root=root)
+        assert changed != images.agent_id
+        log = tmp_path / "runner.jsonl"
+        runner = SandboxRunner(DockerSubstrate(image=changed), EvidenceWriter(log), actor=DEFAULT_ACTOR, agent=DEMO_AGENT)
+        with pytest.raises(AdmissionRefused) as refused:
+            runner.run_task(TaskSpec(("true",)))
+    finally:
+        docker_cli("image", "rm", "--force", ref)
+    assert refused.value.reason == ADMISSION_IMAGE_NOT_ALLOWLISTED
+    chain = [r for r in read_records(log) if r.task_id == refused.value.identity.task_id]
+    assert [(r.event, r.decision) for r in chain] == [("admission", "deny"), ("outcome", None)]
+    assert (chain[0].reason, chain[0].target) == (ADMISSION_IMAGE_NOT_ALLOWLISTED, changed)  # names the image
+    assert demo_resources() == before  # refused before any sandbox or network was created
 
 
 # --------------------------------------------------------------------------- #

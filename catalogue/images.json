@@ -2,8 +2,14 @@
   {
     "name": "fa-poc-agent",
     "registry": "local",
-    "digest": "sha256:a6806eb218ce12035ab480a9de690e2e6cd455d897c31f8d8800d966e44ff472",
-    "purpose": "demo agent stub image (poc/agent/Dockerfile --target agent), built by poc/agent/demo.py on the operator's host (linux/arm64); local image id, approved per host until the push flow (WI#27) gives it a registry digest"
+    "digest": "sha256:0cfb4663e0077ed1b37ffaad17da87342069b7e604a75f3e03ea3bb38890e506",
+    "purpose": "demo agent stub image (poc/agent/Dockerfile --target agent) for linux/arm64, the operator's Docker Desktop host. Local image id of the reproducible build (WI#43): a function of the build inputs and the platform. Derived on the operator's host (Engine 29.2.1, classic image store, overlay2 native diff) with poc.agent.demo.derive_agent_image_id('linux/arm64'), from two clean checkouts with no build cache, same id both times; cross-checked on Engine 28.0.4. Invalidated by any change to the agent image's inputs (docs/poc-design.md, 'Image allowlist'). Until the push flow (WI#27) gives it a registry digest"
+  },
+  {
+    "name": "fa-poc-agent",
+    "registry": "local",
+    "digest": "sha256:5e8c1e546f13f63f9355577c3a5a27e4e675415ea8a619f48790c868857e316e",
+    "purpose": "demo agent stub image (poc/agent/Dockerfile --target agent) for linux/amd64, the quality workflow's GitHub runner (ubuntu-24.04). Local image id of the reproducible build (WI#43): a function of the build inputs and the platform. Derived on the operator's host, never read from a CI run: poc.agent.demo.derive_agent_image_id('linux/amd64') under emulation (Engine 29.2.1, classic image store, overlay2 native diff), from two clean checkouts with no build cache, same id both times; cross-checked on Engine 28.0.4, the runner's version. Invalidated by any change to the agent image's inputs (docs/poc-design.md, 'Image allowlist'). Until the push flow (WI#27) gives it a registry digest"
   },
   {
     "name": "azurelinux/base/core",

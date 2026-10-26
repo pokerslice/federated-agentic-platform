@@ -331,21 +331,92 @@ of the image config, which names every layer by digest. On the containerd image
 store it is the digest of the image manifest or index. Either way it covers every
 layer. The check compares that id as the engine resolves
 it, never a name the caller supplied, so repointing a tag cannot change what is
-admitted. The trade-off: these builds are **not reproducible**. Two `--no-cache`
-builds of the same inputs give different ids (file mtimes and `.pyc` timestamps end
-up in the layers, and this engine's built-in BuildKit exporter does not apply
-`rewrite-timestamp`). Rebuilds that hit the BuildKit cache give the same id, also
-from another checkout of the same files, so the id stays stable on one host until
-the agent image's inputs change or the build cache is pruned. A local entry is
-therefore an approval of one host's build. Another host, a pruned cache or a changed
-agent image (`poc/agent/{__init__,__main__,plan,stub}.py`, `requirements.txt` or
-the Dockerfile's `base`/`agent` stages) produces a new id. The demo is then refused
-at admission until tracked work approves the new id. That is R-IMAGE-ALLOWLIST
-working as intended, not a fault. The push flow (WI#27) replaces local entries with
-registry digests.
+admitted. The push flow (WI#27, WI#34) replaces local entries with registry digests.
+
+*Why one id per platform (WI#43).* The agent image is built **reproducibly**: the same
+build inputs give the same image id on every build for one platform, from any clean
+checkout, with or without the build cache, on any engine that builds the same way
+(below). So `catalogue/images.json` approves the agent image with one local entry per
+platform: linux/arm64 for the operator's Docker Desktop host, linux/amd64 for the
+`quality` workflow's GitHub runner (ubuntu-24.04). A local id cannot be one id for both
+platforms: the layers hold platform binaries (the base image's and the compiled wheels').
+What makes it reproducible (`poc/agent/Dockerfile`, `poc.agent.demo.build_command`):
+
+- **Fixed inputs.** The base image is pinned by index digest, and the builder picks the
+  platform's manifest from that index. The wheels are pinned by hash, binary only.
+- **Fixed time.** `build_command` passes `SOURCE_DATE_EPOCH=0` (`demo.SOURCE_DATE_EPOCH`).
+  BuildKit sets the image config's `created` and the history timestamps from it. The
+  staging stages refuse to build without it.
+- **No host state in the layer.** The engine's built-in BuildKit exporter (classic image
+  store) does not apply `rewrite-timestamp`, so the Dockerfile does that work itself.
+  Nothing an image adds comes from a context `COPY`, which would keep each checkout's file
+  mtimes and stamp the directory it writes into with the build time. Nothing comes from a
+  `RUN` in a final stage either: a `RUN` leaves directories it only touched in the layer,
+  such as `/etc` (BuildKit's `/etc/hosts` mount stub) and `/tmp`. Instead, staging stages
+  (`deps`, `agent-files`, `gateway-files`) read the context through a read-only bind mount.
+  They assemble under `/out` exactly the files an image adds, with fixed modes (umask
+  `0022`, `install -m 0644`), owned by root, and with every mtime set to
+  `SOURCE_DATE_EPOCH`. The final stage takes `/out` in one `COPY --from`, which keeps those
+  modes and times. The agent image's own layer is therefore the pinned wheels plus the four
+  stub files, and nothing else. The checkout's mtimes, file modes (umask) and file order
+  never reach it.
+- **No bytecode.** pip runs with `--no-compile` and nothing runs `compileall`, because
+  `.pyc` files are not reproducible across builds. Both containers have read-only
+  rootfs, so Python compiles in memory at every start, which makes each start slower.
+  The base image ships no stdlib `.pyc` either.
+- **No build metadata.** `--provenance=false --sbom=false`, `BUILDX_GIT_INFO=0`, and
+  `BUILDX_GIT_LABELS` removed from the build's environment. Otherwise attestations (on a
+  containerd image store) or labels would carry the build time or the checkout's commit.
+  There is no `WORKDIR`: BuildKit 0.20 creates a `WORKDIR` directory with the build time,
+  and BuildKit 0.27 with `SOURCE_DATE_EPOCH`. Nothing in either image depends on the working
+  directory. The sandbox sets its own (`/work`), and the gateway uses absolute paths.
+
+*What the id depends on, so what invalidates an entry.* Anything that changes what lands
+in the agent image or in its config:
+
+- a base digest bump;
+- `requirements.txt` resolving to different wheels;
+- `poc/agent/{__init__,__main__,plan,stub}.py`;
+- the Dockerfile's `deps`, `agent-files`, `runtime` or `agent` stages;
+- `build_command` (the epoch, the label, the attestation flags);
+- an engine that builds differently: a BuildKit or exporter change in how it writes layers
+  or the config. Docker Engine 29.2.1 (BuildKit 0.27.1) and 28.0.4 (BuildKit 0.20.2, the
+  runner's version) give the same ids.
+
+A change that leaves the image unchanged leaves the id unchanged. Examples are a comment,
+the text of a staging `RUN`, or a lock line that resolves to the same wheels: the staging
+stages are not in the image's history. The `gateway-files` and `gateway` stages do not
+affect the agent image. **Engine requirement:** the classic image store, with overlay2
+using native diff (`docker info`: `Storage Driver: overlay2`, `Native Overlay Diff: true`).
+The operator's Docker Desktop meets it. That the GitHub runner (Docker 28.0.4 on Ubuntu
+24.04) meets it is expected but unverified until the first green `quality` run. A *naive-diff*
+engine writes the same files in a different order, and so gives a different id. Such an
+engine is the `vfs` driver, or overlay2 on a kernel with `CONFIG_OVERLAY_FS_REDIRECT_DIR`
+(measured: the linux/amd64 id differs on Docker 28.0.4 with `vfs`). On the containerd
+image store, `Id` is a manifest digest, not the config digest. Either way the id is not on
+the file, and admission refuses the task (`IMAGE_NOT_ALLOWLISTED`). It fails closed, never
+open. The preflight test's failure message prints the engine's storage details for that
+case.
+
+*Re-deriving both entries* (tracked work, on the operator's host, from a clean checkout of
+the commit to approve; never from a CI run's output. CI never approves an image it built):
+
+```sh
+python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux/arm64"))'
+python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux/amd64"))'  # QEMU emulation
+```
+
+Run each twice, once from a second fresh checkout. Each run is a `--no-cache` build through
+`build_command`, tagged `fa-poc-agent:<build digest>-<platform>` so it never stands in for
+the demo's own tag. Both runs must print the same id. Put each id in its platform's entry,
+and its `purpose` records the platform and how the id was derived.
+`tests/test_demo.py` then checks three things on every run, CI included. The demo's build
+is on the file (the preflight test). A second build with no cache gives the same id. A
+one-byte change to a stub file, or a changed `ENV` in the Dockerfile, gives a new id that
+admission refuses with `IMAGE_NOT_ALLOWLISTED`, and the denial names the image.
 
 The file lists platform workloads only. Today that is the demo agent image
-(`fa-poc-agent`, local, built on the operator's linux/arm64 Docker Desktop host) and, since
+(`fa-poc-agent`, local, one entry each for linux/arm64 and linux/amd64; see above) and, since
 WI#27, the WI#16 egress probe job's image (`mcr.microsoft.com` `azurelinux/base/core`, the
 linux/amd64 manifest digest pinned in `infra/modules/probeJob.bicep`), listed because every
 container image the deployed tree references must be on the file (see *Push host and image
@@ -772,8 +843,9 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
     and task networks whose sandbox is gone and that are older than 300 s.
 
   Live resources from a concurrent run are never touched.
-- **Images** (`poc/agent/Dockerfile`, targets `agent` and `gateway`). Each `COPY` names its
-  files one by one: the agent image holds `poc/agent/{__init__,__main__,plan,stub}.py`. The
+- **Images** (`poc/agent/Dockerfile`, targets `agent` and `gateway`). They are built
+  reproducibly, through `build_command` only (see *Image allowlist*). Each staging stage
+  names its files one by one: the agent image holds `poc/agent/{__init__,__main__,plan,stub}.py`. The
   gateway image holds the catalogue, `poc/gateway` and `poc/evidence`, and nothing from
   `poc/sandbox`: the defaults it shared with the runner live in `poc/evidence/schema.py`.
   The `.dockerignore` allows exactly those files, so stray or untracked
@@ -2071,7 +2143,9 @@ rg-lf-agent-poc -n vm-lf-push` omitted for brevity):
    converts the lock files and Dockerfile to that form.
 4. Build: `docker build -f poc/agent/Dockerfile --target gateway -t
    <gateway-acr>.azurecr.io/fa-poc-gateway:<git-sha> .` or `--target agent -t
-   <sandbox-acr>.azurecr.io/fa-poc-agent:<git-sha>`. **Never `--network host`**, for
+   <sandbox-acr>.azurecr.io/fa-poc-agent:<git-sha>`, with `build_command`'s arguments
+   (`--build-arg SOURCE_DATE_EPOCH=0 --provenance=false --sbom=false`; since WI#43 the
+   Dockerfile refuses to build without the epoch). **Never `--network host`**, for
    `docker build` or `docker run`, on this VM: the daemon refuses host networking for build
    steps (entitlement off, enforced by BuildKit, which buildx makes the builder; the gate shows
    the refusal), and the runbook never asks for it elsewhere; the gate's own refused build is
