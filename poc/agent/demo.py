@@ -41,6 +41,7 @@ use and tagged with a digest of exactly the files they are built from.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import ipaddress
@@ -56,11 +57,11 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Any, Protocol
+from typing import IO, Any, NoReturn, Protocol
 
 from ..evidence import (
     DECISION_DENY,
@@ -180,6 +181,102 @@ EXIT_ERROR = 2  # setup, evidence reading or cleanup failed
 
 class DemoError(RuntimeError):
     """The demo could not set up, check or tear down what it needs."""
+
+
+class Terminated(SystemExit):
+    """Raised in the main thread by the first SIGTERM; unwinds through every cleanup handler."""
+
+
+class _Termination:
+    """What a SIGTERM may and may not interrupt, and what it finally reports (WI#42).
+
+    The handler used to raise ``SystemExit`` at whatever bytecode the main thread
+    was on. That made the outcome depend on the instant the signal landed:
+
+    * inside a cleanup (``GatewayContainer.close``, the sandbox teardown) it
+      abandoned the cleanup half done and left a gateway, container or network;
+    * after the work was done but before the interpreter had exited
+      (``threading._shutdown``, finalisation) the ``SystemExit`` was discarded
+      ("Exception ignored", exit status 0), or the interpreter had already reset
+      the handler (killed by the signal) or never ran it (exit status 0).
+
+    Now the first SIGTERM raises ``Terminated`` only while the main thread is in
+    an ``interruptible`` region and not inside a ``shield`` (cleanup). Anywhere
+    else the signal is only recorded: a shield raises it when it ends, in an
+    interruptible region, once its cleanup is complete; ``main`` reports 143 for
+    a recorded signal whatever the work itself ended with. Later signals are only
+    recorded, so nothing can interrupt the unwinding cleanup.
+    """
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+        self.raised = False
+        self.interruptible_depth = 0
+        self.shield_depth = 0
+        self.active = False
+
+    def _reset(self) -> None:
+        self.signum = None
+        self.raised = False
+        self.interruptible_depth = 0
+        self.shield_depth = 0
+
+    def handle(self, signum: int, frame: object) -> None:
+        if self.signum is None:
+            self.signum = signum
+        self._raise_if_due()
+
+    def _raise_if_due(self) -> None:
+        if self.signum is not None and not self.raised and self.interruptible_depth and not self.shield_depth:
+            self.raised = True
+            raise Terminated(128 + self.signum)
+
+    def install(self) -> object:
+        """Install the handler; return the previous one. Main thread only."""
+        self._reset()
+        previous = signal.signal(signal.SIGTERM, self.handle)
+        self.active = True
+        return previous if previous is not None else signal.SIG_DFL
+
+    @contextlib.contextmanager
+    def installed(self) -> Iterator[None]:
+        """Install the handler for the block unless it already is (the process entry installs it earlier)."""
+        if self.active:
+            yield
+            return
+        previous = self.install()
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGTERM, previous)  # type: ignore[arg-type]
+            self.active = False
+
+    @contextlib.contextmanager
+    def interruptible(self) -> Iterator[None]:
+        """The work a SIGTERM may abort. Its cleanup belongs outside, or in a ``shield``."""
+        self.interruptible_depth += 1
+        try:
+            self._raise_if_due()  # a signal recorded while nothing could be interrupted
+            yield
+        finally:
+            self.interruptible_depth -= 1
+
+    @contextlib.contextmanager
+    def shield(self) -> Iterator[None]:
+        """Cleanup that no SIGTERM may cut short; a signal that lands in it is raised after it."""
+        self.shield_depth += 1
+        try:
+            yield
+        finally:
+            self.shield_depth -= 1
+            self._raise_if_due()
+
+    def status(self, code: int) -> int:
+        """The exit status: 128 + the signal once one was received, else ``code``."""
+        return code if self.signum is None else 128 + self.signum
+
+
+_TERMINATION = _Termination()
 
 
 def _docker(
@@ -948,28 +1045,29 @@ class GatewayContainer:
         and the call fails if any survives; then ``/tmp`` is emptied
         (``wipe_tmp``). A no-op (empty result) if nothing is served.
         """
-        serving = self._serving.pop(task_id, None)
-        if serving is None:
-            return frozenset()
-        unexpected: frozenset[tuple[str, str, int]] = frozenset()
-        try:
-            unexpected = frozenset(self.exposed() - self.expected)
-        finally:
-            if serving.pid:
-                self._d("exec", self.name, CONTAINER_SH, "-c", 'kill -TERM "$1"', "kill", serving.pid, check=False)
-                try:
-                    serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    pass
+        with _TERMINATION.shield():  # a SIGTERM must not leave the gateway half stopped
+            serving = self._serving.pop(task_id, None)
+            if serving is None:
+                return frozenset()
+            unexpected: frozenset[tuple[str, str, int]] = frozenset()
             try:
-                self.kill_all()
-                self.wipe_tmp()
+                unexpected = frozenset(self.exposed() - self.expected)
             finally:
-                if serving.proc.poll() is None:
-                    serving.proc.kill()
-                serving.proc.wait()
-                serving.stderr.join(5)
-        return unexpected
+                if serving.pid:
+                    self._d("exec", self.name, CONTAINER_SH, "-c", 'kill -TERM "$1"', "kill", serving.pid, check=False)
+                    try:
+                        serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)
+                    except subprocess.TimeoutExpired:
+                        pass
+                try:
+                    self.kill_all()
+                    self.wipe_tmp()
+                finally:
+                    if serving.proc.poll() is None:
+                        serving.proc.kill()
+                    serving.proc.wait()
+                    serving.stderr.join(5)
+            return unexpected
 
     def close(self, suppress: bool = False) -> None:
         """Remove the container and its home network. Idempotent.
@@ -978,25 +1076,26 @@ class GatewayContainer:
         ``suppress`` (used while another error is already propagating).
         """
         errors: list[BaseException] = []
-        for task_id in list(self._serving):
+        with _TERMINATION.shield():  # a SIGTERM must not leave the container or its network behind
+            for task_id in list(self._serving):
+                try:
+                    self.stop(task_id)
+                except Exception as exc:
+                    errors.append(exc)
+            for args in (("rm", "--force", self.name), ("network", "rm", self.home_network)):
+                try:
+                    self._d(*args, check=False)
+                except DemoError as exc:
+                    errors.append(exc)
             try:
-                self.stop(task_id)
-            except Exception as exc:
-                errors.append(exc)
-        for args in (("rm", "--force", self.name), ("network", "rm", self.home_network)):
-            try:
-                self._d(*args, check=False)
+                if self._d("ps", "--all", "--quiet", "--filter", f"name=^{self.name}$").stdout.strip():
+                    errors.append(DemoError(f"gateway container {self.name} still present after close"))
+                if self._d("network", "ls", "--quiet", "--filter", f"name=^{self.home_network}$").stdout.strip():
+                    errors.append(DemoError(f"gateway network {self.home_network} still present after close"))
             except DemoError as exc:
                 errors.append(exc)
-        try:
-            if self._d("ps", "--all", "--quiet", "--filter", f"name=^{self.name}$").stdout.strip():
-                errors.append(DemoError(f"gateway container {self.name} still present after close"))
-            if self._d("network", "ls", "--quiet", "--filter", f"name=^{self.home_network}$").stdout.strip():
-                errors.append(DemoError(f"gateway network {self.home_network} still present after close"))
-        except DemoError as exc:
-            errors.append(exc)
-        if errors and not suppress:
-            raise errors[0]
+            if errors and not suppress:
+                raise errors[0]
 
 
 # -- the substrate seam: one gateway process per admitted task --------------------------
@@ -1052,10 +1151,11 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         try:
             self.gateway.serve(handle.task_id)
         except BaseException as exc:
-            try:
-                self.inner.teardown(handle)
-            finally:
-                self._record_aborted(handle, exc)
+            with _TERMINATION.shield():
+                try:
+                    self.inner.teardown(handle)
+                finally:
+                    self._record_aborted(handle, exc)
             raise
         return handle
 
@@ -1119,10 +1219,11 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         return result
 
     def teardown(self, handle: SandboxHandle) -> None:
-        try:
-            self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
-        finally:
-            self.inner.teardown(handle)
+        with _TERMINATION.shield():  # a SIGTERM must not leave the sandbox or its network behind
+            try:
+                self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
+            finally:
+                self.inner.teardown(handle)
 
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
         return self.inner.inspect(task_id)
@@ -1175,32 +1276,38 @@ def run_demo(
     evidence_dir.mkdir(parents=True, exist_ok=True)
     gateway_log.touch()  # it must exist before it is bind-mounted into the gateway
 
-    images = ensure_images(docker_bin, root, say)
-    try:
-        sweep_stale(docker_bin, say)
-    except DemoError as exc:  # hygiene only; never blocks a run
-        say(f"warning: sweeping stale demo resources failed: {exc}")
-    gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
-    gateway.start()
+    gateway: GatewayContainer | None = None
     cleanup_errors: list[str] = []
     try:
-        runner_evidence = EvidenceWriter(runner_log)
-        sandboxes = DockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
-        substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
-        runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
-        try:
-            result = runner.run_task(TaskSpec(command=agent_command(echo_text, egress_target), limits=DEMO_LIMITS))
-        except SandboxError as exc:
-            if substrate.last_result is None:
-                raise
-            # The task ran and its outcome is recorded; only the teardown failed.
-            result = substrate.last_result
-            cleanup_errors.append(f"sandbox teardown failed: {exc}")
-        cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
-        inventory = substrate.inspect(result.task_id)
+        # The only region a SIGTERM may abort. Every cleanup below is outside it
+        # (this except clause) or shielded, so a signal can never cut one short.
+        with _TERMINATION.interruptible():
+            images = ensure_images(docker_bin, root, say)
+            try:
+                sweep_stale(docker_bin, say)
+            except DemoError as exc:  # hygiene only; never blocks a run
+                say(f"warning: sweeping stale demo resources failed: {exc}")
+            gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
+            gateway.start()
+            runner_evidence = EvidenceWriter(runner_log)
+            sandboxes = DockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
+            substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
+            runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
+            try:
+                result = runner.run_task(TaskSpec(command=agent_command(echo_text, egress_target), limits=DEMO_LIMITS))
+            except SandboxError as exc:
+                if substrate.last_result is None:
+                    raise
+                # The task ran and its outcome is recorded; only the teardown failed.
+                result = substrate.last_result
+                cleanup_errors.append(f"sandbox teardown failed: {exc}")
+            cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
+            inventory = substrate.inspect(result.task_id)
     except BaseException:
-        gateway.close(suppress=True)  # never mask the error that got us here
+        if gateway is not None:
+            gateway.close(suppress=True)  # never mask the error that got us here
         raise
+    assert gateway is not None  # the try block above ran to its end
     try:
         gateway.close()
     except DemoError as exc:
@@ -1299,10 +1406,6 @@ def report(run: DemoRun, out: Callable[[str], None] = print) -> None:
         out(f"   {format_record(item)}")
 
 
-def _terminate(signum: int, frame: object) -> None:
-    raise SystemExit(128 + signum)  # unwinds through every cleanup handler
-
-
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="poc/run-demo.sh",
@@ -1319,8 +1422,15 @@ def main(argv: Iterable[str] | None = None) -> int:
         "--egress-target", default=DEFAULT_EGRESS_TARGET, help="<ip>:<port> the agent tries to reach directly"
     )
     args = parser.parse_args(None if argv is None else list(argv))
-    signal.signal(signal.SIGTERM, _terminate)
+    with _TERMINATION.installed():
+        try:
+            code = _run(args)
+        except Terminated as exc:  # the first SIGTERM, raised inside run_demo's interruptible region
+            code = int(exc.code or 0)
+        return _TERMINATION.status(code)
 
+
+def _run(args: argparse.Namespace) -> int:
     evidence_dir = args.evidence_dir or Path(tempfile.mkdtemp(prefix="fa-demo-"))
     try:
         run = run_demo(evidence_dir, echo_text=args.echo_text, egress_target=args.egress_target)
@@ -1346,5 +1456,36 @@ def main(argv: Iterable[str] | None = None) -> int:
     return EXIT_OK
 
 
+def _exit_status(code: int) -> int:
+    """The process's final exit status; call it last, with SIGTERM still handled (see ``_entry``).
+
+    Blocks SIGTERM (``pthread_sigmask`` runs any handler already flagged before
+    it returns), then counts one delivered after the block as received. Past this
+    point a signal can no longer change the status, and the process is about to
+    exit, so a signal that arrives later is indistinguishable from one sent after
+    the process ended.
+    """
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    if signal.SIGTERM in signal.sigpending():
+        _TERMINATION.signum = _TERMINATION.signum or signal.SIGTERM
+    return _TERMINATION.status(code)
+
+
+def _entry() -> NoReturn:
+    """``python -m poc.agent.demo``: the exit status is 143 whenever SIGTERM arrived while this process ran.
+
+    A SIGTERM before the first line below (interpreter start-up and imports)
+    kills the process by the signal: nothing exists yet to clean up.
+    """
+    _TERMINATION.install()  # first, and kept to the end of the process
+    code = main()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        code = code or EXIT_ERROR
+    os._exit(_exit_status(code))  # skips interpreter shutdown, where a signal's outcome is undefined
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _entry()

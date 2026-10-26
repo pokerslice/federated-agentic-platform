@@ -44,6 +44,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -148,6 +149,15 @@ def demo_resources() -> dict[str, set[str]]:
         "sandboxes": docker_ids("ps", "--all", "--quiet", "--filter", f"label={SANDBOX_LABEL}=1"),
         "task networks": docker_ids("network", "ls", "--quiet", "--filter", f"label={NETWORK_LABEL}=1"),
     }
+
+
+def wait_for_new_sandbox(proc: subprocess.Popen[str], before: dict[str, set[str]]) -> None:
+    """Block until the demo process has a sandbox that ``before`` did not (one Docker call per look)."""
+    give_up = time.monotonic() + 300
+    while not docker_ids("ps", "--all", "--quiet", "--filter", f"label={SANDBOX_LABEL}=1") - before["sandboxes"]:
+        assert proc.poll() is None, proc.communicate()
+        assert time.monotonic() < give_up, "no sandbox appeared"
+        time.sleep(0.02)
 
 
 def sweep(before: dict[str, set[str]]) -> None:
@@ -1450,11 +1460,7 @@ def test_sigterm_mid_run_cleans_up_everything(images, tmp_path):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=REPO_ROOT,
     )
     try:
-        give_up = time.monotonic() + 300
-        while not demo_resources()["sandboxes"] - before["sandboxes"]:  # mid-run: a sandbox exists
-            assert proc.poll() is None, proc.communicate()
-            assert time.monotonic() < give_up, "no sandbox appeared"
-            time.sleep(0.05)
+        wait_for_new_sandbox(proc, before)  # mid-run: a sandbox exists
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=180)
         assert proc.returncode == 128 + signal.SIGTERM, (out, err)
@@ -1468,6 +1474,323 @@ def test_sigterm_mid_run_cleans_up_everything(images, tmp_path):
             proc.kill()
             proc.communicate()
         sweep(before)
+
+
+# --------------------------------------------------------------------------- #
+# WI#42: SIGTERM exits 143 and the cleanup is whole, wherever the signal lands
+# --------------------------------------------------------------------------- #
+#
+# Root cause. The handler raised SystemExit at whatever bytecode the main thread
+# was on, so the outcome depended on the instant the signal landed. In a cleanup
+# (GatewayContainer.close, the sandbox teardown) it cut the cleanup short and
+# left a gateway, sandbox or task network behind. After the work had finished but
+# before the interpreter exited, the SystemExit was discarded as "Exception
+# ignored" (exit status 0, the handler's traceback on stderr), or the handler had
+# been reset (killed by the signal, -15), or it never ran (exit status 0). The
+# in-process tests below drive each landing point deterministically; the injected
+# runs do the same against real containers.
+
+
+def _fresh_termination() -> demo_mod._Termination:
+    return demo_mod._Termination()
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_signal_outside_the_interruptible_region_is_recorded_not_raised():
+    term = _fresh_termination()
+    term.handle(signal.SIGTERM, None)  # no region: nothing may be interrupted
+    assert term.signum == signal.SIGTERM and not term.raised
+    assert term.status(0) == term.status(2) == 128 + signal.SIGTERM
+    assert _fresh_termination().status(2) == 2  # without a signal the work's own status stands
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_first_signal_raises_in_the_region_and_later_ones_never_do():
+    term = _fresh_termination()
+    with pytest.raises(demo_mod.Terminated) as raised, term.interruptible():
+        term.handle(signal.SIGTERM, None)
+    assert raised.value.code == 128 + signal.SIGTERM
+    with term.interruptible():  # a second signal while unwinding must not interrupt the cleanup
+        term.handle(signal.SIGTERM, None)
+    with term.interruptible(), term.shield():
+        pass
+    assert term.raised and term.status(0) == 143
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_signal_in_a_shield_waits_for_the_cleanup_to_finish():
+    term = _fresh_termination()
+    steps: list[str] = []
+    with pytest.raises(demo_mod.Terminated), term.interruptible():
+        with term.shield():
+            steps.append("cleanup starts")
+            term.handle(signal.SIGTERM, None)
+            steps.append("cleanup ends")  # reached: the signal did not interrupt it
+            with term.shield():  # nested cleanup: only the outermost shield raises
+                steps.append("nested cleanup")
+        steps.append("not reached")
+    assert steps == ["cleanup starts", "cleanup ends", "nested cleanup"]
+    assert term.raised
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_signal_recorded_before_the_region_is_raised_on_entering_it():
+    term = _fresh_termination()
+    term.handle(signal.SIGTERM, None)
+    with pytest.raises(demo_mod.Terminated), term.interruptible():
+        pytest.fail("the region must not start once a signal is waiting")
+    with term.shield():  # and then cleanup is never interrupted again
+        pass
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_shield_ending_outside_the_region_does_not_raise():
+    term = _fresh_termination()
+    with term.shield():
+        term.handle(signal.SIGTERM, None)
+    assert term.signum == signal.SIGTERM and not term.raised
+
+
+def _signal_in_the_first_call(term: demo_mod._Termination, calls: list[str], label: str) -> Any:
+    """A recording fake whose first call receives the SIGTERM (the handler, called as the OS would)."""
+
+    def fake(*args: Any, **kwargs: Any) -> Any:
+        if not calls:
+            term.handle(signal.SIGTERM, None)
+        calls.append(label)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return fake
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_signal_in_the_gateway_close_that_follows_a_failed_start_does_not_cut_it_short(tmp_path, monkeypatch):
+    """start() cleans up through close() inside the interruptible region; close() must still finish."""
+    term = _fresh_termination()
+    monkeypatch.setattr(demo_mod, "_TERMINATION", term)
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl", catalogue_sha256="0" * 64)
+    calls: list[str] = []
+    fake = _signal_in_the_first_call(term, calls, "docker")
+    monkeypatch.setattr(GatewayContainer, "_d", lambda self, *args, check=True: fake(*args))
+    with pytest.raises(demo_mod.Terminated), term.interruptible():
+        gateway.close(suppress=True)
+    # container removed, network removed, then both checked: nothing was skipped
+    assert len(calls) == 4
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_signal_in_the_sandbox_teardown_does_not_cut_it_short(monkeypatch):
+    term = _fresh_termination()
+    monkeypatch.setattr(demo_mod, "_TERMINATION", term)
+    calls: list[str] = []
+    gateway = SimpleNamespace(stop=_signal_in_the_first_call(term, calls, "gateway stop"))
+    inner = SimpleNamespace(name="inner", teardown=lambda handle: calls.append("sandbox teardown"))
+    substrate = GatewayBoundSubstrate(inner, gateway)
+    with pytest.raises(demo_mod.Terminated), term.interruptible():
+        substrate.teardown(SimpleNamespace(task_id="t1"))
+    assert calls == ["gateway stop", "sandbox teardown"]
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_a_signal_while_a_failed_admission_is_torn_down_does_not_cut_it_short(monkeypatch):
+    term = _fresh_termination()
+    monkeypatch.setattr(demo_mod, "_TERMINATION", term)
+    calls: list[str] = []
+    handle = SimpleNamespace(task_id="t1", substrate="docker", ref="r1", identity=SimpleNamespace(issued_at="now"))
+
+    def teardown(h: Any) -> None:
+        _signal_in_the_first_call(term, calls, "sandbox teardown")()
+
+    inner = SimpleNamespace(name="inner", admit=lambda spec: handle, teardown=teardown)
+
+    def no_gateway(task_id: str) -> None:
+        raise DemoError("gateway did not start")
+
+    evidence = SimpleNamespace(
+        admission=lambda **kw: calls.append("admission recorded"), outcome=lambda **kw: calls.append("outcome recorded")
+    )
+    substrate = GatewayBoundSubstrate(inner, SimpleNamespace(serve=no_gateway), evidence)
+    with pytest.raises(demo_mod.Terminated), term.interruptible():
+        substrate.admit(SimpleNamespace())
+    assert calls == ["sandbox teardown", "admission recorded", "outcome recorded"]
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_main_reports_143_for_a_signal_that_lands_after_the_work(tmp_path, monkeypatch):
+    """The late landing point: the work is done, nothing is interruptible, the status is still 143."""
+
+    def run_then_signal(*a, **k):
+        os.kill(os.getpid(), signal.SIGTERM)  # the real handler, installed by main()
+        raise DemoError("would have exited 2")
+
+    previous = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(demo_mod, "run_demo", run_then_signal)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path)]) == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == previous  # an in-process caller's handler is restored
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+def test_wi42_main_reports_143_for_a_signal_that_aborts_the_run(tmp_path, monkeypatch):
+    seen: list[str] = []
+
+    def run_interrupted(*a, **k):
+        with demo_mod._TERMINATION.interruptible():
+            os.kill(os.getpid(), signal.SIGTERM)
+            seen.append("not reached")  # the handler raised before this line
+
+    monkeypatch.setattr(demo_mod, "run_demo", run_interrupted)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path)]) == 128 + signal.SIGTERM
+    assert seen == []
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+@pytest.mark.parametrize(
+    ("setup", "code", "expected"),
+    [
+        ("", 0, 0),
+        ("", 2, 2),
+        ("os.kill(os.getpid(), signal.SIGTERM)", 0, 143),  # delivered, blocked, never handled
+        ("os.kill(os.getpid(), signal.SIGTERM)", 2, 143),
+    ],
+)
+def test_wi42_exit_status_counts_a_signal_that_is_pending_at_the_end(setup, code, expected):
+    """The shutdown window: a SIGTERM that is blocked and unhandled is counted, never lost."""
+    script = (
+        "import os, signal, sys\n"
+        "from poc.agent import demo\n"
+        "demo._TERMINATION.install()\n"
+        "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
+        f"{setup}\n"
+        f"os._exit(demo._exit_status({code}))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    assert done.returncode == expected, done.stderr
+    assert done.stderr == ""
+
+
+# Each injected run delivers one SIGTERM to the real demo process at an exact point.
+_INJECT = """
+import os, signal, sys, time
+from poc.agent import demo
+from poc.sandbox.docker import DockerSubstrate
+
+point = sys.argv[1]
+fired = []
+
+
+def fire():
+    if not fired:
+        fired.append(True)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+def before(cls, name):
+    real = getattr(cls, name)
+
+    def wrapper(self, *args, **kwargs):
+        fire()
+        return real(self, *args, **kwargs)
+
+    setattr(cls, name, wrapper)
+
+
+if point == "gateway-close":  # the signal lands as the gateway container is being removed
+    before(demo.GatewayContainer, "close")
+elif point == "sandbox-teardown":  # ... as the sandbox and its network are being removed
+    before(DockerSubstrate, "teardown")
+elif point == "gateway-stop":  # ... as the gateway process is being stopped
+    before(demo.GatewayContainer, "stop")
+elif point == "after-work":  # ... after the report is printed, before main() returns
+    real_report = demo.report
+
+    def report(*args, **kwargs):
+        real_report(*args, **kwargs)
+        fire()
+        time.sleep(0.3)
+
+    demo.report = report
+elif point == "after-main":  # ... after main() returned, before the process exits
+    real_main = demo.main
+
+    def main(*args, **kwargs):
+        code = real_main(*args, **kwargs)
+        fire()
+        time.sleep(0.3)
+        return code
+
+    demo.main = main
+else:
+    raise SystemExit("unknown injection point " + point)
+
+sys.argv = ["demo", "--evidence-dir", sys.argv[2]]
+demo._entry()
+"""
+
+
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+@pytest.mark.docker
+@pytest.mark.parametrize("point", ["gateway-close", "sandbox-teardown", "gateway-stop", "after-work", "after-main"])
+def test_wi42_sigterm_at_each_landing_point_exits_143_with_nothing_left(images, tmp_path, point):
+    before = demo_resources()
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(REPO_ROOT)}
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", _INJECT, point, str(tmp_path / "evidence")],
+            capture_output=True, text=True, env=env, cwd=REPO_ROOT, timeout=300,
+        )
+        assert done.returncode == 128 + signal.SIGTERM, (done.stdout, done.stderr)
+        assert "SystemExit" not in done.stderr and "Traceback" not in done.stderr, done.stderr
+        assert demo_resources() == before  # no gateway, sandbox or network left
+    finally:
+        sweep(before)
+
+
+def _busy_loops() -> list[subprocess.Popen[bytes]]:
+    return [
+        subprocess.Popen([sys.executable, "-c", "while True: pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(os.cpu_count() or 2)
+    ]
+
+
+# The stress repro. The suite runs 3 iterations; for a long soak run, from the repo root:
+#   LF_POC_SIGTERM_STRESS=50 pytest -q tests/test_demo.py::test_wi42_sigterm_exit_status_holds_under_parallel_load
+# @verifies REQ-1 R-SANDBOX-EPHEMERAL
+@pytest.mark.docker
+def test_wi42_sigterm_exit_status_holds_under_parallel_load(images, tmp_path):
+    iterations = int(os.environ.get("LF_POC_SIGTERM_STRESS", "3"))
+    assert iterations >= 1
+    env = {**os.environ, "PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"}
+    results: list[tuple[int, int, bool]] = []
+    load = _busy_loops()  # every core busy, as in a full-suite run
+    try:
+        for i in range(iterations):
+            before = demo_resources()
+            proc = subprocess.Popen(
+                ["bash", str(RUN_DEMO), "--evidence-dir", str(tmp_path / f"evidence-{i}")],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=REPO_ROOT,
+            )
+            try:
+                wait_for_new_sandbox(proc, before)
+                time.sleep((i * 0.37) % 1.0)  # a different offset into the run each time
+                assert proc.poll() is None, "the run ended before the signal could be sent (harness too slow)"
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=180)
+                clean = demo_resources() == before
+                results.append((i, proc.returncode, clean))
+                assert (proc.returncode, clean) == (128 + signal.SIGTERM, True), (results, out, err)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+                sweep(before)
+    finally:
+        for busy in load:
+            busy.kill()
+            busy.wait()
+    assert len(results) == iterations
 
 
 @pytest.mark.docker
