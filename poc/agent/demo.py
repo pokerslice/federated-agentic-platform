@@ -1298,6 +1298,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
             for table, addr, port in sorted(unexpected)
         ]
 
+    # DEFERRED: WI#46 (round-3 residuals: keep a failed stop's text here and every masked error in
+    # _print_aborted on stderr; docs precision).
     def observed_egress(self, handle: SandboxHandle) -> EgressObservation | None:
         """The inner substrate's observation, plus what the gateway's stop found.
 
