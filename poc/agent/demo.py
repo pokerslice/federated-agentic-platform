@@ -77,6 +77,7 @@ from ..sandbox import (
     DEFAULT_ACTOR,
     OUTCOME_FAILED,
     EgressAttempt,
+    EgressObservation,
     Limits,
     RunResult,
     SandboxError,
@@ -87,7 +88,7 @@ from ..sandbox import (
     TaskSpec,
 )
 from ..sandbox.docker import NETWORK_LABEL, SANDBOX_LABEL, TASK_ID_LABEL, DockerSubstrate, GatewayRoute
-from ..sandbox.docker.adapter import BoundedReader
+from ..sandbox.docker.adapter import BoundedReader, container_name
 from .plan import (
     APPROVED_TOOL,
     DEFAULT_EGRESS_TARGET,
@@ -206,6 +207,10 @@ class _Termination:
     interruptible region, once its cleanup is complete; ``main`` reports 143 for
     a recorded signal whatever the work itself ended with. Later signals are only
     recorded, so nothing can interrupt the unwinding cleanup.
+
+    The raise at the end of a shield replaces whatever error was in flight (or
+    being handled) there; that error is kept in ``replaced`` so ``main`` can still
+    tell the operator about it.
     """
 
     def __init__(self) -> None:
@@ -213,6 +218,7 @@ class _Termination:
         self.raised = False
         self.interruptible_depth = 0
         self.shield_depth = 0
+        self.replaced: list[BaseException] = []
         self.active = False
 
     def _reset(self) -> None:
@@ -220,6 +226,7 @@ class _Termination:
         self.raised = False
         self.interruptible_depth = 0
         self.shield_depth = 0
+        self.replaced = []
 
     def handle(self, signum: int, frame: object) -> None:
         if self.signum is None:
@@ -250,6 +257,7 @@ class _Termination:
         finally:
             signal.signal(signal.SIGTERM, previous)  # type: ignore[arg-type]
             self.active = False
+            self._reset()  # a later in-process caller starts from a clean state
 
     @contextlib.contextmanager
     def interruptible(self) -> Iterator[None]:
@@ -269,7 +277,13 @@ class _Termination:
             yield
         finally:
             self.shield_depth -= 1
-            self._raise_if_due()
+            in_flight = sys.exception()  # the error the raise below would replace, if any
+            try:
+                self._raise_if_due()
+            except Terminated:
+                if in_flight is not None and not isinstance(in_flight, Terminated):
+                    self.replaced.append(in_flight)
+                raise
 
     def status(self, code: int) -> int:
         """The exit status: 128 + the signal once one was received, else ``code``."""
@@ -894,6 +908,11 @@ class GatewayContainer:
         self.route = GatewayRoute(container=self.name, port=port)
         self.expected = {("tcp", "0.0.0.0", port)}
         self._serving: dict[str, _Serving] = {}
+        # What stop() found per task, kept here as well as returned: a SIGTERM that
+        # lands in stop() is raised when its shield ends and discards the return
+        # value or the error (see ``stop_findings``).
+        self._stop_exposed: dict[str, frozenset[tuple[str, str, int]]] = {}
+        self._stop_failed: dict[str, Exception] = {}
 
     def _d(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return _docker(self.docker_bin, *args, check=check)
@@ -1051,23 +1070,39 @@ class GatewayContainer:
                 return frozenset()
             unexpected: frozenset[tuple[str, str, int]] = frozenset()
             try:
-                unexpected = frozenset(self.exposed() - self.expected)
-            finally:
-                if serving.pid:
-                    self._d("exec", self.name, CONTAINER_SH, "-c", 'kill -TERM "$1"', "kill", serving.pid, check=False)
-                    try:
-                        serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)
-                    except subprocess.TimeoutExpired:
-                        pass
                 try:
-                    self.kill_all()
-                    self.wipe_tmp()
+                    unexpected = frozenset(self.exposed() - self.expected)
+                    self._stop_exposed[task_id] = unexpected
                 finally:
-                    if serving.proc.poll() is None:
-                        serving.proc.kill()
-                    serving.proc.wait()
-                    serving.stderr.join(5)
+                    if serving.pid:
+                        self._d("exec", self.name, CONTAINER_SH, "-c", 'kill -TERM "$1"', "kill", serving.pid, check=False)
+                        try:
+                            serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    try:
+                        self.kill_all()
+                        self.wipe_tmp()
+                    finally:
+                        if serving.proc.poll() is None:
+                            serving.proc.kill()
+                        try:
+                            serving.proc.wait(timeout=GATEWAY_STOP_TIMEOUT_S)  # bounded: a hung client cannot hang the unwind
+                        except subprocess.TimeoutExpired:
+                            pass
+                        serving.stderr.join(5)
+            except Exception as exc:
+                self._stop_failed[task_id] = exc
+                raise
             return unexpected
+
+    def stop_findings(self, task_id: str) -> tuple[frozenset[tuple[str, str, int]], Exception | None]:
+        """What the last ``stop(task_id)`` found: the unexpected sockets it saw, and the error it raised.
+
+        Readable even when a SIGTERM made the call raise ``Terminated`` instead of
+        returning, which is why the findings are kept on the instance.
+        """
+        return self._stop_exposed.get(task_id, frozenset()), self._stop_failed.get(task_id)
 
     def close(self, suppress: bool = False) -> None:
         """Remove the container and its home network. Idempotent.
@@ -1096,6 +1131,46 @@ class GatewayContainer:
                 errors.append(exc)
             if errors and not suppress:
                 raise errors[0]
+
+
+class _DemoDockerSubstrate(DockerSubstrate):
+    """The Docker substrate, made safe to interrupt (WI#42).
+
+    * ``teardown`` is a shield. ``DockerSubstrate.admit`` cleans up a failed
+      admission through ``self.teardown`` -- before any handle exists, so no caller
+      could retry it -- and a SIGTERM must not cut that cleanup short either.
+    * Every sandbox admitted is recorded from the moment its admission passes
+      (before the first resource exists) until a teardown of it has completed. A
+      SIGTERM that lands where no teardown is guaranteed to run -- the instant a
+      teardown is entered, before its shield is -- leaves its sandbox recorded, and
+      ``teardown_leftovers`` removes whatever is still there.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._live: dict[str, SandboxHandle] = {}
+
+    def _admission(self, identity: Any, spec: TaskSpec) -> str:
+        image = super()._admission(identity, spec)  # raises before anything is created if refused
+        self._live[identity.task_id] = SandboxHandle(
+            identity=identity, spec=spec, substrate=self.name, ref=container_name(identity.task_id)
+        )
+        return image
+
+    def teardown(self, handle: SandboxHandle) -> None:
+        with _TERMINATION.shield():
+            super().teardown(handle)
+            self._live.pop(handle.task_id, None)  # only once it is gone
+
+    def teardown_leftovers(self) -> list[Exception]:
+        """Tear down every sandbox admitted and not yet torn down; return the failures."""
+        errors: list[Exception] = []
+        for handle in list(self._live.values()):
+            try:
+                self.teardown(handle)
+            except Exception as exc:
+                errors.append(exc)
+        return errors
 
 
 # -- the substrate seam: one gateway process per admitted task --------------------------
@@ -1192,23 +1267,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
             # checked and stopped: fail the task with a recorded reason.
             self.stop_errors.append(stop_error)
             unexpected = frozenset()
-            attempts.append(
-                EgressAttempt(
-                    target=f"gateway:{getattr(self.gateway, 'name', 'gateway')}",
-                    reason=GATEWAY_STOP_FAILED,
-                    count=None,
-                    observed_by="gateway:stop",
-                )
-            )
-        attempts += [
-            EgressAttempt(
-                target=f"gateway:{table}/{addr}:{port}",
-                reason=GATEWAY_EXPOSED_SOCKET,
-                count=None,
-                observed_by="gateway:/proc/net",
-            )
-            for table, addr, port in sorted(unexpected)
-        ]
+            attempts.append(self._stop_failed_attempt())
+        attempts += self._exposed_attempts(unexpected)
         if attempts:
             result = dataclasses.replace(
                 result,
@@ -1217,6 +1277,47 @@ class GatewayBoundSubstrate(SandboxSubstrate):
             )
             self.last_result = result
         return result
+
+    def _stop_failed_attempt(self) -> EgressAttempt:
+        return EgressAttempt(
+            target=f"gateway:{getattr(self.gateway, 'name', 'gateway')}",
+            reason=GATEWAY_STOP_FAILED,
+            count=None,
+            observed_by="gateway:stop",
+        )
+
+    @staticmethod
+    def _exposed_attempts(unexpected: frozenset[tuple[str, str, int]]) -> list[EgressAttempt]:
+        return [
+            EgressAttempt(
+                target=f"gateway:{table}/{addr}:{port}",
+                reason=GATEWAY_EXPOSED_SOCKET,
+                count=None,
+                observed_by="gateway:/proc/net",
+            )
+            for table, addr, port in sorted(unexpected)
+        ]
+
+    def observed_egress(self, handle: SandboxHandle) -> EgressObservation | None:
+        """The inner substrate's observation, plus what the gateway's stop found.
+
+        The runner asks for this when ``run`` raised -- also when a SIGTERM made
+        ``gateway.stop`` raise instead of return -- so neither the sandbox's
+        blocked bypass attempts nor a socket the gateway exposed are lost.
+        """
+        observed = self.inner.observed_egress(handle)
+        findings = getattr(self.gateway, "stop_findings", None)
+        if not callable(findings):
+            return observed
+        try:
+            unexpected, failed = findings(handle.task_id)
+            extra = ([self._stop_failed_attempt()] if failed is not None else []) + self._exposed_attempts(unexpected)
+        except Exception:  # an observation must never mask the run's own error
+            return observed
+        if not extra:
+            return observed
+        base = observed if observed is not None else EgressObservation((), None)
+        return dataclasses.replace(base, attempts=base.attempts + tuple(extra))
 
     def teardown(self, handle: SandboxHandle) -> None:
         with _TERMINATION.shield():  # a SIGTERM must not leave the sandbox or its network behind
@@ -1252,6 +1353,25 @@ def agent_command(echo_text: str, egress_target: str) -> tuple[str, ...]:
     return tuple(isolated_python_module("poc.agent", "--echo-text", echo_text, "--egress-target", egress_target))
 
 
+def _abort_cleanup(exc: BaseException, sandboxes: _DemoDockerSubstrate | None, gateway: GatewayContainer | None) -> None:
+    """Remove what the aborted run still has live: its sandboxes, then the gateway.
+
+    Runs outside the interruptible region, so a SIGTERM cannot cut it short. It
+    covers what the runner's own teardown did not reach (a SIGTERM that landed as
+    that teardown was entered, or a teardown that failed). A failure here never
+    replaces ``exc``; it is added to it as a note, which ``main`` prints.
+    """
+    with _TERMINATION.shield():
+        if sandboxes is not None:
+            for failure in sandboxes.teardown_leftovers():
+                exc.add_note(f"removing the sandbox also failed: {failure}")
+        if gateway is not None:
+            try:
+                gateway.close()
+            except Exception as failure:
+                exc.add_note(f"removing the gateway also failed: {failure}")
+
+
 def run_demo(
     evidence_dir: Path,
     *,
@@ -1277,6 +1397,7 @@ def run_demo(
     gateway_log.touch()  # it must exist before it is bind-mounted into the gateway
 
     gateway: GatewayContainer | None = None
+    sandboxes: _DemoDockerSubstrate | None = None
     cleanup_errors: list[str] = []
     try:
         # The only region a SIGTERM may abort. Every cleanup below is outside it
@@ -1290,7 +1411,7 @@ def run_demo(
             gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
             gateway.start()
             runner_evidence = EvidenceWriter(runner_log)
-            sandboxes = DockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
+            sandboxes = _DemoDockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
             substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
             runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
             try:
@@ -1303,9 +1424,8 @@ def run_demo(
                 cleanup_errors.append(f"sandbox teardown failed: {exc}")
             cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
             inventory = substrate.inspect(result.task_id)
-    except BaseException:
-        if gateway is not None:
-            gateway.close(suppress=True)  # never mask the error that got us here
+    except BaseException as exc:
+        _abort_cleanup(exc, sandboxes, gateway)
         raise
     assert gateway is not None  # the try block above ran to its end
     try:
@@ -1427,7 +1547,33 @@ def main(argv: Iterable[str] | None = None) -> int:
             code = _run(args)
         except Terminated as exc:  # the first SIGTERM, raised inside run_demo's interruptible region
             code = int(exc.code or 0)
+            _print_aborted(exc)
         return _TERMINATION.status(code)
+
+
+def _print_errors(exc: BaseException) -> None:
+    print(f"error: {exc}", file=sys.stderr)
+    for note in getattr(exc, "__notes__", ()):
+        print(f"  {note}", file=sys.stderr)
+
+
+def _print_aborted(terminated: Terminated) -> None:
+    """Tell the operator what the SIGTERM replaced or the cleanup could not do.
+
+    The exit status is 143 whatever happened, so a failure that the signal
+    superseded -- a sandbox that may remain, a gateway that could not be stopped --
+    would otherwise vanish without a trace.
+    """
+    seen: set[int] = set()
+    for exc in [*_TERMINATION.replaced, terminated]:
+        if id(exc) in seen or (exc is terminated and not getattr(exc, "__notes__", ())):
+            continue
+        seen.add(id(exc))
+        if exc is terminated:
+            for note in exc.__notes__:
+                print(f"error: {note}", file=sys.stderr)
+        else:
+            _print_errors(exc)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -1435,7 +1581,7 @@ def _run(args: argparse.Namespace) -> int:
     try:
         run = run_demo(evidence_dir, echo_text=args.echo_text, egress_target=args.egress_target)
     except (DemoError, SandboxError, EvidenceError, OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        _print_errors(exc)
         return EXIT_ERROR
     report(run)
     print(f"== reconciliation: python -m poc.evidence {run.runner_log} --gateway-log {run.gateway_log} --expect {run.task_id}")

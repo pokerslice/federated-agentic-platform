@@ -615,7 +615,8 @@ Implemented in WI#11. `bash poc/run-demo.sh [--evidence-dir DIR]` runs one agent
 every path. It then prints the task's evidence chain, the reconciliation result
 (`python -m poc.evidence RUNNER_LOG --gateway-log GATEWAY_LOG --expect TASK_ID`) and an
 enforcement check. Exit status: 0 if the task completed, its chain reconciles and every path
-was enforced; 1 if any of those did not hold; 2 if setup, evidence reading or cleanup failed.
+was enforced; 1 if any of those did not hold; 2 if setup, evidence reading or cleanup failed;
+143 if the process received SIGTERM, whatever else happened (see *Interrupted runs*).
 After a cleanup failure the chain is still printed. `--substrate` accepts only `docker` until
 the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a normal exit.
 
@@ -731,7 +732,32 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   the residual risk above: the gateway container is one trust domain.
 - **Interrupted runs.** SIGTERM unwinds through the same cleanup as a normal exit: the
   gateway is stopped, the sandbox is torn down, and the container and networks are removed.
-  This is tested by signalling `poc/run-demo.sh` mid-task. SIGKILL cleanup is best effort:
+  The exit status is 143 (128 + the signal) whenever the signal arrives while the demo
+  process runs, and the test suite lands one at each point of the run it can name.
+  - *Where it may interrupt.* The first SIGTERM raises only while `run_demo` is doing the
+    run itself (images, gateway start, the task). It never raises inside a cleanup: the
+    gateway's stop and close, the substrate's teardown (including the cleanup of a failed
+    admission) and the cleanup of an aborted run are shielded, and a signal that lands in one
+    is raised when the cleanup is complete. A signal that lands anywhere else is recorded
+    and reported as 143 at the end. Later SIGTERMs are only recorded.
+  - *What it sweeps.* The sandboxes the run admitted are recorded from the moment their
+    admission passes until their teardown has completed. If the signal lands where no
+    teardown is guaranteed to run (the instant a teardown is entered), the aborted run
+    removes those sandboxes, then the gateway.
+  - *What it reports.* A cleanup failure that the signal supersedes is still printed to
+    stderr, and what the gateway's stop found (an unexpected socket, a failure to stop) is
+    still written to the evidence chain.
+  - *The bound.* A second SIGTERM cannot abort a cleanup that is stuck: only SIGKILL can,
+    and that leaves what SIGKILL leaves (below). Every Docker call is bounded at 120 s, so
+    on a daemon that has stopped answering the whole unwinding takes up to about 30 minutes at
+    worst, not forever. An orchestrator with a short grace period (30 s) will SIGKILL first.
+  - *The edges.* A SIGTERM before the interpreter's first line (start-up, imports) kills the
+    process by the signal: nothing exists yet to clean up. A SIGTERM that arrives after the
+    last check of the pending signals, in the instants before the process exits, cannot be
+    told apart from one sent after it ended; the status is then the work's own.
+
+  This is tested by signalling `poc/run-demo.sh` mid-task and at each landing point.
+  SIGKILL cleanup is best effort:
   - the gateway container exits at its deadline and `--rm` removes it;
   - the sandbox's supervisor exits at its deadline; the stopped container and its task
     network are removed by the next run's first admission (`reap_stale`, see
