@@ -335,8 +335,8 @@ admitted. The push flow (WI#27, WI#34) replaces local entries with registry dige
 
 *Why one id per platform (WI#43).* The agent image is built **reproducibly**: the same
 build inputs give the same image id on every build for one platform, from any clean
-checkout, with or without the build cache, on any engine that builds the same way
-(below). So `catalogue/images.json` approves the agent image with one local entry per
+checkout, with or without the build cache, on any engine with the classic image store,
+whatever its storage driver or diff mode (below). So `catalogue/images.json` approves the agent image with one local entry per
 platform: linux/arm64 for the operator's Docker Desktop host, linux/amd64 for the
 `quality` workflow's GitHub runner (ubuntu-24.04). A local id cannot be one id for both
 platforms: the layers hold platform binaries (the base image's and the compiled wheels').
@@ -344,12 +344,30 @@ What makes it reproducible (`poc/agent/Dockerfile`, `poc.agent.demo.build_comman
 
 - **Fixed inputs.** The base image is pinned by index digest, and the builder picks the
   platform's manifest from that index. The wheels are pinned by hash, binary only.
+- **One pinned builder writes the layers (WI#43 fix round).** `build_command` runs
+  `docker buildx build` on `demo.BUILDER`. That is a buildx `docker-container` builder
+  running `demo.BUILDKIT_IMAGE` (`moby/buildkit:v0.27.1`, pinned by index digest). Its
+  `docker` exporter writes every layer tarball and the image config itself. The engine only
+  loads the result (`docker load`) and keeps the config bytes, so the id is the digest of
+  the config BuildKit wrote. The engine's storage driver never produces a layer. Before
+  this, the build ran on the engine's built-in builder, which took each layer from the
+  storage driver's diff. A *naive-diff* engine wrote the same files as a different tarball,
+  and so gave a different id. Such an engine is `vfs`, or overlay2 with
+  `Native Overlay Diff: false`, as on a kernel with `CONFIG_OVERLAY_FS_REDIRECT_DIR`. That
+  is what failed the first `quality` run on the GitHub runner (Docker 28.0.4, overlay2,
+  `Native Overlay Diff: false`). `ensure_builder` creates the builder when it is missing. It
+  refuses to build on one whose container on this engine is not the pinned image, and the
+  build never falls back to the built-in builder. The builder's name carries the digest, so
+  a new pin gets a new builder. buildx gives a `docker-container` builder the
+  `network.host` entitlement. A build can use it only by asking with `--allow network.host`,
+  and `build_command` never asks.
 - **Fixed time.** `build_command` passes `SOURCE_DATE_EPOCH=0` (`demo.SOURCE_DATE_EPOCH`).
   BuildKit sets the image config's `created` and the history timestamps from it. The
   staging stages refuse to build without it.
-- **No host state in the layer.** The engine's built-in BuildKit exporter (classic image
-  store) does not apply `rewrite-timestamp`, so the Dockerfile does that work itself.
-  Nothing an image adds comes from a context `COPY`, which would keep each checkout's file
+- **No host state in the layer.** The Dockerfile pins every mtime itself. The exporter's
+  `rewrite-timestamp=true` is only a backstop that clamps any later mtime in a layer this
+  build writes to `SOURCE_DATE_EPOCH`. With the staging below it changes nothing today: the
+  ids are the same without it. Nothing an image adds comes from a context `COPY`, which would keep each checkout's file
   mtimes and stamp the directory it writes into with the build time. Nothing comes from a
   `RUN` in a final stage either: a `RUN` leaves directories it only touched in the layer,
   such as `/etc` (BuildKit's `/etc/hosts` mount stub) and `/tmp`. Instead, staging stages
@@ -365,8 +383,8 @@ What makes it reproducible (`poc/agent/Dockerfile`, `poc.agent.demo.build_comman
   rootfs, so Python compiles in memory at every start, which makes each start slower.
   The base image ships no stdlib `.pyc` either.
 - **No build metadata.** `--provenance=false --sbom=false`, `BUILDX_GIT_INFO=0`, and
-  `BUILDX_GIT_LABELS` removed from the build's environment. Otherwise attestations (on a
-  containerd image store) or labels would carry the build time or the checkout's commit.
+  `BUILDX_GIT_LABELS` removed from the build's environment. Otherwise attestations or
+  labels would carry the build time or the checkout's commit.
   There is no `WORKDIR`: BuildKit 0.20 creates a `WORKDIR` directory with the build time,
   and BuildKit 0.27 with `SOURCE_DATE_EPOCH`. Nothing in either image depends on the working
   directory. The sandbox sets its own (`/work`), and the gateway uses absolute paths.
@@ -378,25 +396,39 @@ in the agent image or in its config:
 - `requirements.txt` resolving to different wheels;
 - `poc/agent/{__init__,__main__,plan,stub}.py`;
 - the Dockerfile's `deps`, `agent-files`, `runtime` or `agent` stages;
-- `build_command` (the epoch, the label, the attestation flags);
-- an engine that builds differently: a BuildKit or exporter change in how it writes layers
-  or the config. Docker Engine 29.2.1 (BuildKit 0.27.1) and 28.0.4 (BuildKit 0.20.2, the
-  runner's version) give the same ids.
+- `build_command` (the epoch, the label, the attestation flags, the exporter options);
+- a new `demo.BUILDKIT_IMAGE` pin, if that BuildKit writes layers or the config
+  differently. The engine's version, storage driver and diff mode do not count: the
+  engine's built-in BuildKit is not used.
 
 A change that leaves the image unchanged leaves the id unchanged. Examples are a comment,
 the text of a staging `RUN`, or a lock line that resolves to the same wheels: the staging
 stages are not in the image's history. The `gateway-files` and `gateway` stages do not
-affect the agent image. **Engine requirement:** the classic image store, with overlay2
-using native diff (`docker info`: `Storage Driver: overlay2`, `Native Overlay Diff: true`).
-The operator's Docker Desktop meets it. That the GitHub runner (Docker 28.0.4 on Ubuntu
-24.04) meets it is expected but unverified until the first green `quality` run. A *naive-diff*
-engine writes the same files in a different order, and so gives a different id. Such an
-engine is the `vfs` driver, or overlay2 on a kernel with `CONFIG_OVERLAY_FS_REDIRECT_DIR`
-(measured: the linux/amd64 id differs on Docker 28.0.4 with `vfs`). On the containerd
-image store, `Id` is a manifest digest, not the config digest. Either way the id is not on
-the file, and admission refuses the task (`IMAGE_NOT_ALLOWLISTED`). It fails closed, never
-open. The preflight test's failure message prints the engine's storage details for that
-case.
+affect the agent image. **Engine requirement:** the classic image store, where `Id` is the
+config digest, and the buildx plugin, which makes the builder. The storage driver and its
+diff mode do not matter. The fix round measured this with the derivation below, from two
+clean checkouts per engine, each with a fresh builder. It used five engines: Docker Desktop
+29.2.1 (overlay2, native diff) and four Docker 28.0.4 daemons run as Docker-in-Docker. The
+four were overlay2 with native diff, overlay2 with `Native Overlay Diff: false`, `vfs`, and
+rootless overlay2 (`userxattr`). Every engine gave the same id for each platform. A
+buildx v0.23.0 client (the one shipped with Docker 28.0.4) gave the same ids as v0.32.1.
+
+To make the naive-diff daemon, the VM kernel's `/sys/module/overlay/parameters/redirect_dir`
+was set to `Y` while that daemon started, and set back to `N` once it was up. The daemon's
+log then says `Not using native diff for overlay2 ... kernel has
+CONFIG_OVERLAY_FS_REDIRECT_DIR enabled`. That is the GitHub runner's mode: Docker 28.0.4,
+overlay2, `Native Overlay Diff: false`. As a positive control, the build before this fix
+round (the engine's built-in builder) on that daemon gives `sha256:9ce691b1…` for
+linux/amd64, exactly the id the runner built. It gives `0cfb…`/`5e8c…` on the native-diff
+daemon.
+
+BuildKit's own layer differ gives the same ids whichever way it runs: with the overlayfs
+snapshotter, with that snapshotter's overlay differ off
+(`BUILDKIT_DEBUG_FORCE_OVERLAY_DIFF=false`, so the walking differ), and with the native
+snapshotter. On the containerd image store, `Id` is a manifest digest, not the config
+digest. The id is then not on the file, and admission refuses the task
+(`IMAGE_NOT_ALLOWLISTED`). It fails closed, never open. The preflight test's failure message
+prints the engine's storage details for that case.
 
 *Re-deriving both entries* (tracked work, on the operator's host, from a clean checkout of
 the commit to approve; never from a CI run's output. CI never approves an image it built):
@@ -406,8 +438,10 @@ python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux
 python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux/amd64"))'  # QEMU emulation
 ```
 
-Run each twice, once from a second fresh checkout. Each run is a `--no-cache` build through
-`build_command`, tagged `fa-poc-agent:<build digest>-<platform>` so it never stands in for
+Run each twice, once from a second fresh checkout. Before each run, remove the builder
+(`docker buildx rm` with the `demo.BUILDER` name) so no BuildKit state carries over. The
+first build then creates the builder again and pulls the pinned BuildKit. Each run is a
+`--no-cache` build through `build_command`, tagged `fa-poc-agent:<build digest>-<platform>` so it never stands in for
 the demo's own tag. Both runs must print the same id. Put each id in its platform's entry,
 and its `purpose` records the platform and how the id was derived.
 `tests/test_demo.py` then checks three things on every run, CI included. The demo's build

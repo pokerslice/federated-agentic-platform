@@ -136,6 +136,17 @@ IMAGE_LABEL = "fa.demo-image"
 # fixed unix time, so a rebuild of the same inputs gives the same image id
 # (WI#43). Changing it changes every approved agent image id.
 SOURCE_DATE_EPOCH = 0
+# The one BuildKit that builds both images, pinned by index digest (WI#43 fix
+# round). It runs as a buildx docker-container builder and writes the layer
+# tarballs itself, with its own layer differ. The engine only loads the result
+# (`docker load`), so the image id no longer depends on the engine's storage
+# driver or its diff mode (overlay2 native or naive diff, vfs): the engine's
+# built-in builder took each layer from the storage driver's diff, and a naive
+# diff writes a different tarball. Changing the pin can change every approved
+# agent image id. The builder's name carries the digest, so a new pin gets a
+# new builder.
+BUILDKIT_IMAGE = "moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368"
+BUILDER = f"fa-poc-buildkit-{BUILDKIT_IMAGE.rsplit(':', 1)[1][:12]}"
 
 GATEWAY_LABEL = "fa.gateway"
 GATEWAY_DEADLINE_LABEL = "fa.gateway.deadline"  # unix time after which the container and its network are stale
@@ -377,15 +388,22 @@ def build_command(
     The one build command for every host: the operator's, the CI runner's, and
     the derivation of the approved agent image ids (``derive_agent_image_id``).
     The fixed SOURCE_DATE_EPOCH, the Dockerfile's staging and the attestations
-    left off make the image id a function of the build inputs and the platform
-    (poc/agent/Dockerfile; docs/poc-design.md, "Image allowlist"). ``platform``
-    None builds for the engine's own platform.
+    left off make the image id a function of the build inputs and the platform;
+    the pinned BuildKit (``BUILDER``, ``ensure_builder``) writing the layers and
+    the ``docker`` exporter loading them make it independent of the engine's
+    storage driver (poc/agent/Dockerfile; docs/poc-design.md, "Image
+    allowlist"). ``platform`` None builds for the builder's own platform.
     """
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*", ref):
+        # It goes into the exporter's comma-separated --output value.
+        raise ValueError(f"not a plain image ref: {ref!r}")
     argv = [
-        "build", "--file", str(root / DOCKERFILE), "--target", target, "--tag", ref,
+        "buildx", "build", "--builder", BUILDER,
+        "--file", str(root / DOCKERFILE), "--target", target,
         "--label", f"{IMAGE_LABEL}={target}",
         "--build-arg", f"SOURCE_DATE_EPOCH={SOURCE_DATE_EPOCH}",
         "--provenance=false", "--sbom=false",
+        "--output", f"type=docker,name={ref},rewrite-timestamp=true",
     ]
     if platform is not None:
         argv += ["--platform", platform]
@@ -394,11 +412,52 @@ def build_command(
     return [*argv, str(root)]
 
 
+def builder_command() -> list[str]:
+    """``docker`` argv that creates and starts ``BUILDER`` on the engine (pure)."""
+    return [
+        "buildx", "create", "--name", BUILDER, "--driver", "docker-container",
+        "--driver-opt", f"image={BUILDKIT_IMAGE}", "--bootstrap",
+    ]
+
+
+def builder_container() -> str:
+    """The container buildx runs ``BUILDER``'s one node in."""
+    return f"buildx_buildkit_{BUILDER}0"
+
+
+def ensure_builder(docker_bin: str = "docker") -> None:
+    """Create ``BUILDER`` unless it exists, start it, and check it runs the pinned BuildKit.
+
+    Raises ``DemoError`` when it cannot be created or started, or when its
+    container on this engine is not ``BUILDKIT_IMAGE`` (a builder of that name
+    made some other way, or bound to another engine): the build never falls
+    back to the engine's built-in builder, whose layers depend on the storage
+    driver.
+    """
+    if _docker(docker_bin, "buildx", "inspect", BUILDER, check=False).returncode != 0:
+        created = _docker(docker_bin, *builder_command(), check=False, timeout=BUILD_TIMEOUT_S)
+        # A concurrent build may have created it first; only a builder that is still missing is an error.
+        if created.returncode != 0 and _docker(docker_bin, "buildx", "inspect", BUILDER, check=False).returncode != 0:
+            raise DemoError(f"cannot create the buildx builder {BUILDER}: {created.stderr.strip()[-2000:]}")
+    _docker(docker_bin, "buildx", "inspect", "--bootstrap", BUILDER, timeout=BUILD_TIMEOUT_S)
+    image = _docker(
+        docker_bin, "container", "inspect", "--format", "{{.Config.Image}}", builder_container(), check=False
+    )
+    if image.returncode != 0 or image.stdout.strip() != BUILDKIT_IMAGE:
+        found = image.stdout.strip() or image.stderr.strip()[-500:]
+        raise DemoError(
+            f"buildx builder {BUILDER} does not run the pinned BuildKit {BUILDKIT_IMAGE} on this engine "
+            f"(its container {builder_container()}: {found!r}); remove it with "
+            f"`docker buildx rm {BUILDER}` and build again"
+        )
+
+
 def build_image(
     target: str, ref: str, docker_bin: str = "docker", root: Path = REPO_ROOT,
     platform: str | None = None, no_cache: bool = False,
 ) -> str:
-    """Build one image target as ``ref``; returns its image id."""
+    """Build one image target as ``ref`` with the pinned builder; returns its image id."""
+    ensure_builder(docker_bin)
     # BuildKit honours Dockerfile.dockerignore. No git details of the checkout
     # (BUILDX_GIT_LABELS would put them in the image's labels, so in its id).
     env = {k: v for k, v in os.environ.items() if k != "BUILDX_GIT_LABELS"}
@@ -411,7 +470,8 @@ def derive_agent_image_id(platform: str, docker_bin: str = "docker", root: Path 
     """Build the agent image for ``platform`` from scratch (no build cache); returns its id.
 
     How a catalogue/images.json entry for the agent image is derived for review,
-    on the operator's host, never read from a CI run. The image is tagged
+    on the operator's host, never read from a CI run. The builder is fresh or
+    reused; ``--no-cache`` keeps its cache out either way. The image is tagged
     ``fa-poc-agent:<build digest>-<platform>``, apart from the tag the demo uses,
     so a foreign-platform build never stands in for the demo's own image.
     """

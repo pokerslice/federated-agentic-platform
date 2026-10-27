@@ -11,17 +11,23 @@
 # to them never enters an image. poc/agent/demo.py lists the same files
 # (AGENT_FILES, GATEWAY_FILES), tags the images with a digest of exactly them,
 # and tests/test_demo.py keeps this Dockerfile, its .dockerignore and those
-# lists equal. No `# syntax=` line: the builder's own Dockerfile frontend is
-# used, so no frontend image is pulled at build time.
+# lists equal. No `# syntax=` line: the pinned BuildKit's own Dockerfile
+# frontend is used, so no frontend image is pulled at build time.
 #
 # Reproducible (WI#43): one set of build inputs gives one image id per platform,
-# on every build, on every host whose engine builds the same way (see
+# on every build, on every host with the classic image store (see
 # docs/poc-design.md, "Image allowlist"). catalogue/images.json approves the
 # agent image by that id. Build only through poc/agent/demo.py (build_command):
 # it passes the fixed SOURCE_DATE_EPOCH that the staging stages require, which
 # also fixes every timestamp in the image config and history. What makes it
 # reproducible here:
 #
+#   * The pinned BuildKit (demo.BUILDKIT_IMAGE, a buildx docker-container
+#     builder) writes every layer tarball itself and the engine only loads the
+#     result, so the engine's storage driver and its diff mode (overlay2 native
+#     or naive diff, vfs) never shape a layer. The engine's built-in builder
+#     took each layer from the storage driver's diff, and a naive diff wrote
+#     the same files as a different tarball, so a different id.
 #   * The base is pinned by index digest; the builder picks the platform's
 #     manifest from it. The wheels are pinned by hash, binary only.
 #   * Nothing an image adds comes from a context COPY or a RUN in the final
@@ -39,7 +45,10 @@
 #   * The context reaches the staging stages as a read-only bind mount
 #     (filtered by Dockerfile.dockerignore), never as a layer.
 #   * The default build attestations are off (demo.py: --provenance=false
-#     --sbom=false); on a containerd image store they would carry build times.
+#     --sbom=false); they would carry build times. The exporter also clamps
+#     any later mtime in a layer this build writes to SOURCE_DATE_EPOCH
+#     (rewrite-timestamp=true); with the staging below that changes nothing
+#     today, and it guards a future step that forgets to.
 #
 # The sandbox substrate needs a POSIX sh (with trap and read) and sleep in the
 # agent image; the Debian base provides both.
