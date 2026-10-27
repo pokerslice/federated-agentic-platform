@@ -568,31 +568,95 @@ def test_dockerfile_and_build_command_make_the_image_id_reproducible():
     assert runs == []  # an image's own layer is the staged tree alone
     root = Path("/repo")
     argv = demo_mod.build_command("agent", "fa-poc-agent:t", root)
+    # The pinned BuildKit writes the layers and the engine only loads them (WI#43 fix round): no
+    # `docker build` on the engine's built-in builder, whose layers come from the storage driver's diff.
     assert argv == [
-        "build", "--file", "/repo/poc/agent/Dockerfile", "--target", "agent", "--tag", "fa-poc-agent:t",
+        "buildx", "build", "--builder", demo_mod.BUILDER,
+        "--file", "/repo/poc/agent/Dockerfile", "--target", "agent",
         "--label", "fa.demo-image=agent", "--build-arg", "SOURCE_DATE_EPOCH=0",
-        "--provenance=false", "--sbom=false", "/repo",
+        "--provenance=false", "--sbom=false",
+        "--output", "type=docker,name=fa-poc-agent:t,rewrite-timestamp=true", "/repo",
     ]
     assert demo_mod.SOURCE_DATE_EPOCH == 0
     derive = demo_mod.build_command("agent", "fa-poc-agent:t", root, platform="linux/amd64", no_cache=True)
     assert derive == [*argv[:-1], "--platform", "linux/amd64", "--no-cache", "/repo"]
+    for ref in ("fa-poc-agent:t,push=true", "fa-poc-agent", "fa-poc-agent:t name=x", 'fa-poc-agent:"t"', ""):
+        with pytest.raises(ValueError, match="not a plain image ref"):
+            demo_mod.build_command("agent", ref, root)
+
+
+def test_builder_is_the_pinned_buildkit():
+    """WI#43 fix round: one BuildKit, pinned by index digest, named after that digest."""
+    assert re.fullmatch(r"moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", demo_mod.BUILDKIT_IMAGE)
+    digest = demo_mod.BUILDKIT_IMAGE.rsplit(":", 1)[1]
+    assert demo_mod.BUILDER == f"fa-poc-buildkit-{digest[:12]}"
+    assert demo_mod.builder_command() == [
+        "buildx", "create", "--name", demo_mod.BUILDER, "--driver", "docker-container",
+        "--driver-opt", f"image={demo_mod.BUILDKIT_IMAGE}", "--bootstrap",
+    ]
+    assert demo_mod.builder_container() == f"buildx_buildkit_{demo_mod.BUILDER}0"
+
+
+def _fake_builder_docker(calls, *, exists=True, create_rc=0, container_image=None, container_rc=0):
+    """A ``demo._docker`` stand-in for the builder checks and one build."""
+    image = demo_mod.BUILDKIT_IMAGE if container_image is None else container_image
+
+    def fake(docker_bin, *args, check=True, timeout=0.0, env=None):
+        calls.append((args, env))
+        rc, out = 0, ""
+        if args[:2] == ("buildx", "inspect") and args[2] != "--bootstrap":
+            rc = 0 if exists else 1
+        elif args[:2] == ("buildx", "create"):
+            rc = create_rc
+        elif args[:2] == ("container", "inspect"):
+            rc, out = container_rc, image + "\n"
+        elif args[:2] == ("image", "inspect"):
+            out = "sha256:" + "a" * 64 + "\n"
+        if check and rc != 0:
+            raise demo_mod.DemoError(f"docker {' '.join(args[:2])} failed")
+        return subprocess.CompletedProcess([docker_bin, *args], rc, out, "boom" if rc else "")
+
+    return fake
 
 
 def test_build_image_runs_the_build_command_without_git_labels(monkeypatch):
     calls = []
-
-    def fake(docker_bin, *args, check=True, timeout=0.0, env=None):
-        calls.append((args, env))
-        return subprocess.CompletedProcess([docker_bin, *args], 0, "sha256:" + "a" * 64 + "\n", "")
-
-    monkeypatch.setattr(demo_mod, "_docker", fake)
+    monkeypatch.setattr(demo_mod, "_docker", _fake_builder_docker(calls))
     monkeypatch.setenv("BUILDX_GIT_LABELS", "full")
     monkeypatch.setenv("BUILDX_GIT_INFO", "1")
     assert demo_mod.build_image("agent", "fa-poc-agent:t", root=Path("/repo")) == "sha256:" + "a" * 64
-    (build, env), (inspect_args, _) = calls
+    args = [a for a, _ in calls]
+    assert args[:3] == [
+        ("buildx", "inspect", demo_mod.BUILDER),
+        ("buildx", "inspect", "--bootstrap", demo_mod.BUILDER),
+        ("container", "inspect", "--format", "{{.Config.Image}}", demo_mod.builder_container()),
+    ]
+    (build, env), (inspect_args, _) = calls[3:]
     assert list(build) == demo_mod.build_command("agent", "fa-poc-agent:t", Path("/repo"))
     assert "BUILDX_GIT_LABELS" not in env and env["BUILDX_GIT_INFO"] == "0" and env["DOCKER_BUILDKIT"] == "1"
     assert inspect_args == ("image", "inspect", "--format", "{{.Id}}", "fa-poc-agent:t")
+
+
+def test_ensure_builder_creates_the_pinned_builder_when_missing(monkeypatch):
+    calls = []
+    monkeypatch.setattr(demo_mod, "_docker", _fake_builder_docker(calls, exists=False))
+    demo_mod.ensure_builder()
+    assert [a for a, _ in calls][:2] == [("buildx", "inspect", demo_mod.BUILDER), tuple(demo_mod.builder_command())]
+
+
+@pytest.mark.parametrize("fault", ["create-fails", "other-image", "no-container"])
+def test_ensure_builder_never_builds_on_another_builder(monkeypatch, fault):
+    """A builder that cannot be made, or is not the pinned BuildKit on this engine, stops the build."""
+    calls = []
+    fake = {
+        "create-fails": _fake_builder_docker(calls, exists=False, create_rc=1),
+        "other-image": _fake_builder_docker(calls, container_image="moby/buildkit:latest"),
+        "no-container": _fake_builder_docker(calls, container_rc=1),
+    }[fault]
+    monkeypatch.setattr(demo_mod, "_docker", fake)
+    with pytest.raises(demo_mod.DemoError, match="cannot create|does not run the pinned BuildKit"):
+        demo_mod.build_image("agent", "fa-poc-agent:t", root=Path("/repo"))
+    assert not any(a[:2] == ("buildx", "build") for a, _ in calls)
 
 
 def test_dockerignore_allows_exactly_the_build_inputs():
@@ -1089,8 +1153,10 @@ def test_preflight_built_agent_image_is_on_the_image_allowlist(images):
             f"rebuilt agent image id {images.agent_id!r} ({images.agent}) is not on catalogue/images.json -- "
             "the agent image builds reproducibly, so either its inputs changed (derive and approve the new "
             "per-platform ids under tracked work; see docs/poc-design.md, 'Image allowlist') or this engine "
-            "builds differently from the one the entries were derived on (it must use the classic image store "
-            "with overlay2 native diff). Until then the sandbox substrate refuses to admit the demo task. "
+            "stores the image differently from the one the entries were derived on. The pinned BuildKit "
+            f"({demo_mod.BUILDKIT_IMAGE}) writes the layers, so the storage driver and its diff mode do not "
+            "matter, but the engine must use the classic image store, where the id is the image config's "
+            "digest. Until then the sandbox substrate refuses to admit the demo task. "
             f"Engine: {engine.stdout.strip() or engine.stderr.strip()}"
         )
 
