@@ -336,10 +336,11 @@ admitted. The push flow (WI#27, WI#34) replaces local entries with registry dige
 *Why one id per platform (WI#43).* The agent image is built **reproducibly**: the same
 build inputs give the same image id on every build for one platform, from any clean
 checkout, with or without the build cache, on any engine with the classic image store,
-whatever its storage driver or diff mode (below). So `catalogue/images.json` approves the agent image with one local entry per
-platform: linux/arm64 for the operator's Docker Desktop host, linux/amd64 for the
-`quality` workflow's GitHub runner (ubuntu-24.04). A local id cannot be one id for both
-platforms: the layers hold platform binaries (the base image's and the compiled wheels').
+whatever its storage driver or diff mode (below). So `catalogue/images.json` approves the
+agent image with one local entry per platform: linux/arm64 for the operator's Docker
+Desktop host, linux/amd64 for the `quality` workflow's GitHub runner (ubuntu-24.04). A
+local id cannot be one id for both platforms: the layers hold platform binaries (the base
+image's and the compiled wheels').
 What makes it reproducible (`poc/agent/Dockerfile`, `poc.agent.demo.build_command`):
 
 - **Fixed inputs.** The base image is pinned by index digest, and the builder picks the
@@ -355,22 +356,41 @@ What makes it reproducible (`poc/agent/Dockerfile`, `poc.agent.demo.build_comman
   and so gave a different id. Such an engine is `vfs`, or overlay2 with
   `Native Overlay Diff: false`, as on a kernel with `CONFIG_OVERLAY_FS_REDIRECT_DIR`. That
   is what failed the first `quality` run on the GitHub runner (Docker 28.0.4, overlay2,
-  `Native Overlay Diff: false`). `ensure_builder` creates the builder when it is missing. It
-  refuses to build on one whose container on this engine is not the pinned image, and the
-  build never falls back to the built-in builder. The builder's name carries the digest, so
-  a new pin gets a new builder. buildx gives a `docker-container` builder the
-  `network.host` entitlement. A build can use it only by asking with `--allow network.host`,
-  and `build_command` never asks.
+  `Native Overlay Diff: false`).
+- **Only that builder (fix round 2, security L1).** `ensure_builder` runs before every
+  build. When buildx has no record of the builder, it creates one with `builder_command`,
+  which only records it. Then, before the builder starts, it checks buildx's own record of
+  it: the instance file under the buildx config directory (`BUILDX_CONFIG`, else `buildx`
+  under the docker CLI's config directory). The record must be exactly what
+  `builder_command` makes. That is the `docker-container` driver and exactly one node, on
+  the endpoint buildx records for the current docker context. `BUILDKIT_IMAGE` is the only
+  driver option, so there is no `network=host`. The daemon flags are buildx's default only
+  (`demo.BUILDER_FLAGS`), so no other entitlement is allowed. There is no buildkitd config
+  file and no platform override. buildx reuses a container with the node's name if one
+  exists, so the container is checked after the start as well. It must run the pinned
+  image, both by name and by the image id that name resolves to on this engine. It must run
+  `buildkitd` with the default flags only, have its state volume as its only mount, and not
+  be on the host's network. Anything else stops the build and names the remedy
+  (`docker buildx rm` with the `demo.BUILDER` name). The build never falls back to the
+  built-in builder. The builder's name carries the digest, so a new pin gets a new builder.
+  The image tag covers the pin too, so a new pin rebuilds. buildx records
+  `--allow-insecure-entitlement=network.host` as a `docker-container` builder's default
+  daemon flag; the builder's instance file shows it for a builder that `builder_command`
+  made. A build can use it only by asking with `--allow network.host`, and `build_command`
+  never asks. Build steps run in the builder container's own network namespace (BuildKit
+  reports its worker network as `host`, meaning the container's). That container is on the
+  engine's default bridge.
 - **Fixed time.** `build_command` passes `SOURCE_DATE_EPOCH=0` (`demo.SOURCE_DATE_EPOCH`).
   BuildKit sets the image config's `created` and the history timestamps from it. The
   staging stages refuse to build without it.
 - **No host state in the layer.** The Dockerfile pins every mtime itself. The exporter's
   `rewrite-timestamp=true` is only a backstop that clamps any later mtime in a layer this
   build writes to `SOURCE_DATE_EPOCH`. With the staging below it changes nothing today: the
-  ids are the same without it. Nothing an image adds comes from a context `COPY`, which would keep each checkout's file
-  mtimes and stamp the directory it writes into with the build time. Nothing comes from a
-  `RUN` in a final stage either: a `RUN` leaves directories it only touched in the layer,
-  such as `/etc` (BuildKit's `/etc/hosts` mount stub) and `/tmp`. Instead, staging stages
+  ids are the same without it. Nothing an image adds comes from a context `COPY`, which
+  would keep each checkout's file mtimes and stamp the directory it writes into with the
+  build time. Nothing comes from a `RUN` in a final stage either: a `RUN` leaves
+  directories it only touched in the layer, such as `/etc` (BuildKit's `/etc/hosts` mount
+  stub) and `/tmp`. Instead, staging stages
   (`deps`, `agent-files`, `gateway-files`) read the context through a read-only bind mount.
   They assemble under `/out` exactly the files an image adds, with fixed modes (umask
   `0022`, `install -m 0644`), owned by root, and with every mtime set to
@@ -406,29 +426,55 @@ the text of a staging `RUN`, or a lock line that resolves to the same wheels: th
 stages are not in the image's history. The `gateway-files` and `gateway` stages do not
 affect the agent image. **Engine requirement:** the classic image store, where `Id` is the
 config digest, and the buildx plugin, which makes the builder. The storage driver and its
-diff mode do not matter. The fix round measured this with the derivation below, from two
-clean checkouts per engine, each with a fresh builder. It used five engines: Docker Desktop
-29.2.1 (overlay2, native diff) and four Docker 28.0.4 daemons run as Docker-in-Docker. The
-four were overlay2 with native diff, overlay2 with `Native Overlay Diff: false`, `vfs`, and
-rootless overlay2 (`userxattr`). Every engine gave the same id for each platform. A
-buildx v0.23.0 client (the one shipped with Docker 28.0.4) gave the same ids as v0.32.1.
+diff mode do not matter. This was measured with the derivation below on five engines.
+One was Docker Desktop 29.2.1 (overlay2, native diff). The other four were Docker 28.0.4
+daemons run as Docker-in-Docker: overlay2 with native diff, overlay2 with
+`Native Overlay Diff: false`, `vfs`, and rootless overlay2 (`userxattr`). On each engine,
+two clean checkouts each gave the same id for each platform. Each build ran on a fresh
+builder with no cache, and every engine gave the same pair of ids. The docker CLI 28.0.4
+and buildx v0.23.0 that ship in the `docker:28.0.4-dind` image were also run inside the
+naive-diff daemon. They gave the same ids as the operator's buildx v0.32.1, and the builder
+they made passes `ensure_builder`'s record and container checks.
+
+*The standing builder (fix round 2).* The builder outlives a demo run. Its container
+(`buildx_buildkit_` + `demo.BUILDER` + `0`) and its state volume (the same name with
+`_state`), which holds the BuildKit cache, stay on the engine. buildx starts the container
+privileged, with restart policy `unless-stopped`, so it comes back when the engine
+restarts. The demo's stale sweep (`sweep_stale`) leaves the builder alone. It is not a
+per-run resource, holds no task state, and the next build reuses it. Removing it on every
+run would only mean pulling BuildKit again and building with no cache each time. The
+container and volume carry no `fa.*` label. buildx has no option to label them (the
+`docker-container` driver takes no labels), so they are known by buildx's fixed names.
+Remove them with `docker buildx rm` and the `demo.BUILDER` name.
+`derive_agent_image_id` does that itself before each derivation. A new pin leaves the old
+pin's builder behind, to be removed the same way. The builder changes where the build gets
+its inputs. buildx has the engine pull `BUILDKIT_IMAGE` when it starts the builder. The
+base image and the wheels are then fetched by BuildKit inside the builder container,
+straight from Docker Hub and PyPI. The engine's registry mirrors and its own proxy setting
+do not apply to those fetches. BuildKit's own registry settings would need a buildkitd
+config file, which the record check refuses. A host that can reach Docker Hub only through
+a mirror cannot build the demo images as they are.
 
 To make the naive-diff daemon, the VM kernel's `/sys/module/overlay/parameters/redirect_dir`
-was set to `Y` while that daemon started, and set back to `N` once it was up. The daemon's
-log then says `Not using native diff for overlay2 ... kernel has
-CONFIG_OVERLAY_FS_REDIRECT_DIR enabled`. That is the GitHub runner's mode: Docker 28.0.4,
-overlay2, `Native Overlay Diff: false`. As a positive control, the build before this fix
-round (the engine's built-in builder) on that daemon gives `sha256:9ce691b1…` for
-linux/amd64, exactly the id the runner built. It gives `0cfb…`/`5e8c…` on the native-diff
-daemon.
+was set to `Y` while that daemon started, and set back to `N` as soon as it answered (18 s
+in fix round 2). The daemon's log then says `Not using native diff for overlay2 ... kernel
+has CONFIG_OVERLAY_FS_REDIRECT_DIR enabled`. That is the GitHub runner's mode: Docker
+28.0.4, overlay2, `Native Overlay Diff: false`. As a positive control, the build from
+before the fix round (84f35fb: `docker build` on the engine's built-in builder) was run on
+that daemon. It gives `sha256:9ce691b1…` for linux/amd64, exactly the id the runner built,
+and `sha256:84fbe24b…` for linux/arm64. On the native-diff Docker 28.0.4 daemon the same
+build gives `5e8c…` and `0cfb…`.
 
-BuildKit's own layer differ gives the same ids whichever way it runs: with the overlayfs
-snapshotter, with that snapshotter's overlay differ off
-(`BUILDKIT_DEBUG_FORCE_OVERLAY_DIFF=false`, so the walking differ), and with the native
-snapshotter. On the containerd image store, `Id` is a manifest digest, not the config
-digest. The id is then not on the file, and admission refuses the task
-(`IMAGE_NOT_ALLOWLISTED`). It fails closed, never open. The preflight test's failure message
-prints the engine's storage details for that case.
+BuildKit's own layer differ gives the same ids whichever way it runs. This was measured on
+Docker Desktop, from one clean checkout each, in three modes: the overlayfs snapshotter
+(with its overlay differ), the same snapshotter with the overlay differ off
+(`BUILDKIT_DEBUG_FORCE_OVERLAY_DIFF=false`, so the walking differ), and the native
+snapshotter (`--oci-worker-snapshotter=native`).
+
+On the containerd image store, `Id` is a manifest digest, not the config digest. The id is
+then not on the file, and admission refuses the task (`IMAGE_NOT_ALLOWLISTED`). It fails
+closed, never open. The preflight test's failure message prints the engine's storage
+details for that case.
 
 *Re-deriving both entries* (tracked work, on the operator's host, from a clean checkout of
 the commit to approve; never from a CI run's output. CI never approves an image it built):
@@ -438,11 +484,12 @@ python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux
 python -c 'from poc.agent.demo import derive_agent_image_id as d; print(d("linux/amd64"))'  # QEMU emulation
 ```
 
-Run each twice, once from a second fresh checkout. Before each run, remove the builder
-(`docker buildx rm` with the `demo.BUILDER` name) so no BuildKit state carries over. The
-first build then creates the builder again and pulls the pinned BuildKit. Each run is a
-`--no-cache` build through `build_command`, tagged `fa-poc-agent:<build digest>-<platform>` so it never stands in for
-the demo's own tag. Both runs must print the same id. Put each id in its platform's entry,
+Run each twice, once from a second fresh checkout. `derive_agent_image_id` removes the
+builder (`docker buildx rm` with the `demo.BUILDER` name) and makes a fresh one before it
+builds, so no BuildKit state carries over. Run it while no other build uses the builder.
+Each run is a `--no-cache` build through `build_command` on that fresh builder. It is
+tagged `fa-poc-agent:<build digest>-<platform>`, so it never stands in for the demo's own
+tag. Both runs must print the same id. Put each id in its platform's entry,
 and its `purpose` records the platform and how the id was derived.
 `tests/test_demo.py` then checks three things on every run, CI included. The demo's build
 is on the file (the preflight test). A second build with no cache gives the same id. A
@@ -876,7 +923,8 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
     by label: gateway containers and home networks past their `fa.gateway.deadline` label,
     and task networks whose sandbox is gone and that are older than 300 s.
 
-  Live resources from a concurrent run are never touched.
+  Live resources from a concurrent run are never touched. The sweep also leaves the standing
+  BuildKit builder alone (*Image allowlist*, "The standing builder").
 - **Images** (`poc/agent/Dockerfile`, targets `agent` and `gateway`). They are built
   reproducibly, through `build_command` only (see *Image allowlist*). Each staging stage
   names its files one by one: the agent image holds `poc/agent/{__init__,__main__,plan,stub}.py`. The
@@ -887,11 +935,12 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   `# syntax=` frontend directive. Wheels are installed with `--require-hashes` from
   `poc/agent/requirements.txt`, which pins a sha256 for every Linux x86_64/aarch64 wheel. The
   hashes come from PyPI's metadata when the pins were set (trust on first use). The tag is
-  a digest of exactly the build inputs. The first run builds both images, which needs
-  network access. The sandbox substrate is given the agent image's **id**
-  (`DemoImages.agent_id`), not its tag, and admits it only because that id is a local
-  entry on `catalogue/images.json` (see *Image allowlist*). A rebuild that changes the
-  id is refused until tracked work approves it.
+  a digest of exactly the build inputs and the BuildKit pin (`demo.BUILDKIT_IMAGE`). The
+  first run builds both images, which needs network access. It also creates the standing
+  builder that later runs reuse (*Image allowlist*, "The standing builder"). The sandbox
+  substrate is given the agent image's **id** (`DemoImages.agent_id`), not its tag, and
+  admits it only because that id is a local entry on `catalogue/images.json` (see *Image
+  allowlist*). A rebuild that changes the id is refused until tracked work approves it.
 
 `tests/test_demo.py` runs `poc/run-demo.sh` once and asserts every scenario on the merged
 evidence and on Docker's own inventory. Where a scenario is about what the task received
@@ -2175,11 +2224,24 @@ rg-lf-agent-poc -n vm-lf-push` omitted for brevity):
    --hash=sha256:...`, installed with `pip install --no-index --require-hashes
    --only-binary=:all:`, so the build never asks `pypi.org` (not reachable) for anything. WI#34
    converts the lock files and Dockerfile to that form.
-4. Build: `docker build -f poc/agent/Dockerfile --target gateway -t
+4. Build with plain `docker build` on the engine's built-in builder: `docker build -f
+   poc/agent/Dockerfile --target gateway -t
    <gateway-acr>.azurecr.io/fa-poc-gateway:<git-sha> .` or `--target agent -t
-   <sandbox-acr>.azurecr.io/fa-poc-agent:<git-sha>`, with `build_command`'s arguments
-   (`--build-arg SOURCE_DATE_EPOCH=0 --provenance=false --sbom=false`; since WI#43 the
-   Dockerfile refuses to build without the epoch). **Never `--network host`**, for
+   <sandbox-acr>.azurecr.io/fa-poc-agent:<git-sha>`, adding
+   `--build-arg SOURCE_DATE_EPOCH=0 --provenance=false --sbom=false` (since WI#43 the
+   Dockerfile refuses to build without the epoch). **Never run `build_command`,
+   `ensure_builder` or any `docker buildx create` on this VM** (WI#43 fix round 2, security
+   L2). Since the WI#43 fix round, `build_command` builds on a `docker-container` builder,
+   and the gate does not cover one. buildx gives that builder the `network.host`
+   entitlement by default. Its BuildKit runs in its own container, where `daemon.json`'s
+   entitlement settings do not apply. Starting it pulls `moby/buildkit` from Docker Hub,
+   which `build-host` does not admit. The gate's refused host-network build proves the
+   refusal for the built-in builder only. So the pushed image is built by the engine's
+   built-in BuildKit, and its digest is the registry's, not a local id from the WI#43
+   derivation. Building it the way the demo does is future work under WI#34. It needs the
+   gate extended to the `docker-container` builder: no `network.host` entitlement (explicit
+   `--buildkitd-flags` without it), no `network=host` driver option, and the BuildKit image
+   mirrored into the private registry. **Never `--network host`**, for
    `docker build` or `docker run`, on this VM: the daemon refuses host networking for build
    steps (entitlement off, enforced by BuildKit, which buildx makes the builder; the gate shows
    the refusal), and the runbook never asks for it elsewhere; the gate's own refused build is
