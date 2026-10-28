@@ -596,6 +596,8 @@ def ensure_builder(docker_bin: str = "docker") -> None:
         )
 
 
+# DEFERRED: WI#47 (round-2 residuals: require buildx rm to succeed and the container and state volume to be
+# gone; state the builder checks' scope; buildkitd.default.toml diagnostics; docs precision).
 def remove_builder(docker_bin: str = "docker") -> None:
     """Remove ``BUILDER`` (its record, container and state volume, so its cache) if it exists."""
     removed = _docker(docker_bin, "buildx", "rm", BUILDER, check=False, timeout=BUILD_TIMEOUT_S)
