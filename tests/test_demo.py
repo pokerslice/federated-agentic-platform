@@ -581,8 +581,41 @@ def test_dockerfile_and_build_command_make_the_image_id_reproducible():
     derive = demo_mod.build_command("agent", "fa-poc-agent:t", root, platform="linux/amd64", no_cache=True)
     assert derive == [*argv[:-1], "--platform", "linux/amd64", "--no-cache", "/repo"]
     for ref in ("fa-poc-agent:t,push=true", "fa-poc-agent", "fa-poc-agent:t name=x", 'fa-poc-agent:"t"', ""):
-        with pytest.raises(ValueError, match="not a plain image ref"):
+        with pytest.raises(demo_mod.DemoError, match="not a plain image ref"):
             demo_mod.build_command("agent", ref, root)
+
+
+# Every ref the demo and the derivation build, and refs of the same shape.
+PLAIN_REFS = (
+    "fa-poc-agent:0123456789abcdef", "fa-poc-gateway:0123456789abcdef",
+    "fa-poc-agent:0123456789abcdef-linux-amd64", "fa-poc-agent:0123456789abcdef-rebuild-0a1b2c3d",
+    "fa-poc-agent:0123456789abcdef-agent-source", "registry.example/team_x/fa.agent:v1.2_X",
+)
+# One character that is not plain, alone: each would reach the exporter's --output value.
+NOT_PLAIN_CHARACTERS = (",", "=", " ", "\t", "\n", '"', "'", ";", "$", "@", "\\", "{", "\0")
+
+
+@pytest.mark.parametrize("ref", PLAIN_REFS)
+def test_build_command_takes_a_plain_ref_into_the_output_value(ref):
+    argv = demo_mod.build_command("agent", ref, Path("/repo"))
+    assert argv[argv.index("--output") + 1] == f"type=docker,name={ref},rewrite-timestamp=true"
+
+
+@pytest.mark.parametrize("char", NOT_PLAIN_CHARACTERS)
+@pytest.mark.parametrize("where", ["repository", "tag", "end"])
+def test_build_command_refuses_one_character_that_is_not_plain(char, where):
+    """A lone ``,`` would add an exporter option (``,push=true`` needs ``=`` too, so test each alone)."""
+    ref = {
+        "repository": f"fa-poc{char}agent:t", "tag": f"fa-poc-agent:t{char}x", "end": f"fa-poc-agent:t{char}",
+    }[where]
+    with pytest.raises(demo_mod.DemoError, match="not a plain image ref"):
+        demo_mod.build_command("agent", ref, Path("/repo"))
+
+
+@pytest.mark.parametrize("ref", ["fa-poc-agent:t:x", "fa-poc-agent:t/x", "Fa-poc-agent:t", "-fa:t", "fa:-t", "fa:.t"])
+def test_build_command_refuses_a_ref_that_is_not_one_repository_and_one_tag(ref):
+    with pytest.raises(demo_mod.DemoError, match="not a plain image ref"):
+        demo_mod.build_command("agent", ref, Path("/repo"))
 
 
 def test_builder_is_the_pinned_buildkit():
@@ -590,73 +623,385 @@ def test_builder_is_the_pinned_buildkit():
     assert re.fullmatch(r"moby/buildkit:v\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", demo_mod.BUILDKIT_IMAGE)
     digest = demo_mod.BUILDKIT_IMAGE.rsplit(":", 1)[1]
     assert demo_mod.BUILDER == f"fa-poc-buildkit-{digest[:12]}"
+    # Only the record: the start (and its pull) is ensure_builder's own step, with its own error.
     assert demo_mod.builder_command() == [
         "buildx", "create", "--name", demo_mod.BUILDER, "--driver", "docker-container",
-        "--driver-opt", f"image={demo_mod.BUILDKIT_IMAGE}", "--bootstrap",
+        "--driver-opt", f"image={demo_mod.BUILDKIT_IMAGE}",
     ]
     assert demo_mod.builder_container() == f"buildx_buildkit_{demo_mod.BUILDER}0"
+    assert demo_mod.BUILDER_FLAGS == ("--allow-insecure-entitlement=network.host",)
 
 
-def _fake_builder_docker(calls, *, exists=True, create_rc=0, container_image=None, container_rc=0):
-    """A ``demo._docker`` stand-in for the builder checks and one build."""
-    image = demo_mod.BUILDKIT_IMAGE if container_image is None else container_image
+ENDPOINT = "desktop-linux"
+BUILDKIT_ID = "sha256:" + "b" * 64
 
-    def fake(docker_bin, *args, check=True, timeout=0.0, env=None):
-        calls.append((args, env))
-        rc, out = 0, ""
-        if args[:2] == ("buildx", "inspect") and args[2] != "--bootstrap":
-            rc = 0 if exists else 1
-        elif args[:2] == ("buildx", "create"):
-            rc = create_rc
+
+def _good_record(endpoint: str = ENDPOINT) -> dict[str, Any]:
+    """buildx's record of the builder builder_command makes (as buildx v0.32.1 writes it)."""
+    return {
+        "Name": demo_mod.BUILDER, "Driver": "docker-container",
+        "Nodes": [{
+            "Name": f"{demo_mod.BUILDER}0", "Endpoint": endpoint, "Platforms": None,
+            "DriverOpts": {"image": demo_mod.BUILDKIT_IMAGE},
+            "Flags": ["--allow-insecure-entitlement=network.host"], "Files": None,
+        }],
+        "Dynamic": False,
+    }
+
+
+def _good_container() -> dict[str, Any]:
+    """The parts of ``docker container inspect`` of the builder's container that are checked."""
+    return {
+        "Path": "buildkitd", "Args": ["--allow-insecure-entitlement=network.host"], "Image": BUILDKIT_ID,
+        "Config": {"Image": demo_mod.BUILDKIT_IMAGE, "Entrypoint": ["buildkitd"]},
+        "HostConfig": {"NetworkMode": "bridge", "Privileged": True},
+        "Mounts": [{
+            "Type": "volume", "Name": f"{demo_mod.builder_container()}_state", "Destination": "/var/lib/buildkit",
+            "Driver": "local", "RW": True,
+        }],
+    }
+
+
+def test_builder_checks_accept_the_builder_builder_command_makes():
+    assert demo_mod.builder_record_problems(_good_record(), ENDPOINT) == []
+    assert demo_mod.builder_record_problems(_good_record("unix:///var/run/docker.sock"), "unix:///var/run/docker.sock") == []
+    unset = _good_record()
+    unset["Nodes"][0].update(Platforms=[], Files={})
+    assert demo_mod.builder_record_problems(unset, ENDPOINT) == []  # null and empty alike
+    assert demo_mod.builder_container_problems(_good_container(), BUILDKIT_ID) == []
+    default_mode = _good_container()
+    default_mode["HostConfig"]["NetworkMode"] = "default"
+    assert demo_mod.builder_container_problems(default_mode, BUILDKIT_ID) == []
+
+
+PINNED_TAG, PINNED_DIGEST = demo_mod.BUILDKIT_IMAGE.split("@")
+OTHER_DIGEST = "sha256:" + "0" * 64
+
+
+def _node(**fields: Any) -> dict[str, Any]:
+    return {**_good_record()["Nodes"][0], **fields}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("Name", "fa-poc-buildkit-other"),
+        ("Driver", "docker"),
+        ("Driver", "remote"),
+        ("Driver", "kubernetes"),
+        ("Dynamic", True),
+        ("Extra", "x"),
+        # Exactly one node: an appended node (on this engine or another) is refused.
+        ("Nodes", []),
+        ("Nodes", None),
+        ("Nodes", "node"),
+        ("Nodes", [_node(), _node(Name=f"{demo_mod.BUILDER}1")]),
+        ("Nodes", [_node(), _node(Name=f"{demo_mod.BUILDER}1", Endpoint="tcp://10.0.0.1:2375")]),
+        ("Nodes", [_node(Name=f"{demo_mod.BUILDER}1")]),
+        # The node is on this engine, not another endpoint (a decoy container here would not help).
+        ("Nodes", [_node(Endpoint="tcp://10.0.0.1:2375")]),
+        ("Nodes", [_node(Endpoint=ENDPOINT + "-x")]),
+        ("Nodes", [_node(Endpoint=ENDPOINT[:-1])]),
+        ("Nodes", [_node(Endpoint="")]),
+        # The pinned image, with its digest, as the only driver option.
+        ("Nodes", [_node(DriverOpts={"image": PINNED_TAG})]),
+        ("Nodes", [_node(DriverOpts={"image": f"{PINNED_TAG}@{OTHER_DIGEST}"})]),
+        ("Nodes", [_node(DriverOpts={"image": demo_mod.BUILDKIT_IMAGE + "0"})]),
+        ("Nodes", [_node(DriverOpts={"image": "moby/buildkit:latest"})]),
+        ("Nodes", [_node(DriverOpts={})]),
+        ("Nodes", [_node(DriverOpts={"image": demo_mod.BUILDKIT_IMAGE, "network": "host"})]),
+        ("Nodes", [_node(DriverOpts={"image": demo_mod.BUILDKIT_IMAGE, "env.BUILDKIT_DEBUG_FORCE_OVERLAY_DIFF": "false"})]),
+        # buildx's default flags only: no other entitlement, no other daemon setting.
+        ("Nodes", [_node(Flags=["--allow-insecure-entitlement=network.host",
+                                "--allow-insecure-entitlement=security.insecure"])]),
+        ("Nodes", [_node(Flags=["--allow-insecure-entitlement=security.insecure"])]),
+        ("Nodes", [_node(Flags=["--allow-insecure-entitlement=network.host", "--oci-worker-snapshotter=native"])]),
+        ("Nodes", [_node(Flags=["--allow-insecure-entitlement=network.host "])]),
+        ("Nodes", [_node(Flags=[])]),
+        ("Nodes", [_node(Files={"buildkitd.toml": "aW5zZWN1cmUtZW50aXRsZW1lbnRzID0gWyJuZXR3b3JrLmhvc3QiXQ=="})]),
+        ("Nodes", [_node(Platforms=[{"architecture": "amd64", "os": "linux"}])]),
+        ("Nodes", [_node(Name=f"{demo_mod.BUILDER}0", Extra="x")]),
+        ("Nodes", [{k: v for k, v in _node().items() if k != "DriverOpts"}]),
+    ],
+)
+def test_builder_record_check_rejects_each_deviation(key, value):
+    """Security L1 (WI#43 fix round 2): buildx's record of the builder, not one container, is checked."""
+    record = _good_record()
+    record[key] = value
+    assert demo_mod.builder_record_problems(record, ENDPOINT) != []
+
+
+@pytest.mark.parametrize("record", [None, [], "fa-poc-buildkit", {}])
+def test_builder_record_check_rejects_what_is_not_a_record(record):
+    assert demo_mod.builder_record_problems(record, ENDPOINT) != []
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("Config", "Image"), PINNED_TAG),  # the pinned image without its digest
+        (("Config", "Image"), f"{PINNED_TAG}@{OTHER_DIGEST}"),
+        (("Config", "Image"), demo_mod.BUILDKIT_IMAGE + "0"),  # not a prefix match
+        (("Config", "Image"), "moby/buildkit:latest"),
+        (("Config", "Image"), None),
+        (("Image",), "sha256:" + "c" * 64),  # the right name on an image that is not the pinned one here
+        (("Image",), BUILDKIT_ID + "0"),
+        (("Path",), "sh"),
+        (("Args",), ["--allow-insecure-entitlement=network.host", "--allow-insecure-entitlement=security.insecure"]),
+        (("Args",), ["--allow-insecure-entitlement=network.host", "--config", "/etc/buildkit/buildkitd.toml"]),
+        (("Args",), []),
+        (("HostConfig", "NetworkMode"), "host"),
+        (("HostConfig", "NetworkMode"), "container:other"),
+        (("HostConfig", "NetworkMode"), None),
+        (("Mounts",), []),
+        (("Mounts",), [*_good_container()["Mounts"], {"Type": "bind", "Name": "", "Destination": "/host"}]),
+        (("Mounts",), [{"Type": "volume", "Name": "other_state", "Destination": "/var/lib/buildkit"}]),
+        (("Mounts",), [{"Type": "bind", "Name": f"{demo_mod.builder_container()}_state",
+                        "Destination": "/var/lib/buildkit"}]),
+    ],
+)
+def test_builder_container_check_rejects_each_deviation(path, value):
+    container = _good_container()
+    target = container
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    assert demo_mod.builder_container_problems(container, BUILDKIT_ID) != []
+
+
+@pytest.mark.parametrize("buildkit_id", ["", "moby/buildkit", BUILDKIT_ID[:-1]])
+def test_builder_container_check_needs_the_pinned_image_resolved_here(buildkit_id):
+    container = _good_container()
+    container["Image"] = buildkit_id  # equal, but not an image id
+    assert demo_mod.builder_container_problems(container, buildkit_id) != []
+
+
+class _FakeBuildx:
+    """A ``demo._docker`` stand-in: buildx keeps its record under ``BUILDX_CONFIG`` (``tmp_path``)."""
+
+    def __init__(self, config: Path, *, record: Any = "good", create_rc: int = 0, create_records: Any = "good",
+                 start_rc: int = 0, container: Any = "good", rm_rc: int = 0, rm_removes: bool = True):
+        self.config, self.calls = config, []
+        self.create_rc, self.create_records, self.start_rc = create_rc, create_records, start_rc
+        self.container, self.rm_rc, self.rm_removes = container, rm_rc, rm_removes
+        if record is not None:
+            self.write(record)
+
+    @property
+    def path(self) -> Path:
+        return self.config / "instances" / demo_mod.BUILDER
+
+    def write(self, record: Any) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(_good_record() if record == "good" else record))
+
+    def __call__(self, docker_bin, *args, check=True, timeout=0.0, env=None):
+        self.calls.append((args, env))
+        rc, out, err = 0, "", ""
+        if args[:2] == ("buildx", "create"):
+            rc, err = self.create_rc, "ERROR: create failed" if self.create_rc else ""
+            if self.create_records is not None:
+                self.write(self.create_records)  # created here, or by a concurrent build
+        elif args[:2] == ("context", "inspect"):
+            out = json.dumps([{"Name": ENDPOINT, "Endpoints": {"docker": {"Host": "unix:///x.sock"}}}])
+        elif args[:3] == ("buildx", "inspect", "--bootstrap"):
+            rc, err = self.start_rc, "ERROR: pull access denied" if self.start_rc else ""
         elif args[:2] == ("container", "inspect"):
-            rc, out = container_rc, image + "\n"
+            if self.container is None:
+                rc, err = 1, "Error: No such container"
+            else:
+                out = json.dumps([_good_container() if self.container == "good" else self.container])
+        elif args[:2] == ("image", "inspect") and args[-1] == demo_mod.BUILDKIT_IMAGE:
+            out = BUILDKIT_ID + "\n"
         elif args[:2] == ("image", "inspect"):
             out = "sha256:" + "a" * 64 + "\n"
+        elif args[:2] == ("buildx", "rm"):
+            rc = self.rm_rc
+            if self.rm_removes and self.path.exists():
+                self.path.unlink()
         if check and rc != 0:
-            raise demo_mod.DemoError(f"docker {' '.join(args[:2])} failed")
-        return subprocess.CompletedProcess([docker_bin, *args], rc, out, "boom" if rc else "")
+            raise demo_mod.DemoError(f"docker {' '.join(args[:2])} failed: {err}")
+        return subprocess.CompletedProcess([docker_bin, *args], rc, out, err)
 
-    return fake
+    def args(self) -> list[tuple[str, ...]]:
+        return [a for a, _ in self.calls]
 
 
-def test_build_image_runs_the_build_command_without_git_labels(monkeypatch):
-    calls = []
-    monkeypatch.setattr(demo_mod, "_docker", _fake_builder_docker(calls))
+@pytest.fixture
+def buildx(monkeypatch, tmp_path):
+    """Install a ``_FakeBuildx`` built by the returned factory."""
+    monkeypatch.setenv("BUILDX_CONFIG", str(tmp_path / "buildx"))
+
+    def make(**kwargs: Any) -> _FakeBuildx:
+        fake = _FakeBuildx(tmp_path / "buildx", **kwargs)
+        monkeypatch.setattr(demo_mod, "_docker", fake)
+        return fake
+
+    return make
+
+
+CHECKS = [
+    ("context", "inspect"),
+    ("buildx", "inspect", "--bootstrap", demo_mod.BUILDER),
+    ("container", "inspect", demo_mod.builder_container()),
+    ("image", "inspect", "--format", "{{.Id}}", demo_mod.BUILDKIT_IMAGE),
+]
+
+
+def test_buildx_config_dir_is_where_buildx_keeps_its_records(monkeypatch, tmp_path):
+    monkeypatch.delenv("BUILDX_CONFIG", raising=False)
+    monkeypatch.delenv("DOCKER_CONFIG", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert demo_mod.buildx_config_dir() == tmp_path / ".docker" / "buildx"
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "cfg"))
+    assert demo_mod.buildx_config_dir() == tmp_path / "cfg" / "buildx"
+    monkeypatch.setenv("BUILDX_CONFIG", str(tmp_path / "bx"))
+    assert demo_mod.buildx_config_dir() == tmp_path / "bx"
+    monkeypatch.setenv("BUILDX_CONFIG", "")
+    assert demo_mod.buildx_config_dir() == tmp_path / "cfg" / "buildx"
+
+
+@pytest.mark.parametrize(
+    ("name", "host", "endpoint"),
+    [
+        ("desktop-linux", "unix:///Users/x/.docker/run/docker.sock", "desktop-linux"),
+        ("default", "unix:///var/run/docker.sock", "unix:///var/run/docker.sock"),  # the GitHub runner
+        ("default", "tcp://127.0.0.1:2375", "tcp://127.0.0.1:2375"),  # DOCKER_HOST
+    ],
+)
+def test_builder_endpoint_is_the_one_buildx_records_for_the_current_context(monkeypatch, name, host, endpoint):
+    def fake(docker_bin, *args, **kwargs):
+        assert args == ("context", "inspect")
+        out = json.dumps([{"Name": name, "Endpoints": {"docker": {"Host": host}}}])
+        return subprocess.CompletedProcess([docker_bin, *args], 0, out, "")
+
+    monkeypatch.setattr(demo_mod, "_docker", fake)
+    assert demo_mod.current_builder_endpoint() == endpoint
+
+
+@pytest.mark.parametrize("out", ["", "[]", "{}", '[{"Name": "a"}, {"Name": "b"}]', '[{"Name": "x"}]',
+                                 '[{"Name": "", "Endpoints": {"docker": {"Host": "h"}}}]'])
+def test_builder_endpoint_refuses_an_unreadable_context(monkeypatch, out):
+    monkeypatch.setattr(
+        demo_mod, "_docker", lambda docker_bin, *args, **kw: subprocess.CompletedProcess(args, 0, out, "")
+    )
+    with pytest.raises(demo_mod.DemoError, match="current docker context"):
+        demo_mod.current_builder_endpoint()
+
+
+def test_build_image_runs_the_build_command_without_git_labels(buildx, monkeypatch):
+    fake = buildx()
     monkeypatch.setenv("BUILDX_GIT_LABELS", "full")
     monkeypatch.setenv("BUILDX_GIT_INFO", "1")
     assert demo_mod.build_image("agent", "fa-poc-agent:t", root=Path("/repo")) == "sha256:" + "a" * 64
-    args = [a for a, _ in calls]
-    assert args[:3] == [
-        ("buildx", "inspect", demo_mod.BUILDER),
-        ("buildx", "inspect", "--bootstrap", demo_mod.BUILDER),
-        ("container", "inspect", "--format", "{{.Config.Image}}", demo_mod.builder_container()),
-    ]
-    (build, env), (inspect_args, _) = calls[3:]
+    assert fake.args()[:4] == CHECKS  # a recorded builder is reused, after its checks
+    (build, env), (inspect_args, _) = fake.calls[4:]
     assert list(build) == demo_mod.build_command("agent", "fa-poc-agent:t", Path("/repo"))
     assert "BUILDX_GIT_LABELS" not in env and env["BUILDX_GIT_INFO"] == "0" and env["DOCKER_BUILDKIT"] == "1"
     assert inspect_args == ("image", "inspect", "--format", "{{.Id}}", "fa-poc-agent:t")
 
 
-def test_ensure_builder_creates_the_pinned_builder_when_missing(monkeypatch):
-    calls = []
-    monkeypatch.setattr(demo_mod, "_docker", _fake_builder_docker(calls, exists=False))
+def test_ensure_builder_creates_the_pinned_builder_when_missing(buildx):
+    fake = buildx(record=None)
     demo_mod.ensure_builder()
-    assert [a for a, _ in calls][:2] == [("buildx", "inspect", demo_mod.BUILDER), tuple(demo_mod.builder_command())]
+    assert fake.args() == [tuple(demo_mod.builder_command()), *CHECKS]
+    assert json.loads(fake.path.read_text()) == _good_record()
 
 
-@pytest.mark.parametrize("fault", ["create-fails", "other-image", "no-container"])
-def test_ensure_builder_never_builds_on_another_builder(monkeypatch, fault):
-    """A builder that cannot be made, or is not the pinned BuildKit on this engine, stops the build."""
-    calls = []
-    fake = {
-        "create-fails": _fake_builder_docker(calls, exists=False, create_rc=1),
-        "other-image": _fake_builder_docker(calls, container_image="moby/buildkit:latest"),
-        "no-container": _fake_builder_docker(calls, container_rc=1),
-    }[fault]
-    monkeypatch.setattr(demo_mod, "_docker", fake)
-    with pytest.raises(demo_mod.DemoError, match="cannot create|does not run the pinned BuildKit"):
+def test_ensure_builder_tolerates_a_concurrent_create(buildx):
+    """Another build recorded the builder between the read and the create: that create fails, the build goes on."""
+    fake = buildx(record=None, create_rc=1)
+    demo_mod.ensure_builder()
+    assert fake.args() == [tuple(demo_mod.builder_command()), *CHECKS]
+
+
+def test_ensure_builder_reports_a_create_that_records_nothing(buildx):
+    fake = buildx(record=None, create_rc=1, create_records=None)
+    with pytest.raises(demo_mod.DemoError, match="cannot create the buildx builder .*ERROR: create failed"):
+        demo_mod.ensure_builder()
+    assert fake.args() == [tuple(demo_mod.builder_command())]
+    fake = buildx(record=None, create_rc=0, create_records=None)  # e.g. buildx keeps its records elsewhere
+    with pytest.raises(demo_mod.DemoError, match="cannot create the buildx builder .*no record in"):
+        demo_mod.ensure_builder()
+
+
+def test_ensure_builder_reports_a_start_that_fails_as_itself(buildx):
+    """N5: the pull or start error is surfaced, never taken for a concurrent create."""
+    fake = buildx(record=None, start_rc=1)
+    with pytest.raises(demo_mod.DemoError, match="cannot start the buildx builder .*pull access denied"):
+        demo_mod.ensure_builder()
+    assert ("container", "inspect", demo_mod.builder_container()) not in fake.args()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["other-record", "appended-node", "other-endpoint", "loosened-flags", "network-host", "not-json",
+     "concurrent-other", "other-image", "image-without-digest", "decoy-container", "no-container"],
+)
+def test_ensure_builder_never_builds_on_another_builder(buildx, fault):
+    """A builder that is not the pinned BuildKit on this engine, or cannot be checked, stops the build."""
+    other_node = {**_good_record()["Nodes"][0], "Name": f"{demo_mod.BUILDER}1", "Endpoint": "tcp://10.0.0.1:2375"}
+    good = _good_record()
+    records = {
+        "other-record": {**good, "Driver": "docker"},
+        "appended-node": {**good, "Nodes": [*good["Nodes"], other_node]},
+        "other-endpoint": {**good, "Nodes": [{**good["Nodes"][0], "Endpoint": "tcp://10.0.0.1:2375"}]},
+        "loosened-flags": {**good, "Nodes": [{**good["Nodes"][0], "Flags": [
+            "--allow-insecure-entitlement=network.host", "--allow-insecure-entitlement=security.insecure"]}]},
+        "network-host": {**good, "Nodes": [{**good["Nodes"][0], "DriverOpts": {
+            "image": demo_mod.BUILDKIT_IMAGE, "network": "host"}}]},
+    }
+    container = _good_container()
+    if fault in records:
+        fake = buildx(record=records[fault])
+    elif fault == "not-json":
+        fake = buildx(record=None)
+        fake.path.parent.mkdir(parents=True)
+        fake.path.write_text("{")
+    elif fault == "concurrent-other":  # a concurrent create recorded some other builder
+        fake = buildx(record=None, create_rc=1, create_records=records["other-endpoint"])
+    elif fault == "other-image":
+        fake = buildx(container={**container, "Config": {"Image": "moby/buildkit:latest"}})
+    elif fault == "image-without-digest":
+        fake = buildx(container={**container, "Config": {"Image": PINNED_TAG}})
+    elif fault == "decoy-container":
+        fake = buildx(container={**container, "Image": "sha256:" + "c" * 64})
+    else:
+        fake = buildx(container=None)
+    with pytest.raises(demo_mod.DemoError, match="is not the pinned BuildKit builder|does not run the pinned BuildKit|not JSON"):
         demo_mod.build_image("agent", "fa-poc-agent:t", root=Path("/repo"))
-    assert not any(a[:2] == ("buildx", "build") for a, _ in calls)
+    assert not any(a[:2] == ("buildx", "build") for a in fake.args())
+    if fault in records or fault in ("not-json", "concurrent-other"):
+        # A foreign record is refused before it is started: buildx never runs its container.
+        assert not any(a[:3] == ("buildx", "inspect", "--bootstrap") for a in fake.args())
+
+
+def test_derive_agent_image_id_builds_on_a_fresh_builder(buildx, tmp_path):
+    """The approval path removes the builder and makes it again, so no BuildKit state carries over."""
+    root = tmp_path / "src"
+    for rel in demo_mod.build_inputs():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes((REPO_ROOT / rel).read_bytes())
+    fake = buildx()
+    assert demo_mod.derive_agent_image_id("linux/amd64", root=root) == "sha256:" + "a" * 64
+    ref = f"fa-poc-agent:{build_digest(root)}-linux-amd64"
+    assert fake.args()[:2] == [("buildx", "rm", demo_mod.BUILDER), tuple(demo_mod.builder_command())]
+    assert fake.args()[2:6] == CHECKS
+    assert fake.args()[6] == tuple(demo_mod.build_command("agent", ref, root, platform="linux/amd64", no_cache=True))
+
+
+def test_derive_agent_image_id_stops_when_the_builder_cannot_be_removed(buildx, tmp_path):
+    fake = buildx(rm_rc=1, rm_removes=False)
+    with pytest.raises(demo_mod.DemoError, match="cannot remove the buildx builder"):
+        demo_mod.derive_agent_image_id("linux/arm64", root=REPO_ROOT)
+    assert fake.args() == [("buildx", "rm", demo_mod.BUILDER)]
+
+
+def test_derive_agent_image_id_goes_on_when_there_was_no_builder(buildx):
+    """``buildx rm`` of a missing builder fails; there is nothing to remove, so that is fine."""
+    fake = buildx(record=None, rm_rc=1)
+    assert demo_mod.derive_agent_image_id("linux/arm64") == "sha256:" + "a" * 64
+    assert fake.args()[:2] == [("buildx", "rm", demo_mod.BUILDER), tuple(demo_mod.builder_command())]
 
 
 def test_dockerignore_allows_exactly_the_build_inputs():
@@ -683,7 +1028,7 @@ def test_dockerfile_supply_chain_pins():
         assert re.search(r"--hash=sha256:[0-9a-f]{64}", entry), entry
 
 
-def test_image_tag_tracks_exactly_the_build_inputs(tmp_path):
+def test_image_tag_tracks_exactly_the_build_inputs(tmp_path, monkeypatch):
     for rel in demo_mod.build_inputs() + ("poc/sandbox/docker/adapter.py",):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_bytes((REPO_ROOT / rel).read_bytes())
@@ -697,6 +1042,9 @@ def test_image_tag_tracks_exactly_the_build_inputs(tmp_path):
         assert build_digest(tmp_path) != before, rel
         before = build_digest(tmp_path)
     assert set(image_refs(tmp_path).values()) == {f"fa-poc-agent:{before}", f"fa-poc-gateway:{before}"}
+    # N2 (WI#43 fix round 2): a new BuildKit pin can write other layers, so it gets a new tag and rebuilds.
+    monkeypatch.setattr(demo_mod, "BUILDKIT_IMAGE", demo_mod.BUILDKIT_IMAGE.split("@")[0] + "@sha256:" + "0" * 64)
+    assert build_digest(tmp_path) != before
 
 
 def test_demo_refuses_a_non_empty_evidence_dir(tmp_path):
