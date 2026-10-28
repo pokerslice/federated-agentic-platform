@@ -144,9 +144,15 @@ SOURCE_DATE_EPOCH = 0
 # built-in builder took each layer from the storage driver's diff, and a naive
 # diff writes a different tarball. Changing the pin can change every approved
 # agent image id. The builder's name carries the digest, so a new pin gets a
-# new builder.
+# new builder, and the image tag (build_digest) covers the pin, so a new pin
+# rebuilds.
 BUILDKIT_IMAGE = "moby/buildkit:v0.27.1@sha256:1e110c71d389d6d24f67b9438e2f7b8da749a6ff407b22a1631e025c95599368"
 BUILDER = f"fa-poc-buildkit-{BUILDKIT_IMAGE.rsplit(':', 1)[1][:12]}"
+# The buildkitd flags buildx records for a docker-container builder created
+# without --buildkitd-flags (builder_command), and so starts its container
+# with: buildx's own default. It only allows a build to ask for host
+# networking; build_command never asks (no --allow network.host).
+BUILDER_FLAGS = ("--allow-insecure-entitlement=network.host",)
 
 GATEWAY_LABEL = "fa.gateway"
 GATEWAY_DEADLINE_LABEL = "fa.gateway.deadline"  # unix time after which the container and its network are stale
@@ -356,8 +362,9 @@ def build_inputs() -> tuple[str, ...]:
 
 
 def build_digest(root: Path = REPO_ROOT) -> str:
-    """Digest of the build inputs: the image tag, so changed code always rebuilds."""
+    """Digest of the build inputs and the BuildKit pin: the image tag, so changed code or a new pin always rebuilds."""
     digest = hashlib.sha256()
+    digest.update(b"buildkit\0" + BUILDKIT_IMAGE.encode("utf-8") + b"\0")
     for rel in build_inputs():
         digest.update(rel.encode("utf-8") + b"\0")
         digest.update(hashlib.sha256((root / rel).read_bytes()).digest())
@@ -396,7 +403,7 @@ def build_command(
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9_][A-Za-z0-9_.-]*", ref):
         # It goes into the exporter's comma-separated --output value.
-        raise ValueError(f"not a plain image ref: {ref!r}")
+        raise DemoError(f"not a plain image ref: {ref!r}")
     argv = [
         "buildx", "build", "--builder", BUILDER,
         "--file", str(root / DOCKERFILE), "--target", target,
@@ -413,10 +420,15 @@ def build_command(
 
 
 def builder_command() -> list[str]:
-    """``docker`` argv that creates and starts ``BUILDER`` on the engine (pure)."""
+    """``docker`` argv that records ``BUILDER`` for the current docker context (pure).
+
+    It only saves buildx's record of the builder; ``ensure_builder`` starts it
+    (pulling ``BUILDKIT_IMAGE``) separately, so a failed start is reported as
+    itself, never mistaken for a concurrent create.
+    """
     return [
         "buildx", "create", "--name", BUILDER, "--driver", "docker-container",
-        "--driver-opt", f"image={BUILDKIT_IMAGE}", "--bootstrap",
+        "--driver-opt", f"image={BUILDKIT_IMAGE}",
     ]
 
 
@@ -425,31 +437,170 @@ def builder_container() -> str:
     return f"buildx_buildkit_{BUILDER}0"
 
 
-def ensure_builder(docker_bin: str = "docker") -> None:
-    """Create ``BUILDER`` unless it exists, start it, and check it runs the pinned BuildKit.
+def buildx_config_dir() -> Path:
+    """Where buildx keeps its builder records, as buildx resolves it.
 
-    Raises ``DemoError`` when it cannot be created or started, or when its
-    container on this engine is not ``BUILDKIT_IMAGE`` (a builder of that name
-    made some other way, or bound to another engine): the build never falls
-    back to the engine's built-in builder, whose layers depend on the storage
-    driver.
+    ``BUILDX_CONFIG``, else ``buildx`` under the docker CLI's config directory
+    (``DOCKER_CONFIG``, else ``~/.docker``). The demo never passes ``--config``.
     """
-    if _docker(docker_bin, "buildx", "inspect", BUILDER, check=False).returncode != 0:
-        created = _docker(docker_bin, *builder_command(), check=False, timeout=BUILD_TIMEOUT_S)
-        # A concurrent build may have created it first; only a builder that is still missing is an error.
-        if created.returncode != 0 and _docker(docker_bin, "buildx", "inspect", BUILDER, check=False).returncode != 0:
-            raise DemoError(f"cannot create the buildx builder {BUILDER}: {created.stderr.strip()[-2000:]}")
-    _docker(docker_bin, "buildx", "inspect", "--bootstrap", BUILDER, timeout=BUILD_TIMEOUT_S)
-    image = _docker(
-        docker_bin, "container", "inspect", "--format", "{{.Config.Image}}", builder_container(), check=False
+    if os.environ.get("BUILDX_CONFIG"):
+        return Path(os.environ["BUILDX_CONFIG"])
+    return Path(os.environ.get("DOCKER_CONFIG") or Path.home() / ".docker") / "buildx"
+
+
+def builder_record() -> Any:
+    """buildx's record of ``BUILDER`` (its instance file), parsed; None when there is none."""
+    path = buildx_config_dir() / "instances" / BUILDER
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise DemoError(f"cannot read the buildx record of {BUILDER} ({path}): {exc}") from exc
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise DemoError(f"the buildx record of {BUILDER} ({path}) is not JSON: {exc}") from exc
+
+
+def current_builder_endpoint(docker_bin: str = "docker") -> str:
+    """The endpoint buildx records for a builder created on the current docker context.
+
+    The context's name, except for the ``default`` context, which buildx records
+    as its docker host (``DOCKER_HOST`` when that is set).
+    """
+    proc = _docker(docker_bin, "context", "inspect")
+    try:
+        (context,) = json.loads(proc.stdout)
+        name, host = context["Name"], context["Endpoints"]["docker"]["Host"]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise DemoError(f"cannot read the current docker context: {proc.stdout.strip()[-500:]!r}") from exc
+    if not isinstance(name, str) or not isinstance(host, str) or not name:
+        raise DemoError(f"cannot read the current docker context: {proc.stdout.strip()[-500:]!r}")
+    return host if name == "default" else name
+
+
+def builder_record_problems(record: Any, endpoint: str) -> list[str]:
+    """What differs, in buildx's record of ``BUILDER``, from what ``builder_command`` records on ``endpoint``.
+
+    Exact, failing closed on anything unexpected: the docker-container driver,
+    exactly one node, on ``endpoint``, with ``BUILDKIT_IMAGE`` as its only
+    driver option (so no ``network=host``), buildx's default daemon flags only
+    (``BUILDER_FLAGS``, so no other entitlement), no buildkitd config file and
+    no platform override. The only normalisation: an unset collection recorded
+    as null or as empty counts as unset (``_norm``).
+    """
+    node = {
+        "Name": f"{BUILDER}0", "Endpoint": endpoint, "Platforms": None,
+        "DriverOpts": {"image": BUILDKIT_IMAGE}, "Flags": list(BUILDER_FLAGS), "Files": None,
+    }
+    want = {"Name": BUILDER, "Driver": "docker-container", "Nodes": [node], "Dynamic": False}
+    if not isinstance(record, dict):
+        return [f"the record is {record!r}"]
+    problems = [f"unexpected field {key!r}" for key in sorted(record.keys() - want.keys())]
+    problems += [
+        f"{key} is {record.get(key)!r}, expected {value!r}"
+        for key, value in want.items() if key != "Nodes" and record.get(key) != value
+    ]
+    nodes = record.get("Nodes")
+    if not isinstance(nodes, list) or len(nodes) != 1 or not isinstance(nodes[0], dict):
+        return [*problems, f"Nodes is {nodes!r}, expected exactly one node"]
+    problems += [f"node field {key!r} is unexpected" for key in sorted(nodes[0].keys() - node.keys())]
+    problems += [
+        f"node {key} is {nodes[0].get(key)!r}, expected {value!r}"
+        for key, value in node.items() if _norm(nodes[0].get(key)) != _norm(value)
+    ]
+    return problems
+
+
+def builder_container_problems(container: Any, buildkit_id: str) -> list[str]:
+    """What differs, in ``docker container inspect`` of ``builder_container()``, from what buildx starts.
+
+    buildx reuses a container of that name if one exists, so its record alone
+    does not decide what runs. Required: the pinned image, by name and by the
+    image id it resolves to on this engine (``buildkit_id``); ``buildkitd`` with
+    ``BUILDER_FLAGS`` only; the builder's state volume as its only mount; not
+    the host's network (build steps share the builder container's network).
+    """
+    if not isinstance(container, dict):
+        return [f"the container is {container!r}"]
+    config, host = container.get("Config") or {}, container.get("HostConfig") or {}
+    mounts = [
+        (m.get("Type"), m.get("Name"), m.get("Destination")) for m in container.get("Mounts") or []
+        if isinstance(m, dict)
+    ]
+    checks = (
+        ("Config.Image", config.get("Image"), BUILDKIT_IMAGE),
+        ("Image", container.get("Image"), buildkit_id),
+        ("Path", container.get("Path"), "buildkitd"),
+        ("Args", container.get("Args"), list(BUILDER_FLAGS)),
+        ("Mounts", mounts, [("volume", f"{builder_container()}_state", "/var/lib/buildkit")]),
     )
-    if image.returncode != 0 or image.stdout.strip() != BUILDKIT_IMAGE:
-        found = image.stdout.strip() or image.stderr.strip()[-500:]
+    problems = [f"{key} is {got!r}, expected {want!r}" for key, got, want in checks if got != want]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", buildkit_id):
+        problems.append(f"the pinned BuildKit resolves to {buildkit_id!r} on this engine, not an image id")
+    if host.get("NetworkMode") not in ("bridge", "default"):
+        problems.append(f"HostConfig.NetworkMode is {host.get('NetworkMode')!r}, expected the default bridge")
+    return problems
+
+
+def ensure_builder(docker_bin: str = "docker") -> None:
+    """Make sure ``BUILDER`` is the pinned BuildKit on this engine, creating and starting it as needed.
+
+    Raises ``DemoError`` when it cannot be created or started, or when buildx's
+    record of it (``builder_record_problems``) or its container on this engine
+    (``builder_container_problems``) is not what ``builder_command`` makes: a
+    builder of that name made some other way, bound to another engine, or with
+    anything that loosens it. The record is checked before the builder is
+    started, so a foreign record never starts a container. The build never
+    falls back to the engine's built-in builder, whose layers depend on the
+    storage driver.
+    """
+    remedy = f"remove it with `docker buildx rm {BUILDER}` and build again"
+    record = builder_record()
+    if record is None:
+        created = _docker(docker_bin, *builder_command(), check=False)
+        record = builder_record()
+        # A concurrent build may have recorded it first; only a builder that is still unrecorded is an error.
+        if record is None:
+            raise DemoError(
+                f"cannot create the buildx builder {BUILDER} (rc {created.returncode}, no record in "
+                f"{buildx_config_dir() / 'instances'}): {created.stderr.strip()[-2000:]}"
+            )
+    endpoint = current_builder_endpoint(docker_bin)
+    problems = builder_record_problems(record, endpoint)
+    if problems:
+        raise DemoError(
+            f"buildx builder {BUILDER} is not the pinned BuildKit builder for this engine ({endpoint}): "
+            f"{'; '.join(problems)}; {remedy}"
+        )
+    started = _docker(docker_bin, "buildx", "inspect", "--bootstrap", BUILDER, check=False, timeout=BUILD_TIMEOUT_S)
+    if started.returncode != 0:
+        raise DemoError(f"cannot start the buildx builder {BUILDER}: {started.stderr.strip()[-2000:]}")
+    inspected = _docker(docker_bin, "container", "inspect", builder_container(), check=False)
+    try:
+        (container,) = json.loads(inspected.stdout) if inspected.returncode == 0 else [None]
+    except (ValueError, TypeError):
+        container = None
+    buildkit_id = _docker(
+        docker_bin, "image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE, check=False
+    ).stdout.strip()
+    problems = (
+        builder_container_problems(container, buildkit_id) if container is not None
+        else [f"no container: {inspected.stderr.strip()[-500:]!r}"]
+    )
+    if problems:
         raise DemoError(
             f"buildx builder {BUILDER} does not run the pinned BuildKit {BUILDKIT_IMAGE} on this engine "
-            f"(its container {builder_container()}: {found!r}); remove it with "
-            f"`docker buildx rm {BUILDER}` and build again"
+            f"(its container {builder_container()}: {'; '.join(problems)}); {remedy}"
         )
+
+
+def remove_builder(docker_bin: str = "docker") -> None:
+    """Remove ``BUILDER`` (its record, container and state volume, so its cache) if it exists."""
+    removed = _docker(docker_bin, "buildx", "rm", BUILDER, check=False, timeout=BUILD_TIMEOUT_S)
+    if builder_record() is not None:
+        raise DemoError(f"cannot remove the buildx builder {BUILDER}: {removed.stderr.strip()[-2000:]}")
 
 
 def build_image(
@@ -470,12 +621,16 @@ def derive_agent_image_id(platform: str, docker_bin: str = "docker", root: Path 
     """Build the agent image for ``platform`` from scratch (no build cache); returns its id.
 
     How a catalogue/images.json entry for the agent image is derived for review,
-    on the operator's host, never read from a CI run. The builder is fresh or
-    reused; ``--no-cache`` keeps its cache out either way. The image is tagged
+    on the operator's host, never read from a CI run. It removes ``BUILDER``
+    first (``remove_builder``), so the build runs on a fresh builder that
+    ``ensure_builder`` creates and checks, with no BuildKit state from an
+    earlier build; ``--no-cache`` keeps any cache out as well. Run it while no
+    other build uses the builder. The image is tagged
     ``fa-poc-agent:<build digest>-<platform>``, apart from the tag the demo uses,
     so a foreign-platform build never stands in for the demo's own image.
     """
     ref = f"{AGENT_IMAGE}:{build_digest(root)}-{platform.replace('/', '-')}"
+    remove_builder(docker_bin)
     return build_image("agent", ref, docker_bin, root, platform=platform, no_cache=True)
 
 
