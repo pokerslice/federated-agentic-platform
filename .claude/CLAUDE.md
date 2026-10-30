@@ -116,9 +116,6 @@ subject to residuals (a) and (b) below.**
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
 - `tests/**`, pytest config, harness config and mock state are protected (WI#22) —
   edits need a work-item context.
-- Mock board gap: `update_item --field System.Description=` does NOT update the item's
-  `.description` (stale-body hazard on re-refine); fixed by direct state patch
-  2026-09-29 — pending mechanism: mock.sh fix + conformance test in dotfiles-claude.
 
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
