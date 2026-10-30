@@ -80,15 +80,17 @@ subject to residuals (a) and (b) below.**
   only the two allowlisted skips: `workflow_dispatch` runs 40635663981 (@eaa95aa) and
   40644851640 (@56f283d) on `feat/reproducible-agent-image`, `pull_request` run 40753130446
   on PR #1 (@aaf0961, the same tree as `main` @82a01a1), and push run 41028136390 on `main`
-  @82a01a1. The standing form of the risk remains: if `quality` ever stops reporting, the
-  only way back is the operator's admin session editing the ruleset (residual (b)).
+  @82a01a1. The standing form of the risk remains: if `quality` stops reporting for a reason
+  a PR cannot fix (an Actions outage, Actions disabled), the only way back is the operator's
+  admin session editing the ruleset (residual (b)). A defect in the workflow or tests can be
+  fixed by a PR, because its own run uses its own workflow (residual (a)).
 - **Proof that GitHub enforces the ruleset (WI#38, 2026-10-30):**
   - PR #2 was deliberately red (a lint failure, run 41032285265). Merge was refused ("the
     base branch policy prohibits the merge") and it was closed unmerged.
   - PR #3, which carries this section, merged with plain `gh pr merge` after its `quality`
     check passed, without `--admin`.
   - A direct push of a new commit to `main` was rejected with GH013: "Changes must be made
-    through a pull request" and "Required status check "quality" is expected".
+    through a pull request" and "Required status check 'quality' is expected".
 
 ## Test Command
 - `pytest` (from repo root; suites live under `tests/`)
