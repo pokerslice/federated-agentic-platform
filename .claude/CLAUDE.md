@@ -21,16 +21,17 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 - **In force since 2026-10-30 (WI#38).** Host: GitHub, private,
   `pokerslice/LF_Federated_Agentic_AI`, with an `origin` remote and the `protect-main`
   ruleset applied (GitHub ruleset id 26195543). `forge.env` names the **github adapter**
-  (`FORGE_PLATFORM=github`, `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only),
-  and forge operations land through it.
+  (`FORGE_PLATFORM=github`, `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only).
 - The ruleset is kept as code in `.github/rulesets/protect-main.json`: a PR is required,
   with 0 required approving reviews; the `quality` check is required, with the strict
   up-to-date policy; force-push and deletion are blocked; there are no bypass actors.
-  The live ruleset matches the file; GitHub adds its own defaults for fields the file
-  leaves unset (all three merge methods allowed, among others).
+  The live ruleset matched the file when it was applied (2026-10-30); GitHub adds its own
+  defaults for fields the file leaves unset (all three merge methods allowed, among others).
+  It can drift: see residual (b).
 
 ## Delivery Path
-**In force since 2026-10-30 (WI#38); GitHub enforces it through the `protect-main` ruleset.**
+**In force since 2026-10-30 (WI#38); GitHub enforces it through the `protect-main` ruleset,
+subject to residuals (a) and (b) below.**
 - Changes land on `main` only through a PR whose required `quality`
   check is green. `.github/workflows/quality.yml` runs a pinned actionlint over every
   workflow, then ruff, then the full pytest suite (Docker-backed and infra suites included).
@@ -73,13 +74,21 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
   - (b) **S1: forge authority.** Drain and forge operations run with the operator's own
     admin-scoped `gh` session, not a least-authority token. That session can edit or
     delete the `protect-main` ruleset. Deferred to dotfiles AB#810.
-- **M4 is closed.** The ruleset was applied only after green `quality` runs that showed
-  the actionlint, Docker and Bicep steps passing and only the two allowlisted skips:
-  `workflow_dispatch` runs 40635663981 and 40644851640 on a branch whose tree equals
-  `main`, and push run 41028136390 on `main` @82a01a1.
-- **Proof that GitHub enforces the ruleset (WI#38):** PR #2 failed `quality` and could not
-  merge; it was closed unmerged. The PR carrying this section passed `quality` and merged
-  through the ruleset. A direct push to `main` was rejected.
+- **M4 is closed.** M4 was the risk that a required check which is invalid or never reports
+  leaves `main` unmergeable with no bypass actor. The ruleset was applied only after green
+  `quality` runs showed every step passing (actionlint, Bicep CLI, Docker, Lint, Test) with
+  only the two allowlisted skips: `workflow_dispatch` runs 40635663981 (@eaa95aa) and
+  40644851640 (@56f283d) on `feat/reproducible-agent-image`, `pull_request` run 40753130446
+  on PR #1 (@aaf0961, the same tree as `main` @82a01a1), and push run 41028136390 on `main`
+  @82a01a1. The standing form of the risk remains: if `quality` ever stops reporting, the
+  only way back is the operator's admin session editing the ruleset (residual (b)).
+- **Proof that GitHub enforces the ruleset (WI#38, 2026-10-30):**
+  - PR #2 was deliberately red (a lint failure, run 41032285265). Merge was refused ("the
+    base branch policy prohibits the merge") and it was closed unmerged.
+  - PR #3, which carries this section, merged with plain `gh pr merge` after its `quality`
+    check passed, without `--admin`.
+  - A direct push of a new commit to `main` was rejected with GH013: "Changes must be made
+    through a pull request" and "Required status check "quality" is expected".
 
 ## Test Command
 - `pytest` (from repo root; suites live under `tests/`)

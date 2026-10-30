@@ -1,5 +1,5 @@
-# The quality gate (WI#38): the one required check on main (.github/rulesets/protect-main.json) once
-# WI#38's outward steps apply that ruleset. It runs the whole bar: every workflow parsed and checked by
+# The quality gate (WI#38): the one required check on main (.github/rulesets/protect-main.json,
+# applied since 2026-10-30). It runs the whole bar: every workflow parsed and checked by
 # actionlint, ruff, then the full pytest suite, Docker-backed and infra suites included. The only skips
 # allowed are the reviewed entries in tests/ci_skip_allowlist.json. tests/conftest.py refuses a CI run
 # whose invocation differs from the Test step's, fails the session on what it can detect (an unlisted
