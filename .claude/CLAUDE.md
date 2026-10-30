@@ -18,21 +18,20 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
   (git-ignored, machine-local by design)
 
 ## Repo Hosting & Git
-- **Target state, in force once WI#38's outward steps complete.** Host: GitHub, private,
+- **In force since 2026-10-30 (WI#38).** Host: GitHub, private,
   `pokerslice/LF_Federated_Agentic_AI`, with an `origin` remote and the `protect-main`
-  ruleset applied. `forge.env` already names the **github adapter** (`FORGE_PLATFORM=github`,
-  `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only).
-- **Current state:** the outward steps have not run. This clone has no remote, no ruleset
-  is applied, and `main` is unprotected, so forge operations through the github adapter
-  cannot land anything yet.
+  ruleset applied (GitHub ruleset id 26195543). `forge.env` names the **github adapter**
+  (`FORGE_PLATFORM=github`, `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only),
+  and forge operations land through it.
 - The ruleset is kept as code in `.github/rulesets/protect-main.json`: a PR is required,
   with 0 required approving reviews; the `quality` check is required, with the strict
   up-to-date policy; force-push and deletion are blocked; there are no bypass actors.
+  The live ruleset matches the file; GitHub adds its own defaults for fields the file
+  leaves unset (all three merge methods allowed, among others).
 
 ## Delivery Path
-**Target delivery path, in force once WI#38's outward steps complete.** Until then GitHub
-enforces none of it: the workflow has never run on GitHub, and the ruleset is not applied.
-- In the target state, changes land on `main` only through a PR whose required `quality`
+**In force since 2026-10-30 (WI#38); GitHub enforces it through the `protect-main` ruleset.**
+- Changes land on `main` only through a PR whose required `quality`
   check is green. `.github/workflows/quality.yml` runs a pinned actionlint over every
   workflow, then ruff, then the full pytest suite (Docker-backed and infra suites included).
 - `tests/conftest.py` fails a session, locally and in CI, when it detects any of these:
@@ -74,14 +73,13 @@ enforces none of it: the workflow has never run on GitHub, and the ruleset is no
   - (b) **S1: forge authority.** Drain and forge operations run with the operator's own
     admin-scoped `gh` session, not a least-authority token. That session can edit or
     delete the `protect-main` ruleset. Deferred to dotfiles AB#810.
-  - (c) **M4: the workflow has not yet run on GitHub.** The ruleset is applied only after
-    a green `workflow_dispatch` run on the pushed branch. That run must show the actionlint,
-    Docker and Bicep steps passing, and only the two allowlisted skips. Until then, a
-    required check that is invalid or never reports would leave `main` unmergeable with no
-    bypass actor.
-- **WI#38 is not Done when it lands.** It is Done only after the outward steps are verified:
-  a green `quality` run on the proving PR, and a direct push to `main` rejected. This
-  section and Repo Hosting are then updated to the in-force state, under tracked work.
+- **M4 is closed.** The ruleset was applied only after green `quality` runs that showed
+  the actionlint, Docker and Bicep steps passing and only the two allowlisted skips:
+  `workflow_dispatch` runs 40635663981 and 40644851640 on a branch whose tree equals
+  `main`, and push run 41028136390 on `main` @82a01a1.
+- **Proof that GitHub enforces the ruleset (WI#38):** PR #2 failed `quality` and could not
+  merge; it was closed unmerged. The PR carrying this section passed `quality` and merged
+  through the ruleset. A direct push to `main` was rejected.
 
 ## Test Command
 - `pytest` (from repo root; suites live under `tests/`)
