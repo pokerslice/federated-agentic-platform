@@ -114,8 +114,10 @@ subject to residuals (a) and (b) below.**
   story's work-item context).
 - `az` CLI writes command logs under `~/.azure` — inside the session sandbox that
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
-- `tests/**`, pytest config, harness config and mock state are protected (WI#22) —
-  edits need a work-item context.
+- `tests/**`, pytest config, harness config and mock state are protected (WI#22), as
+  are every `.gitignore` and `.gitattributes`, dependency pin files, root-level Python
+  modules and packages, and `docs/**` (WI#29) — edits need a work-item context. The
+  full list is `.claude/gate.json`, pinned by `tests/test_governance.py`.
 
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
