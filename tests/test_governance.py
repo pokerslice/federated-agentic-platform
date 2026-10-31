@@ -95,10 +95,6 @@ EXISTING_PROTECTED_FILES = (
     "docs/security-architecture.md",
 )
 
-# The root-level globs the symlink check also expands on disk (WI#29): their literal
-# prefix is empty, so the prefix walk below never reaches what they match.
-ROOT_GLOBS = ("*.py", "*.pyc", "*.so", "*.pyd", "*/__init__.*")
-
 # Machine-local harness state that must never be committed.
 MUST_BE_IGNORED = (
     ".claude/wi-context.json",
@@ -194,22 +190,26 @@ def _fold(path: str) -> str:
 def _work_tree_entries() -> set[str]:
     """Every path the working tree holds that a protected glob could match.
 
-    Tracked and untracked files, plus ignored entries at the level git reports them
-    (an ignored directory as itself, not its contents), the matches of the root-level
-    globs on disk, and every directory on the way to any of them. git lists a symlink
-    as an entry and never descends through one, so a symlinked directory appears here
-    as itself."""
-    names = set(_git_paths("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
-    names.update(
+    Tracked, untracked and ignored files, each listed on its own (without --directory
+    git descends into ignored directories), and every directory on the way to any of
+    them. git lists a symlink as an entry and never descends through one, so a symlinked
+    directory appears here as itself; a nested repository appears as its directory."""
+    names = {
         p.rstrip("/")
-        for p in _git_paths("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
-    )
-    for glob in ROOT_GLOBS:
-        names.update(p.relative_to(REPO_ROOT).as_posix() for p in REPO_ROOT.glob(glob))
+        for args in (("--cached", "--others"), ("--others", "--ignored"))
+        for p in _git_paths("ls-files", "-z", *args, "--exclude-standard")
+    }
     for rel in list(names):
         parts = rel.split("/")
         names.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
     return names
+
+
+def _ignored_dirs() -> set[str]:
+    """The directories git ignores whole: nothing beneath one is tracked, and git reads
+    no .gitignore or .gitattributes there."""
+    listed = _git_paths("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+    return {p.rstrip("/") for p in listed if p.endswith("/")}
 
 
 def test_governance_profile_is_declared_regulated() -> None:
@@ -250,18 +250,24 @@ def test_no_symlink_on_any_protected_path() -> None:
 def test_no_symlink_matches_a_protected_glob() -> None:
     # The prefix walk above cannot see what a wildcard entry matches ('*.py',
     # '*/__init__.*', '**/conftest.py', '**/.gitignore', ...): their literal prefix
-    # is empty. So every path in the working tree is matched against every entry. A
-    # symlink fails when it matches one, or when it is not a link to a regular file
-    # and a protected path could lie below it (a symlinked directory).
+    # is empty. So every path in the working tree, ignored ones included, is matched
+    # against every entry, and a symlink that matches one fails. A symlink that is not
+    # a link to a regular file (a symlinked directory) also fails when a protected path
+    # could lie below it, unless it sits inside a wholly ignored directory. There only a
+    # '**/' entry can reach it (any 'dir/**' entry matches it directly), and nothing
+    # reads those names from such a place: git reads no ignore or attribute file there,
+    # tests/conftest.py refuses any other conftest, and the pin files are read at the
+    # root. So a venv's lib64 -> lib does not fail the suite.
     globs = _protected_globs()
     regexes = [(g, _glob_regex(g)) for g in globs]
+    ignored = _ignored_dirs()
     bad: list[str] = []
     for rel in sorted(_work_tree_entries()):
         path = REPO_ROOT / rel
         if not path.is_symlink():
             continue
         hits = [g for g, rx in regexes if rx.fullmatch(rel)]
-        if not hits and not path.is_file():
+        if not hits and not path.is_file() and not any(rel.startswith(d + "/") for d in ignored):
             hits = [g for g in globs if _may_hold_protected(rel.split("/"), g)]
         if hits:
             bad.append(f"{rel} (via {hits[0]!r})")
