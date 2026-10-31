@@ -108,11 +108,16 @@ is added to it as a note (admission's own cleanup of a half-made sandbox does th
 same). If the task ran to a `RunResult` but recording its outcome or the teardown then
 fails, the runner raises `PostRunError` with the result in `.result`, so the failure
 is loud and the result is not lost (a chain left without its outcome is a
-reconciliation finding). The demo catches `PostRunError` by name (WI#31) and reports which
-step failed, read from what happened rather than from the error's text: whether the
-runner's evidence writer wrote the outcome, and whether the sandbox's teardown completed.
-Both can fail at once, and a `PostRunError` that neither shows is still reported. Each
-such failure makes the demo exit 2 with the task's result kept. Any other `SandboxError`
+reconciliation finding). The demo catches `PostRunError` by name (WI#31) and reports each
+step after the result that failed, each with that step's own error and none of the
+others'. The runner raises it with the failing step's error as its cause. The demo's
+substrate keeps each step of its teardown that raised (stopping the gateway, removing the
+sandbox), so a stop error is never lost when the removal fails too, and a cause that is
+not the teardown's own error is the outcome step's. Whether the outcome record is in the
+runner's log is read from that log, because a write can fail after the record reached the
+file. A failed outcome step is still followed by the teardown, which can fail too, and a
+`PostRunError` that neither step accounts for is still reported. Each such failure makes
+the demo exit 2 with the task's result kept. Any other `SandboxError`
 from the run is not taken as a failure after the result: the run is aborted and cleaned
 up, and the error propagates. When `run` itself raises, the runner records the blocked
 egress the substrate observed until then (`SandboxSubstrate.observed_egress`) before
@@ -864,8 +869,9 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
   packet socket cannot receive anything from a task network and are ignored. Raw and packet
   sockets also need `CAP_NET_RAW`, which the container lacks. A socket opened and closed
   between two checks is not seen. At stop, the container's own Python repeatedly sends
-  `kill(-1, SIGKILL)`, which reaches every process but PID 1 and the caller, and then lists
-  survivors. It repeats until none is left, so processes forked meanwhile die too. If
+  `kill(-1, SIGKILL)`, which reaches every process but PID 1 and the caller, and a probe
+  (below) then lists survivors. It repeats until none is left, so processes forked
+  meanwhile die too. If
   anything is still alive after 10 s, the stop fails. A process's state is read after the
   *last* `") "` of `/proc/<pid>/stat`, so a process cannot pass for a zombie by its name.
 - **Probes cannot be steered or silenced.** Contained code can write to the gateway
@@ -879,22 +885,51 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
     listing and kill, and the agent stub in the sandbox.
   - every probe ends its output with a terminator carrying a per-call nonce. Output that is
     empty, cut short or garbled is a failure, never "nothing found";
-  - the socket-table probe also puts that nonce in every table's header
-    (`@@table <nonce> <table>`), and reads the tables in a fixed order (`ALL_TABLES`) (WI#31).
-    Its output must be exactly that: the first line a header, then headers naming those
-    tables in that order, each at most once, each with the nonce. No kernel table has a
-    line starting with `@@`, so any other such line is a forged section. The check then
-    fails closed and names the line, and at stop the task is failed with
-    `GATEWAY_STOP_FAILED`. Without this, a process that can write to the probe's stdout
-    (plausibly any process in the container running as the gateway's uid, through the
-    probe shell's `/proc/<pid>/fd/1`; not tested) could insert a header that files the
-    rest of a table, a UDP listener say, under another table's name, where it is not
-    counted. Remaining gap: the nonce is in the probe shell's argv, which such a process
-    can read from `/proc/<pid>/cmdline` while the probe runs. A process that does both can
-    still forge a header with the nonce. The fixed order and the one-header-per-table rule
-    limit that forgery to a header for a table the kernel does not provide in this
-    container, placed in the last section read before it: a header for a table that is
-    read anyway is caught as a repeat, or as out of order, when the real header follows;
+  - the read-only probes (the socket tables, the forwarding read-back, the survivor listing)
+    run as a uid and gid that no gateway process has (`GATEWAY_PROBE_UID`, 10003, or the
+    next one up if the host user's uid or gid is 10003) (WI#31). A process without
+    capabilities cannot open another uid's `/proc/<pid>/fd`, signal it or trace it, so a
+    gateway process (a compromised upstream, say) can neither write bytes into a probe's
+    stdout nor read them out of it. A Docker test runs a gateway-uid process against a
+    probe and, as a control, against an exec of the gateway's own uid. The kill and the
+    emptying of `/tmp` act on the gateway's own processes and files, so they run as its
+    uid. What survived the kill is read by a probe, never from the kill's own output, and
+    `/tmp` is emptied only after that probe has found nothing alive but PID 1;
+  - the socket-table probe also puts the nonce in every table's header
+    (`@@table <nonce> <table>`), and reads the tables in a fixed order (`ALL_TABLES`)
+    (WI#31). In case something does reach its output, every line must be one the script or
+    the kernel prints: a header with the nonce, for those tables in that order, each at
+    most once, and the first line is one; then that table's column header; then rows of
+    that table's shape, with every field typed and a fixed number of fields. A line that
+    holds `@@` anywhere else is a forged or glued header. So a header written without the
+    nonce fails. So do bytes written just before a real header, which would otherwise glue
+    it onto the previous line and parse the next table, a UDP listener say, under the
+    previous table's rules, where it is dropped. Bytes glued onto a row or a column header
+    fail too. The check fails closed and names the section where it found the line, and at
+    stop the task is failed with `GATEWAY_STOP_FAILED`.
+
+    Remaining gaps:
+    - The line checks cannot authenticate output that an attacker can write. The nonce is in
+      the probe shell's argv, which any process in the container can read from
+      `/proc/<pid>/cmdline` while the probe runs. A process that can both read the nonce and
+      write to the probe's stdout can suppress real headers and supply well-formed sections
+      of its own, so it can hide any socket. A process that can read that stdout can also
+      take lines out of it. The separate uid above is what stands in the way, not the check.
+    - That separation rests on the uid alone. The probe runs in the gateway container
+      (`docker exec`), in its pid namespace. A process that gains the probe's uid, or a
+      capability such as `CAP_SYS_PTRACE`, `CAP_KILL` or `CAP_DAC_OVERRIDE` (the container
+      drops all of them), is not stopped by it. A probe from a sidecar container with its
+      own pid namespace, joined to the gateway's network namespace, would not depend on the
+      uid, and is not built.
+    - The kill, the `/tmp` wipe, the gateway's own `serve` exec and the `kill -TERM` of the
+      gateway run as the gateway's uid, so a gateway process can reach their output. None of
+      them decides the socket or survivor check: survivors are read by a probe, and the
+      gateway's `listening` line is followed by the probe's socket check. PID 1 also runs as
+      the gateway's uid and is never killed. Where the kernel lets a process trace another
+      of the same uid, a gateway process that took over PID 1 could forge the `/tmp` wipe's
+      output, but not a probe's.
+    - The survivor listing runs as another uid, so it sees the gateway's processes only
+      because Docker mounts `/proc` without `hidepid`;
   - after each task the container's `/tmp` is emptied, and the stop fails unless it is
     empty, so nothing written there during one task is present for the next. The
     container's `/dev/shm` and `/dev/mqueue` are also writable and are *not* emptied:

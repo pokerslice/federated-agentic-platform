@@ -59,7 +59,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -67,10 +67,10 @@ from typing import IO, Any, NoReturn, Protocol
 
 from ..evidence import (
     DECISION_DENY,
+    EVENT_OUTCOME,
     WRITER_GATEWAY,
     WRITER_RUNNER,
     EvidenceError,
-    EvidenceRecord,
     EvidenceWriter,
     SourcedRecord,
     read_merged_chain,
@@ -163,6 +163,9 @@ GATEWAY_EVIDENCE_PATH = "/evidence/gateway.jsonl"
 # Used for the gateway container only when the host user or group is root, so
 # the gateway itself never runs as root.
 GATEWAY_FALLBACK_UID = 10002
+# The gateway's read-only probes (its sockets, forwarding, process list) run as
+# this uid and gid, which no gateway process has (see probe_user).
+GATEWAY_PROBE_UID = 10003
 GATEWAY_START_TIMEOUT_S = 60.0
 GATEWAY_STOP_TIMEOUT_S = 15.0
 # The gateway container exits by itself (and --rm removes it) this long after
@@ -726,44 +729,120 @@ REQUIRED_TABLES = ("tcp", "udp")
 OPTIONAL_TABLES = ("tcp6", "udp6", "udplite", "udplite6", "raw", "raw6", "sctp/eps", "packet")
 ALL_TABLES = (*REQUIRED_TABLES, *OPTIONAL_TABLES)
 TABLE_MARKER = "@@table"
-# Print each readable table, in the order given, after a header line carrying
-# the call's nonce ($1) and the table's name (an unreadable table gets no
-# header), then the terminator with the same nonce.
+# Print each readable table, in the order given (ALL_TABLES), after a header
+# line carrying the call's nonce ($1) and the table's name (an unreadable table
+# gets no header), then the terminator with the same nonce.
 _READ_TABLES = (
     'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "' + TABLE_MARKER + ' $nonce $t"; '
     f'{CONTAINER_CAT} "/proc/net/$t" || exit 1; fi; done; echo "{TERMINATOR} $nonce"'
 )
 
+# What the kernel prints in each table (the tables' seq_file show functions):
+# a column header, then rows of one shape. Fields are separated by spaces.
+_INET_COLUMNS = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode"
+_INET6_COLUMNS = _INET_COLUMNS.replace("rem_address", "remote_address")
+_DGRAM_COLUMNS = " ref pointer drops"
+TABLE_COLUMNS = {
+    "tcp": _INET_COLUMNS,
+    "udp": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "tcp6": _INET6_COLUMNS,
+    "udp6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "udplite": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "udplite6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "raw": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "raw6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "sctp/eps": "ENDPT SOCK STY SST HBKT LPORT UID INODE LADDRS",
+    "packet": "sk RefCnt Type Proto Iface R Rmem User Inode",
+}
+_X = "[0-9A-F]"
+_PTR = r"(?:[0-9a-f]+|\(_*ptrval_*\))"  # %pK: zeros, a hashed value, or the early-boot placeholder
+_U, _D = "[0-9]+", "-?[0-9]+"  # %u/%lu, %d
+_V4, _V6 = f"{_X}{{8}}:{_X}{{4}}", f"{_X}{{32}}:{_X}{{4}}"
+_SCTP_ADDR = r"\*?(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{4}(?::[0-9a-f]{4}){7})"
 
-def split_tables(out: str, nonce: str, order: tuple[str, ...] = ALL_TABLES) -> dict[str, str]:
-    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` unless it is exactly what the script prints.
 
-    The script reads the tables in ``order`` and prints each readable one after
-    the header ``@@table <nonce> <table>``, so the headers must name tables of
-    ``order``, in that order, each at most once, the first line must be a header,
-    and every header must carry the call's nonce. No kernel table has a line
-    starting with ``@@``, so any other such line is a forged section: a
-    process that can write to the probe's stdout must not be able to file the
-    rest of a table, a UDP listener say, under another table's name and hide
-    it from ``exposed_sockets``. The error names the offending line.
+def _line(*fields: str, tail: str = "") -> re.Pattern[str]:
+    return re.compile(" *" + " +".join(fields) + tail + " *", re.ASCII)
+
+
+def _inet_row(addr: str, tail: str) -> re.Pattern[str]:
+    # sl local remote st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ref pointer, then the tail
+    return _line(
+        "[0-9]+:", addr, addr, f"{_X}{{2}}", f"{_X}{{8}}:{_X}{{8}}", f"{_X}{{2}}:{_X}{{8,}}", f"{_X}{{8}}",
+        _U, _D, _U, _D, _PTR, tail=tail,
+    )
+
+
+_TCP_TAIL = f"(?: +{_U} +{_U} +{_U} +{_U} +{_D})?"  # rto ato quick cwnd ssthresh; TIME_WAIT/SYN_RECV rows stop before
+_DGRAM_TAIL = f" +{_U}"  # drops
+TABLE_HEADERS = {table: _line(*map(re.escape, columns.split())) for table, columns in TABLE_COLUMNS.items()}
+TABLE_ROWS = {
+    "tcp": _inet_row(_V4, _TCP_TAIL),
+    "udp": _inet_row(_V4, _DGRAM_TAIL),
+    "tcp6": _inet_row(_V6, _TCP_TAIL),
+    "udp6": _inet_row(_V6, _DGRAM_TAIL),
+    "udplite": _inet_row(_V4, _DGRAM_TAIL),
+    "udplite6": _inet_row(_V6, _DGRAM_TAIL),
+    "raw": _inet_row(_V4, _DGRAM_TAIL),
+    "raw6": _inet_row(_V6, _DGRAM_TAIL),
+    # ENDPT SOCK STY SST HBKT LPORT UID INODE, then each local address
+    "sctp/eps": _line(_PTR, _PTR, _D, _D, _D, _D, _U, _U, tail=f"(?: +{_SCTP_ADDR})*"),
+    # sk RefCnt Type Proto Iface R Rmem User Inode
+    "packet": _line(_PTR, _D, _D, "[0-9a-f]{4}", _D, "[0-9]", _U, _U, _U),
+}
+
+
+def split_tables(out: str, nonce: str) -> dict[str, str]:
+    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` on a line the script or kernel would not print.
+
+    Every line before the terminator must be one of:
+
+    * a header ``@@table <nonce> <table>`` naming a table of ``ALL_TABLES``,
+      in that order, each at most once; the first line is one;
+    * the line after a header: its table's column header (``TABLE_HEADERS``);
+    * any other line of a section: a row of that table's shape
+      (``TABLE_ROWS``: anchored, every field typed, a fixed number of fields).
+
+    A line holding ``@@`` anywhere but as such a header is a forged or glued
+    header (no kernel table prints ``@@``). So bytes written just before a real
+    header, which glue it onto the end of the line before, fail the check
+    instead of filing the next table, a UDP listener say, under the previous
+    table's rules; bytes glued onto a row or a column header fail it too. Any
+    failure names the section it was found in.
+
+    What this does not stop: a writer that has the nonce (it is in the probe's
+    argv, readable from ``/proc/<pid>/cmdline`` while the probe runs) and can
+    write to the probe's stdout can suppress a real header and supply a
+    well-formed section of its own; a process that can read that stdout can
+    take lines out of it. No check on the output can tell such output from
+    the kernel's. What keeps a gateway process from the probe's stdout is that
+    the probe runs as a uid the gateway does not use (``GatewayContainer.probe``).
     """
+    headers = {f"{TABLE_MARKER} {nonce} {table}": i for i, table in enumerate(ALL_TABLES)}
     tables: dict[str, list[str]] = {}
-    current: list[str] | None = None
-    position = -1  # index in ``order`` of the last table seen
+    section: str | None = None
+    position = -1  # index in ALL_TABLES of the current section
     for line in require_terminator(out, nonce, "socket tables"):
-        if line.startswith("@@"):
-            marker, _, rest = line.partition(" ")
-            got_nonce, _, table = rest.partition(" ")
-            if marker != TABLE_MARKER or got_nonce != nonce or table not in order:
-                raise ValueError(f"socket tables: forged section header {line[:200]!r}")
-            if order.index(table) <= position:
-                raise ValueError(f"socket tables: section {table!r} out of order or repeated ({line[:200]!r})")
-            position = order.index(table)
-            current = tables[table] = []
-        elif current is None:
+        index = headers.get(line)
+        if index is not None:
+            if index <= position:
+                raise ValueError(f"socket tables: section {ALL_TABLES[index]!r} out of order or repeated: {line!r}")
+            position, section = index, ALL_TABLES[index]
+            tables[section] = []
+        elif "@@" in line:
+            shown = line[max(0, line.index("@@") - 80) :][:200]  # what was glued on, and the header
+            raise ValueError(f"socket tables: forged section header in section {section!r}: {shown!r}")
+        elif section is None:
             raise ValueError(f"socket tables: output before the first section header: {line[:200]!r}")
+        elif not tables[section] and not TABLE_HEADERS[section].fullmatch(line):
+            raise ValueError(f"socket tables: section {section!r} lacks its column header: {line[:200]!r}")
+        elif tables[section] and not TABLE_ROWS[section].fullmatch(line):
+            raise ValueError(f"socket tables: malformed row in section {section!r}: {line[:200]!r}")
         else:
-            current.append(line)
+            tables[section].append(line)
+    for table, lines in tables.items():
+        if not lines:
+            raise ValueError(f"socket tables: section {table!r} has no column header")
     return {table: "\n".join(lines) + "\n" for table, lines in tables.items()}
 
 
@@ -846,6 +925,21 @@ def gateway_user(uid: int, gid: int) -> tuple[int, int]:
     if uid == 0 or gid == 0:
         return GATEWAY_FALLBACK_UID, GATEWAY_FALLBACK_UID
     return uid, gid
+
+
+def probe_user(gateway_uid: int, gateway_gid: int) -> tuple[int, int]:
+    """The uid:gid the gateway's read-only probes run as: neither the gateway's uid nor its gid, never root.
+
+    A process of another uid (and without capabilities) cannot open a probe's
+    ``/proc/<pid>/fd``, signal it or trace it, so a gateway process can neither
+    write into a probe's output nor read it. Killing the gateway's processes and
+    emptying its ``/tmp`` act on its own processes and files, so they run as
+    the gateway's uid.
+    """
+    probe = GATEWAY_PROBE_UID
+    while probe in (gateway_uid, gateway_gid):
+        probe += 1
+    return probe, probe
 
 
 def gateway_deadline_s(limits: Limits = DEMO_LIMITS) -> int:
@@ -1214,6 +1308,15 @@ class GatewayContainer:
         uid, gid = gateway_user(os.getuid(), os.getgid())
         return f"{uid}:{gid}"
 
+    @property
+    def probe_user(self) -> str:
+        uid, gid = probe_user(*gateway_user(os.getuid(), os.getgid()))
+        return f"{uid}:{gid}"
+
+    def probe(self, *argv: str) -> subprocess.CompletedProcess[str]:
+        """``docker exec`` of a read-only probe in the container, as ``probe_user``, out of the gateway's reach."""
+        return self._d("exec", "--user", self.probe_user, self.name, *argv)
+
     def run_args(self) -> list[str]:
         uid, gid = (int(part) for part in self.user.split(":"))
         return build_gateway_run_args(
@@ -1251,16 +1354,16 @@ class GatewayContainer:
     def check_forwarding_off(self) -> None:
         paths = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
         try:
-            parse_forwarding(self._d("exec", self.name, CONTAINER_CAT, *paths).stdout)
+            parse_forwarding(self.probe(CONTAINER_CAT, *paths).stdout)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
     def exposed(self) -> set[tuple[str, str, int]]:
-        """Exposed sockets in the gateway's network namespace, read in one exec."""
+        """Exposed sockets in the gateway's network namespace, read in one exec (a probe)."""
         nonce = new_nonce()
-        out = self._d("exec", self.name, CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
+        out = self.probe(CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
         try:
-            tables = split_tables(out, nonce, ALL_TABLES)
+            tables = split_tables(out, nonce)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
         missing = [t for t in REQUIRED_TABLES if t not in tables]
@@ -1311,14 +1414,17 @@ class GatewayContainer:
 
     def _processes(self, *mode: str) -> list[str]:
         nonce = new_nonce()
-        out = self._d("exec", self.name, *isolated_python_code(_PROCESSES_PY, nonce, *mode)).stdout
+        argv = isolated_python_code(_PROCESSES_PY, nonce, *mode)
+        # Killing must run as the gateway's uid (it signals the gateway's processes);
+        # a listing alone is a probe.
+        out = (self._d("exec", self.name, *argv) if mode == ("kill",) else self.probe(*argv)).stdout
         try:
             return parse_process_listing(out, nonce)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
     def alive_processes(self) -> list[str]:
-        """Pids of every live (non-zombie) process in the container except PID 1."""
+        """Pids of every live (non-zombie) process in the container except PID 1 (a probe)."""
         return self._processes()
 
     def wipe_tmp(self) -> None:
@@ -1339,10 +1445,14 @@ class GatewayContainer:
         """SIGKILL everything but PID 1 until nothing else is alive; fail at the deadline.
 
         Repeated, because a process can fork between one kill and the next.
+        What is still alive is read by a probe (``alive_processes``): the kill
+        exec runs as the gateway's uid, so a gateway process could reach its
+        output, and its own listing decides nothing.
         """
         give_up = time.monotonic() + timeout_s
         while True:
-            alive = self._processes("kill")
+            self._processes("kill")
+            alive = self.alive_processes()
             if not alive:
                 return
             if time.monotonic() >= give_up:
@@ -1493,7 +1603,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
       kept, failed, and recorded with reason ``GATEWAY_STOP_FAILED``; the error
       is kept in ``stop_errors``.
     * ``last_result`` keeps the task's result even if teardown later fails;
-      ``torn_down`` holds the task ids whose sandbox teardown has completed.
+      ``teardown_failures`` keeps, per task id, each teardown step that raised
+      and its error (see ``teardown``).
     """
 
     def __init__(
@@ -1513,7 +1624,7 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         self.name = inner.name
         self.last_result: RunResult | None = None
         self.stop_errors: list[Exception] = []
-        self.torn_down: set[str] = set()
+        self.teardown_failures: dict[str, list[tuple[str, Exception]]] = {}
 
     def admit(self, spec: TaskSpec) -> SandboxHandle:
         handle = self.inner.admit(spec)
@@ -1623,12 +1734,30 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         return dataclasses.replace(base, attempts=base.attempts + tuple(extra))
 
     def teardown(self, handle: SandboxHandle) -> None:
+        """Stop the gateway (a no-op unless ``run`` did not get to it), then tear the sandbox down.
+
+        The sandbox is torn down whatever the stop did. Each step that raised is
+        kept in ``teardown_failures``, so a stop error is never lost, and the
+        error raised is the last one kept: the sandbox's when both failed, with
+        the stop's added to it as a note.
+        """
+        failures: list[tuple[str, Exception]] = []
         with _TERMINATION.shield():  # a SIGTERM must not leave the sandbox or its network behind
             try:
-                self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
-            finally:
-                self.inner.teardown(handle)
-                self.torn_down.add(handle.task_id)  # only once it returned
+                self.gateway.stop(handle.task_id)
+            except Exception as exc:
+                failures.append(("stopping the gateway", exc))
+            finally:  # also after a BaseException from the stop, which then propagates
+                try:
+                    self.inner.teardown(handle)
+                except Exception as exc:
+                    for step, earlier in failures:
+                        exc.add_note(f"{step} also failed: {earlier}")
+                    failures.append(("removing the sandbox", exc))
+                if failures:
+                    self.teardown_failures[handle.task_id] = failures
+            if failures:
+                raise failures[-1][1]
 
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
         return self.inner.inspect(task_id)
@@ -1653,35 +1782,45 @@ class DemoRun:
         return {WRITER_RUNNER: self.runner_log, WRITER_GATEWAY: self.gateway_log}
 
 
-class _RunnerEvidence(EvidenceWriter):
-    """The runner's evidence writer; it also notes each task whose outcome record was written."""
-
-    def __init__(self, path: Path) -> None:
-        super().__init__(path)
-        self.outcomes: set[str] = set()
-
-    def outcome(self, *, task_id: str, actor: str, agent: str, **kw: Any) -> EvidenceRecord:
-        record = super().outcome(task_id=task_id, actor=actor, agent=agent, **kw)
-        self.outcomes.add(task_id)  # only once it was written
-        return record
+def has_outcome_record(runner_log: Path, task_id: str) -> bool | None:
+    """Whether the runner's log holds an outcome record for ``task_id``; None if it cannot be read."""
+    try:
+        chain = read_merged_chain({WRITER_RUNNER: runner_log}, task_id)
+    except OSError:
+        return None
+    return any(item.record.event == EVENT_OUTCOME for item in chain)
 
 
-def post_run_errors(exc: PostRunError, *, outcome_recorded: bool, torn_down: bool) -> list[str]:
+_IN_LOG = {
+    True: "the runner's log holds the outcome record",
+    False: "the runner's log has no outcome record for the task",
+    None: "the runner's log could not be read",
+}
+
+
+def post_run_errors(
+    exc: PostRunError, teardown_failures: Sequence[tuple[str, Exception]], *, outcome_in_log: bool | None
+) -> list[str]:
     """What the operator is told when the task ran to a result and a step after it failed.
 
-    ``PostRunError`` has two causes, recording the task's outcome and tearing the
-    sandbox down, and both can fail at once. Which one did is read from what
-    happened, not from the error's text: whether the runner's evidence writer
-    wrote the outcome, whether the sandbox's teardown completed. If neither
-    shows a failure, the error is still reported: it is never swallowed.
+    The runner raises ``PostRunError`` from one of two steps, with that step's
+    own error as its ``__cause__``: recording the task's outcome, or the
+    sandbox's teardown. ``teardown_failures`` are the teardown steps that
+    raised (``GatewayBoundSubstrate.teardown_failures``); the error a failed
+    teardown raises is the last of them, so a cause that is not that error is
+    the outcome step's. A failed outcome step is still followed by the
+    teardown, which can fail too. Each message carries one step's own error.
+    A write can fail after its record reached the file, so whether the outcome
+    is in the runner's log is read from the log (``outcome_in_log``), not
+    inferred from the failure. A ``PostRunError`` neither step accounts for is
+    still reported: it is never swallowed.
     """
-    text = "; ".join([str(exc), *getattr(exc, "__notes__", ())])
+    teardown_error = teardown_failures[-1][1] if teardown_failures else None
     errors = []
-    if not outcome_recorded:
-        errors.append(f"task outcome not recorded (the evidence chain has no terminal outcome): {text}")
-    if not torn_down:
-        errors.append(f"sandbox teardown failed: {text}")
-    return errors or [f"a step after the task ran failed: {text}"]
+    if exc.__cause__ is not None and exc.__cause__ is not teardown_error:
+        errors.append(f"recording the task outcome failed: {exc.__cause__} ({_IN_LOG[outcome_in_log]})")
+    errors += [f"sandbox teardown: {step} failed: {error}" for step, error in teardown_failures]
+    return errors or [f"a step after the task ran failed: {exc}"]
 
 
 def agent_command(echo_text: str, egress_target: str) -> tuple[str, ...]:
@@ -1740,13 +1879,14 @@ def run_demo(
         # cleanup short is the entry of a shield, which the abort sweep covers.
         with _TERMINATION.interruptible():
             images = ensure_images(docker_bin, root, say)
+            # DEFERRED: AB#50 (fold this task-network sweep into reap_stale; adapter _probe USR1 count rollback)
             try:
                 sweep_stale(docker_bin, say)
             except DemoError as exc:  # hygiene only; never blocks a run
                 say(f"warning: sweeping stale demo resources failed: {exc}")
             gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
             gateway.start()
-            runner_evidence = _RunnerEvidence(runner_log)
+            runner_evidence = EvidenceWriter(runner_log)
             sandboxes = _DemoDockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
             substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
             runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
@@ -1758,8 +1898,8 @@ def run_demo(
                 result = exc.result
                 cleanup_errors += post_run_errors(
                     exc,
-                    outcome_recorded=result.task_id in runner_evidence.outcomes,
-                    torn_down=result.task_id in substrate.torn_down,
+                    substrate.teardown_failures.get(result.task_id, []),
+                    outcome_in_log=has_outcome_record(runner_log, result.task_id),
                 )
             cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
             inventory = substrate.inspect(result.task_id)

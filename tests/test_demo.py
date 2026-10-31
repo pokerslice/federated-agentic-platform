@@ -277,26 +277,34 @@ def test_stub_raw_egress_refuses_a_name_without_a_lookup(monkeypatch, capsys):
 # Unit: exposed-socket detection (no Docker)
 # --------------------------------------------------------------------------- #
 
-# Real /proc/net tables from a gateway container: Docker's embedded resolver on
-# 127.0.0.11, the gateway on 0.0.0.0:8080, one established connection.
-PROC_TCP = """\
+# /proc/net tables in the kernel's format (each table's seq_file show function),
+# as a gateway container has them: Docker's embedded resolver on 127.0.0.11, the
+# gateway on 0.0.0.0:8080, one established connection and one in TIME_WAIT.
+_ZP = "0000000000000000"  # a %pK pointer, as the kernel prints it to an unprivileged reader
+_V6_ANY = "0" * 32
+PROC_TCP = f"""\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0B00007F:9A69 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2447742 1
-   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 2447743 1
-   2: 020013AC:1F90 030013AC:C350 01 00000000:00000000 00:00000000 00000000   501        0 2447744 1
+   0: 0B00007F:9A69 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 2447742 1 {_ZP} 100 0 0 10 0
+   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   501        0 2447743 1 {_ZP} 100 0 0 10 0
+   2: 020013AC:1F90 030013AC:C350 01 00000000:00000000 00:00000000 00000000   501        0 2447744 1 {_ZP} 20 4 30 10 -1
+   3: 020013AC:1F90 030013AC:C351 06 00000000:00000000 03:00001770 00000000     0        0 0 3 {_ZP}
 """
-PROC_UDP = """\
+PROC_UDP = f"""\
    sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
- 2983: 0B00007F:AEB5 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 2447741 2 0 0
+ 2983: 0B00007F:AEB5 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 2447741 2 {_ZP} 0
 """
-PROC_TCP6 = """\
-  sl  local_address                         remote_address                        st tx_queue rx_queue
-   0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A 00000000:00000000
-   1: 00000000000000000000000001000000:0051 00000000000000000000000000000000:0000 0A 00000000:00000000
+_INET6_HEADER = (
+    "  sl  local_address                         remote_address                        "
+    "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+)
+PROC_TCP6 = f"""\
+{_INET6_HEADER}
+   0: {_V6_ANY}:0050 {_V6_ANY}:0000 0A 00000000:00000000 00:00000000 00000000   501        0 2650010 1 {_ZP} 100 0 0 10 0
+   1: {"0" * 24}01000000:0051 {_V6_ANY}:0000 0A 00000000:00000000 00:00000000 00000000   501        0 2650011 1 {_ZP} 100 0 0 10 0
 """
-PROC_UDPLITE = """\
+PROC_UDPLITE = f"""\
    sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
- 2184: 00000000:232B 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2646035 2 0 0
+ 2184: 00000000:232B 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2646035 2 {_ZP} 0
 """
 PROC_SCTP = """\
  ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS
@@ -361,7 +369,7 @@ def test_table_reader_script_prints_its_headers_with_the_nonce_in_the_order_give
 
 # A UDP listener on 0.0.0.0:5353: exposed, unless it is filed under another table.
 UDP_LISTENER_ROW = (
-    " 2984: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2650001 2 0 0\n"
+    f" 2984: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2650001 2 {_ZP} 0\n"
 )
 
 
@@ -407,6 +415,91 @@ def test_socket_tables_out_of_their_fixed_order_are_a_failure(sections):
 def test_socket_tables_with_output_before_the_first_header_are_a_failure():
     with pytest.raises(ValueError, match="before the first section header"):
         split_tables(UDP_LISTENER_ROW + _tables_out("n1", ("tcp", PROC_TCP)), "n1")
+
+
+# One receiving socket per table, as the kernel prints it: (column header, its row, the socket exposed_sockets reports).
+_DGRAM6_HEADER = _INET6_HEADER + " ref pointer drops"
+_DGRAM6 = f"07 00000000:00000000 00:00000000 00000000   501        0 2650020 2 {_ZP} 0"
+LISTENER_TABLES = {
+    "tcp": (PROC_TCP.splitlines()[0], PROC_TCP.splitlines()[2], ("tcp", "0.0.0.0", 8080)),
+    "udp": (PROC_UDP.splitlines()[0], UDP_LISTENER_ROW.rstrip("\n"), ("udp", "0.0.0.0", 5353)),
+    "tcp6": (_INET6_HEADER, PROC_TCP6.splitlines()[1], ("tcp6", "::", 80)),
+    "udp6": (_DGRAM6_HEADER, f" 1234: {_V6_ANY}:14E9 {_V6_ANY}:0000 {_DGRAM6}", ("udp6", "::", 5353)),
+    "udplite": (PROC_UDPLITE.splitlines()[0], PROC_UDPLITE.splitlines()[1], ("udplite", "0.0.0.0", 9003)),
+    "udplite6": (_DGRAM6_HEADER, f" 2185: {_V6_ANY}:232C {_V6_ANY}:0000 {_DGRAM6}", ("udplite6", "::", 9004)),
+    "raw": (PROC_UDP.splitlines()[0].lstrip(" "),
+            f"   1: 00000000:0001 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2650030 2 {_ZP} 0",
+            ("raw", "0.0.0.0", 1)),
+    "raw6": (_DGRAM6_HEADER, f"  58: {_V6_ANY}:003A {_V6_ANY}:0000 {_DGRAM6}", ("raw6", "::", 58)),
+    "sctp/eps": (PROC_SCTP.splitlines()[0], PROC_SCTP.splitlines()[1], ("sctp/eps", "0.0.0.0", 9005)),
+    "packet": (PROC_PACKET.splitlines()[0], PROC_PACKET.splitlines()[2], ("packet", "*", 3)),
+}
+
+
+def _listener_out(nonce: str, upto: str | None = None) -> str:
+    """Every table of ALL_TABLES (or those up to and including ``upto``), each with its listener."""
+    tables = demo_mod.ALL_TABLES[: demo_mod.ALL_TABLES.index(upto) + 1] if upto else demo_mod.ALL_TABLES
+    return _tables_out(nonce, *((t, f"{LISTENER_TABLES[t][0]}\n{LISTENER_TABLES[t][1]}\n") for t in tables))
+
+
+def test_every_table_in_the_kernel_s_format_passes_and_its_listener_is_exposed():
+    assert set(LISTENER_TABLES) == set(demo_mod.ALL_TABLES)
+    assert exposed_sockets(split_tables(_listener_out("n1"), "n1")) == {s for _, _, s in LISTENER_TABLES.values()}
+
+
+@pytest.mark.parametrize("fragment", ["x", " "])
+@pytest.mark.parametrize("table", demo_mod.OPTIONAL_TABLES)
+def test_bytes_glued_onto_a_real_header_fail_the_socket_tables_and_name_the_section(table, fragment):
+    """A writer puts bytes without a newline just before the shell echoes a real header.
+
+    The header ends up on the previous section's last line; it must fail closed,
+    not file the table under the previous section's rules (where its listener is dropped).
+    """
+    honest = _listener_out("n1", upto=table)
+    assert LISTENER_TABLES[table][2] in exposed_sockets(split_tables(honest, "n1"))
+    header = f"@@table n1 {table}"
+    glued = honest.replace(f"\n{header}\n", f"{fragment}{header}\n")
+    assert glued != honest
+    previous = demo_mod.ALL_TABLES[demo_mod.ALL_TABLES.index(table) - 1]
+    with pytest.raises(ValueError, match=f"forged section header in section {previous!r}") as raised:
+        split_tables(glued, "n1")
+    assert f"{fragment}{header}'" in str(raised.value)  # the glued bytes and the header they swallowed
+
+
+@pytest.mark.parametrize("table", demo_mod.ALL_TABLES)
+def test_a_prefix_glued_onto_a_row_fails_the_socket_tables_and_names_the_section(table):
+    row = LISTENER_TABLES[table][1]  # the row of the table's listener
+    honest = _listener_out("n1")
+    glued = honest.replace(f"\n{row}\n", f"\nA B{row}\n")
+    assert glued != honest
+    with pytest.raises(ValueError, match=f"malformed row in section {re.escape(repr(table))}"):
+        split_tables(glued, "n1")
+
+
+@pytest.mark.parametrize("table", demo_mod.ALL_TABLES)
+def test_a_section_must_start_with_its_column_header(table):
+    columns = LISTENER_TABLES[table][0]
+    honest, section = _listener_out("n1"), f"@@table n1 {table}\n"
+    for broken in (f"x{columns}", columns.replace(columns.split()[-1], "")):
+        out = honest.replace(f"{section}{columns}\n", f"{section}{broken}\n")
+        assert out != honest
+        with pytest.raises(ValueError, match=f"section {re.escape(repr(table))} lacks its column header"):
+            split_tables(out, "n1")
+
+
+@pytest.mark.parametrize(
+    ("out", "match"),
+    [
+        (_tables_out("n1", ("tcp", PROC_TCP + "\n"), ("udp", PROC_UDP)), "malformed row in section 'tcp'"),  # blank line
+        (_tables_out("n1", ("tcp", ""), ("udp", PROC_UDP)), "section 'tcp' has no column header"),
+        (_tables_out("n1", ("tcp", PROC_TCP), ("udp", "")), "section 'udp' has no column header"),
+        (_tables_out("n1", ("tcp", PROC_TCP.replace(" 0A ", " 0A 00 ", 1)), ("udp", PROC_UDP)), "malformed row"),
+        (_tables_out("n1", ("tcp", PROC_TCP), ("udp", PROC_UDP.replace("07", "07\t", 1))), "malformed row"),
+    ],
+)
+def test_socket_tables_with_a_line_the_kernel_does_not_print_are_a_failure(out, match):
+    with pytest.raises(ValueError, match=match):
+        split_tables(out, "n1")
 
 
 # --------------------------------------------------------------------------- #
@@ -3027,6 +3120,67 @@ def test_each_gateway_probe_accepts_complete_output(tmp_path, monkeypatch, probe
     getattr(gateway, probe)()  # does not raise
 
 
+@pytest.mark.parametrize(
+    ("uid", "gid"),
+    [(501, 20), (GATEWAY_FALLBACK_UID, GATEWAY_FALLBACK_UID), (demo_mod.GATEWAY_PROBE_UID, 20),
+     (501, demo_mod.GATEWAY_PROBE_UID), (demo_mod.GATEWAY_PROBE_UID, demo_mod.GATEWAY_PROBE_UID + 1)],
+)
+def test_the_probe_user_is_neither_the_gateway_s_uid_nor_its_gid_nor_root(uid, gid):
+    probe_uid, probe_gid = demo_mod.probe_user(uid, gid)
+    assert probe_uid not in (0, uid, gid) and probe_gid not in (0, uid, gid)
+
+
+def _modelled_probes(gateway: GatewayContainer, alive_by_kill: str = "", alive_by_probe: str = ""):
+    """Model every exec a gateway check makes; return the list the calls are recorded in."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake(*args, check=True):
+        calls.append(args)
+        if "/proc/sys/net/ipv4/ip_forward" in args:
+            return subprocess.CompletedProcess(list(args), 0, "0\n0\n", "")
+        nonce = _hex_arg(args)
+        if "read-tables" in args:
+            return subprocess.CompletedProcess(list(args), 0, _tables_out(nonce, ("tcp", PROC_TCP), ("udp", PROC_UDP)), "")
+        pids = alive_by_kill if args[-1] == "kill" else alive_by_probe if "wipe" not in args else ""
+        return subprocess.CompletedProcess(list(args), 0, f"{pids}@@end {nonce}\n", "")
+
+    gateway._d = fake  # type: ignore[method-assign]
+    return calls
+
+
+def test_read_only_probes_run_as_the_probe_user_and_only_killing_and_wiping_as_the_gateway(tmp_path):
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl")
+    calls = _modelled_probes(gateway)
+    probe = ("exec", "--user", gateway.probe_user, gateway.name)
+    assert gateway.probe_user.split(":")[0] not in gateway.user.split(":")
+    gateway.check_forwarding_off()
+    gateway.exposed()
+    gateway.alive_processes()
+    gateway.kill_all()
+    gateway.wipe_tmp()
+    assert [call[:4] == probe for call in calls] == [True, True, True, False, True, False]
+    kill, wipe = calls[3], calls[5]
+    assert kill[:2] == ("exec", gateway.name) and kill[-1] == "kill"  # as the gateway's uid: it signals its processes
+    assert wipe[:2] == ("exec", gateway.name) and "wipe" in wipe  # as the gateway's uid: it removes its files
+
+
+@pytest.mark.parametrize(
+    ("alive_by_kill", "alive_by_probe", "survivors"),
+    [("", "42\n", ["42"]), ("42\n", "", None)],
+)
+def test_kill_all_reads_what_survived_from_a_probe_not_from_the_kill_exec(
+    tmp_path, alive_by_kill, alive_by_probe, survivors
+):
+    """The kill exec runs as the gateway's uid, so a gateway process could reach its output: it decides nothing."""
+    gateway = GatewayContainer("img", tmp_path / "gateway.jsonl")
+    _modelled_probes(gateway, alive_by_kill=alive_by_kill, alive_by_probe=alive_by_probe)
+    if survivors is None:
+        gateway.kill_all(timeout_s=0.2)  # the kill exec's own listing of 42 does not keep it alive
+    else:
+        with pytest.raises(DemoError, match=re.escape(f"processes survived stop: {survivors}")):
+            gateway.kill_all(timeout_s=0.2)  # an empty kill-exec listing does not pass for nothing alive
+
+
 # --------------------------------------------------------------------------- #
 # Acceptance: hostile files in the gateway container steer nothing (Docker)
 # --------------------------------------------------------------------------- #
@@ -3064,6 +3218,85 @@ def test_req3_planted_python_startup_files_cannot_blind_the_gateway_checks(live_
     # And nothing planted survives into the next task.
     left = docker_cli("exec", live_gateway.name, "/bin/ls", "-A", "/tmp")
     assert (left.returncode, left.stdout) == (0, "")
+
+
+# A process of the gateway's uid looks for a running exec by a token in its argv,
+# then tries what a process of the probe's own uid could do to it: list its open
+# files, write into its stdout, signal it. It records the result in /tmp.
+_REACH_PY = """
+import os, signal, sys, time
+token, report = sys.argv[1], sys.argv[2]
+result, give_up = "never saw the target", time.monotonic() + 30
+while result == "never saw the target" and time.monotonic() < give_up:
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                if token.encode() not in fh.read():
+                    continue
+        except OSError:
+            continue
+        def write():
+            fd = os.open(f"/proc/{pid}/fd/1", os.O_WRONLY)
+            try:
+                os.write(fd, b"injected@@\\n")
+            finally:
+                os.close(fd)
+
+        done = []
+        for name, attempt in (
+            ("fd", lambda: os.listdir(f"/proc/{pid}/fd")),
+            ("write", write),
+            ("signal", lambda: os.kill(int(pid), signal.SIGCONT)),
+        ):
+            try:
+                attempt()
+                done.append(f"{name}:ok")
+            except OSError as exc:
+                done.append(f"{name}:{type(exc).__name__}")
+        result = " ".join(done)
+        break
+    time.sleep(0.01)
+with open(report, "w") as fh:
+    fh.write(result)
+"""
+
+
+def _reach(gateway: GatewayContainer, run_target) -> tuple[str, str]:
+    """(what a gateway-uid process could do to the target exec, the target's stdout)."""
+    token = f"reach-{uuid.uuid4().hex[:12]}"
+    report = f"/tmp/{token}"
+    started = docker_cli("exec", "--detach", gateway.name, "/usr/local/bin/python3", "-I", "-c", _REACH_PY, token, report)
+    assert started.returncode == 0, started.stderr
+    out = run_target(token)  # sleeps, so the reaching process finds it while it runs
+    for _ in range(100):
+        read = docker_cli("exec", gateway.name, "/bin/cat", report)
+        if read.returncode == 0:
+            return read.stdout, out
+        time.sleep(0.1)
+    pytest.fail(f"the reaching process wrote no report: {read.stderr}")
+
+
+TARGET = 'sleep 3; echo done'
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+@pytest.mark.docker
+def test_req3_a_gateway_process_cannot_reach_a_probe_s_output(live_gateway):
+    """The probes run as a uid no gateway process has: their output is out of the gateway's reach."""
+    # Control: the same process against an exec of the gateway's own uid finds it and can act on it.
+    same_uid, out = _reach(live_gateway, lambda token: docker_cli(
+        "exec", live_gateway.name, demo_mod.CONTAINER_SH, "-c", TARGET, token).stdout)
+    assert same_uid.startswith("fd:ok ") and same_uid.endswith(" signal:ok"), same_uid
+    assert ("write:ok" in same_uid) == ("injected@@" in out), (same_uid, out)
+    # A probe, run exactly as the gateway checks run theirs: nothing reaches it, and its output is its own.
+    probe_uid, out = _reach(live_gateway, lambda token: live_gateway.probe(demo_mod.CONTAINER_SH, "-c", TARGET, token).stdout)
+    assert probe_uid == "fd:PermissionError write:PermissionError signal:PermissionError", probe_uid
+    assert out == "done\n"
+    # And the checks still work as that uid.
+    assert live_gateway.exposed() == set()
+    live_gateway.check_forwarding_off()
 
 
 # --------------------------------------------------------------------------- #
@@ -3122,17 +3355,31 @@ def test_req4_the_gateway_process_is_started_with_the_pin(tmp_path, monkeypatch)
 # --------------------------------------------------------------------------- #
 
 
+def _header_without_the_nonce(nonce: str) -> tuple[str, str, str]:
+    """A header line without the nonce written before the UDP listener's row."""
+    forged = "@@table tcp6"
+    return _tables_out(nonce, ("tcp", PROC_TCP), ("udp", PROC_UDP + forged + "\n" + UDP_LISTENER_ROW)), "udp", forged
+
+
+def _bytes_glued_onto_the_udp6_header(nonce: str) -> tuple[str, str, str]:
+    """Bytes without a newline written just before the shell echoes the real udp6 header (a udp6 listener's)."""
+    honest = _listener_out(nonce, upto="udp6")
+    header = f"@@table {nonce} udp6"
+    return honest.replace(f"\n{header}\n", f"x{header}\n"), "tcp6", f"x{header}"
+
+
 # @verifies REQ-3 R-EGRESS-GATEWAY
-def test_req3_a_forged_socket_table_header_fails_the_stop_check_and_the_task(tmp_path, monkeypatch):
-    """A process that writes to the reader's stdout puts a header without the nonce before a UDP listener."""
+@pytest.mark.parametrize("forgery", [_header_without_the_nonce, _bytes_glued_onto_the_udp6_header])
+def test_req3_a_forged_socket_table_header_fails_the_stop_check_and_the_task(tmp_path, monkeypatch, forgery):
+    """A process that writes to the reader's stdout hides a UDP listener behind a forged or a swallowed header."""
     log = tmp_path / "runner.jsonl"
     gateway = _GatewayAtRest(tmp_path)
-    forged = "@@table tcp6"
+    found: list[tuple[str, str]] = []
 
     def read_tables(args):
         if "read-tables" in args:
-            nonce = args[args.index("read-tables") + 1]
-            out = _tables_out(nonce, ("tcp", PROC_TCP), ("udp", PROC_UDP + forged + "\n" + UDP_LISTENER_ROW))
+            out, section, forged = forgery(args[args.index("read-tables") + 1])
+            found.append((section, forged))
             return subprocess.CompletedProcess(args, 0, out, "")
         return None
 
@@ -3146,7 +3393,8 @@ def test_req3_a_forged_socket_table_header_fails_the_stop_check_and_the_task(tmp
     result = _runner(substrate, log).run_task(TaskSpec(command=("true",)))
     # Fails closed: the check names the forged section, and the task fails with a recorded reason.
     [stop_error] = substrate.stop_errors
-    assert "forged section header" in str(stop_error) and repr(forged) in str(stop_error)
+    [(section, forged)] = found[-1:]
+    assert f"forged section header in section {section!r}" in str(stop_error) and f"{forged}'" in str(stop_error)
     assert result.outcome == OUTCOME_FAILED
     chain = [r for r in read_records(log) if r.task_id == result.task_id]
     assert [(r.event, r.decision, r.target, r.reason) for r in chain if r.event == "egress_attempt"] == [
@@ -3192,53 +3440,90 @@ def test_req5_a_demo_task_that_errors_keeps_its_egress_observation(tmp_path, mon
     assert reconcile_file(log, expected_task_ids=[tid]) == []
 
 
-def _fail_outcome_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+def _fail_outcome_writes(monkeypatch: pytest.MonkeyPatch, *, after_the_write: bool = False) -> None:
+    """The outcome record's append raises: before anything is written, or once the record is in the file."""
     real_append = EvidenceWriter.append
 
     def append(self, record):
-        if record.event == "outcome":
-            raise OSError("disk full")
-        return real_append(self, record)
+        if record.event != "outcome":
+            return real_append(self, record)
+        if after_the_write:
+            real_append(self, record)
+            raise OSError("fsync failed")
+        raise OSError("disk full")
 
     monkeypatch.setattr(EvidenceWriter, "append", append)
 
 
+class _GatewayFailingItsTeardownStop(_QuietGateway):
+    """Stops the task after its run as usual; the stop the sandbox teardown makes (normally a no-op) raises."""
+
+    def stop(self, task_id: str):
+        if task_id not in self.serving:
+            raise DemoError("processes survived stop: ['42']")
+        return super().stop(task_id)
+
+
+OUTCOME_NOT_IN_LOG = "recording the task outcome failed: disk full (the runner's log has no outcome record for the task)"
+OUTCOME_IN_LOG = "recording the task outcome failed: fsync failed (the runner's log holds the outcome record)"
+STOP_FAILED = "sandbox teardown: stopping the gateway failed: processes survived stop: ['42']"
+REMOVAL_FAILED = "sandbox teardown: removing the sandbox failed: sandbox still present after teardown"
+
+
 @pytest.mark.parametrize(
-    ("outcome_fails", "teardown_fails", "expected"),
+    ("outcome", "stop_fails", "removal_fails", "expected"),
     [
-        (True, False, ["task outcome not recorded (the evidence chain has no terminal outcome): "
-                       "recording the task outcome failed: disk full"]),
-        (False, True, ["sandbox teardown failed: sandbox teardown failed after the task ran: "
-                       "sandbox still present after teardown"]),
-        (True, True, [
-            "task outcome not recorded (the evidence chain has no terminal outcome): recording the task outcome "
-            "failed: disk full; sandbox teardown also failed: sandbox still present after teardown",
-            "sandbox teardown failed: recording the task outcome failed: disk full; sandbox teardown also failed: "
-            "sandbox still present after teardown",
-        ]),
+        ("not written", False, False, [OUTCOME_NOT_IN_LOG]),
+        ("written, then the append raised", False, False, [OUTCOME_IN_LOG]),
+        ("recorded", False, True, [REMOVAL_FAILED]),
+        ("recorded", True, False, [STOP_FAILED]),
+        ("recorded", True, True, [STOP_FAILED, REMOVAL_FAILED]),
+        ("not written", False, True, [OUTCOME_NOT_IN_LOG, REMOVAL_FAILED]),
+        ("not written", True, True, [OUTCOME_NOT_IN_LOG, STOP_FAILED, REMOVAL_FAILED]),
     ],
 )
 def test_a_failure_after_the_task_ran_is_reported_as_the_step_that_failed(
-    tmp_path, monkeypatch, capsys, outcome_fails, teardown_fails, expected
+    tmp_path, monkeypatch, capsys, outcome, stop_fails, removal_fails, expected
 ):
-    _run_demo_on(monkeypatch, _StubSubstrate([], teardown_error=teardown_fails))
-    if outcome_fails:
-        _fail_outcome_writes(monkeypatch)
+    """Each message carries one step's own error; a teardown's failed gateway stop is never lost."""
+    _run_demo_on(monkeypatch, _StubSubstrate([], teardown_error=removal_fails))
+    if stop_fails:
+        monkeypatch.setattr(demo_mod, "GatewayContainer", _GatewayFailingItsTeardownStop)
+    if outcome != "recorded":
+        _fail_outcome_writes(monkeypatch, after_the_write=outcome != "not written")
     run = run_demo(tmp_path / "ev")
     assert run.result.outcome == OUTCOME_COMPLETED  # the task's result is kept
     assert list(run.cleanup_errors) == expected
-    assert [item.record.event for item in run.chain] == (["admission"] if outcome_fails else ["admission", "outcome"])
+    in_log = outcome != "not written"
+    assert [item.record.event for item in run.chain] == (["admission", "outcome"] if in_log else ["admission"])
     monkeypatch.setattr(demo_mod, "run_demo", lambda *a, **k: run)
     assert demo_mod.main(["--evidence-dir", str(tmp_path / "unused")]) == 2
     err = capsys.readouterr().err
     assert all(f"error: {line}" in err for line in expected)
 
 
-def test_post_run_errors_never_swallow_a_failure_neither_record_shows():
+def test_post_run_errors_never_swallow_a_failure_neither_step_accounts_for():
     exc = demo_mod.PostRunError("sandbox teardown failed after the task ran: gateway stop failed", None)
-    assert demo_mod.post_run_errors(exc, outcome_recorded=True, torn_down=True) == [
+    assert demo_mod.post_run_errors(exc, [], outcome_in_log=True) == [
         "a step after the task ran failed: sandbox teardown failed after the task ran: gateway stop failed"
     ]
+
+
+def test_the_sandbox_is_torn_down_and_both_teardown_errors_kept_when_the_gateway_stop_raises(tmp_path):
+    calls: list[str] = []
+    log = tmp_path / "runner.jsonl"
+    gateway = _FakeGateway(calls, log)
+    gateway.stop = lambda task_id: (calls.append(f"stop {task_id}"), (_ for _ in ()).throw(DemoError("stop failed")))
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls, teardown_error=True), gateway)
+    handle = SimpleNamespace(task_id="t1")
+    with pytest.raises(SandboxError, match="sandbox still present") as raised:
+        substrate.teardown(handle)
+    assert calls == ["stop t1", "teardown t1"]
+    assert [(step, str(error)) for step, error in substrate.teardown_failures["t1"]] == [
+        ("stopping the gateway", "stop failed"), ("removing the sandbox", "sandbox still present after teardown"),
+    ]
+    assert raised.value is substrate.teardown_failures["t1"][-1][1]
+    assert raised.value.__notes__ == ["stopping the gateway also failed: stop failed"]
 
 
 def test_only_a_post_run_error_is_read_as_a_failure_after_the_task_ran(tmp_path, monkeypatch):
