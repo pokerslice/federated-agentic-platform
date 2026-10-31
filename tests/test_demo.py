@@ -328,11 +328,85 @@ def test_req3_only_sockets_reachable_from_a_task_network_count_as_exposed():
     }
 
 
+def _tables_out(nonce: str, *sections: tuple[str, str], end: bool = True) -> str:
+    """What the table reader prints: each ``(table, text)`` after its header with the nonce, then the terminator."""
+    return "".join(f"@@table {nonce} {table}\n{text}" for table, text in sections) + (f"@@end {nonce}\n" if end else "")
+
+
 def test_table_reader_output_splits_per_table():
-    out = "@@table tcp\n" + PROC_TCP + "@@table sctp/eps\n" + PROC_SCTP + "@@end n1\n"
+    out = _tables_out("n1", ("tcp", PROC_TCP), ("sctp/eps", PROC_SCTP))
     tables = split_tables(out, "n1")
     assert set(tables) == {"tcp", "sctp/eps"}
     assert parse_sockets(tables["tcp"], "tcp") == parse_sockets(PROC_TCP, "tcp")
+
+
+def test_table_reader_script_prints_its_headers_with_the_nonce_in_the_order_given(tmp_path):
+    """The real reader script, run by /bin/sh over a stand-in for /proc/net (no Docker)."""
+    proc_net = tmp_path / "net"
+    (proc_net / "sctp").mkdir(parents=True)
+    (proc_net / "tcp").write_text(PROC_TCP)
+    (proc_net / "udp").write_text(PROC_UDP)
+    (proc_net / "sctp" / "eps").write_text(PROC_SCTP)
+    script = demo_mod._READ_TABLES.replace("/proc/net/", f"{proc_net}/")
+    assert script != demo_mod._READ_TABLES
+    out = subprocess.run(
+        ["/bin/sh", "-c", script, "read-tables", "n1", *demo_mod.ALL_TABLES],
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout
+    assert [line for line in out.splitlines() if line.startswith("@@")] == [
+        "@@table n1 tcp", "@@table n1 udp", "@@table n1 sctp/eps", "@@end n1",
+    ]
+    assert exposed_sockets(split_tables(out, "n1")) == {("tcp", "0.0.0.0", 8080), ("sctp/eps", "0.0.0.0", 9005)}
+
+
+# A UDP listener on 0.0.0.0:5353: exposed, unless it is filed under another table.
+UDP_LISTENER_ROW = (
+    " 2984: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000   501        0 2650001 2 0 0\n"
+)
+
+
+def test_a_udp_listener_in_the_udp_section_is_exposed():
+    out = _tables_out("n1", ("tcp", PROC_TCP), ("udp", PROC_UDP + UDP_LISTENER_ROW))
+    assert ("udp", "0.0.0.0", 5353) in exposed_sockets(split_tables(out, "n1"))
+
+
+# Each puts a header line in front of the listener's row, which would file the
+# row under another table (tcp6, or a repeated tcp: not LISTEN, so dropped).
+FORGED_SECTIONS = {
+    "no nonce": "@@table tcp6",
+    "another nonce": "@@table n0 tcp6",
+    "repeated table": "@@table n1 tcp",
+    "unknown table": "@@table n1 tcp7",
+    "not a header": "@@tables n1 tcp6",
+    "terminator mid-output": "@@end n1",
+}
+
+
+@pytest.mark.parametrize("forged", sorted(FORGED_SECTIONS))
+def test_a_forged_section_header_fails_the_socket_tables_and_is_named(forged):
+    header = FORGED_SECTIONS[forged]
+    out = _tables_out("n1", ("tcp", PROC_TCP), ("udp", PROC_UDP + header + "\n" + UDP_LISTENER_ROW))
+    with pytest.raises(ValueError, match="socket tables") as raised:
+        split_tables(out, "n1")
+    assert repr(header) in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        (("udp", PROC_UDP), ("tcp", PROC_TCP)),  # out of order
+        (("tcp", PROC_TCP), ("udp", PROC_UDP), ("tcp", PROC_TCP)),  # repeated
+        (("tcp", PROC_TCP), ("packet", PROC_PACKET), ("udp", PROC_UDP)),  # a later table first
+    ],
+)
+def test_socket_tables_out_of_their_fixed_order_are_a_failure(sections):
+    with pytest.raises(ValueError, match="out of order or repeated"):
+        split_tables(_tables_out("n1", *sections), "n1")
+
+
+def test_socket_tables_with_output_before_the_first_header_are_a_failure():
+    with pytest.raises(ValueError, match="before the first section header"):
+        split_tables(UDP_LISTENER_ROW + _tables_out("n1", ("tcp", PROC_TCP)), "n1")
 
 
 # --------------------------------------------------------------------------- #
@@ -2905,7 +2979,9 @@ def test_process_listing_with_its_terminator_parses():
     assert parse_process_listing("@@end n1\n", "n1") == []  # nothing alive, and the probe finished
 
 
-@pytest.mark.parametrize("out", ["", "@@table tcp\n" + PROC_TCP, "@@table tcp\n" + PROC_TCP + "@@end n2\n"])
+@pytest.mark.parametrize(
+    "out", ["", _tables_out("n1", ("tcp", PROC_TCP), end=False), _tables_out("n1", ("tcp", PROC_TCP), end=False) + "@@end n2\n"]
+)
 def test_socket_tables_without_their_terminator_are_a_failure(out):
     with pytest.raises(ValueError):
         split_tables(out, "n1")
@@ -2942,10 +3018,10 @@ def test_each_gateway_probe_fails_closed_on_empty_or_unterminated_output(tmp_pat
 @pytest.mark.parametrize("probe", ["alive_processes", "kill_all", "exposed", "wipe_tmp"])
 def test_each_gateway_probe_accepts_complete_output(tmp_path, monkeypatch, probe):
     gateway = GatewayContainer("img", tmp_path / "gateway.jsonl")
-    body = "@@table tcp\n" + PROC_TCP + "@@table udp\n" + PROC_UDP if probe == "exposed" else ""
+    sections = (("tcp", PROC_TCP), ("udp", PROC_UDP)) if probe == "exposed" else ()
 
     def fake(*args, **kwargs):
-        return subprocess.CompletedProcess(list(args), 0, f"{body}@@end {_hex_arg(args)}\n", "")
+        return subprocess.CompletedProcess(list(args), 0, _tables_out(_hex_arg(args), *sections), "")
 
     monkeypatch.setattr(gateway, "_d", fake)
     getattr(gateway, probe)()  # does not raise
@@ -3038,4 +3114,150 @@ def test_req4_the_gateway_process_is_started_with_the_pin(tmp_path, monkeypatch)
         gateway.serve("task-pin")
     [argv] = started
     assert argv[argv.index("--catalogue-sha256") + 1] == "ab" * 32
+
+
+# --------------------------------------------------------------------------- #
+# WI#31: the socket tables cannot be forged; a demo task that errors keeps its
+# egress observation; a failure after the task ran is reported as itself (no Docker)
+# --------------------------------------------------------------------------- #
+
+
+# @verifies REQ-3 R-EGRESS-GATEWAY
+def test_req3_a_forged_socket_table_header_fails_the_stop_check_and_the_task(tmp_path, monkeypatch):
+    """A process that writes to the reader's stdout puts a header without the nonce before a UDP listener."""
+    log = tmp_path / "runner.jsonl"
+    gateway = _GatewayAtRest(tmp_path)
+    forged = "@@table tcp6"
+
+    def read_tables(args):
+        if "read-tables" in args:
+            nonce = args[args.index("read-tables") + 1]
+            out = _tables_out(nonce, ("tcp", PROC_TCP), ("udp", PROC_UDP + forged + "\n" + UDP_LISTENER_ROW))
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return None
+
+    modelled = gateway._d
+    monkeypatch.setattr(gateway, "_d", lambda *args, check=True: read_tables(args) or modelled(*args, check=check))
+    monkeypatch.setattr(gateway, "kill_all", lambda: None)
+    monkeypatch.setattr(gateway, "wipe_tmp", lambda: None)
+    calls: list[str] = []
+    monkeypatch.setattr(gateway, "serve", lambda task_id: _serve_in_the_model(gateway, task_id, _ServingClient()))
+    substrate = GatewayBoundSubstrate(_StubSubstrate(calls), gateway, EvidenceWriter(log))
+    result = _runner(substrate, log).run_task(TaskSpec(command=("true",)))
+    # Fails closed: the check names the forged section, and the task fails with a recorded reason.
+    [stop_error] = substrate.stop_errors
+    assert "forged section header" in str(stop_error) and repr(forged) in str(stop_error)
+    assert result.outcome == OUTCOME_FAILED
+    chain = [r for r in read_records(log) if r.task_id == result.task_id]
+    assert [(r.event, r.decision, r.target, r.reason) for r in chain if r.event == "egress_attempt"] == [
+        ("egress_attempt", "deny", f"gateway:{gateway.name}", GATEWAY_STOP_FAILED)
+    ]
+    assert chain[-1].detail["status"] == OUTCOME_FAILED
+    assert reconcile_file(log, expected_task_ids=[result.task_id]) == []
+
+
+class _DemoStub(_FindingStub):
+    """A ``_FindingStub`` that ``run_demo`` can stand on: its abort path asks the sandboxes for leftovers."""
+
+    def teardown_leftovers(self) -> list[Exception]:
+        return []
+
+
+def _run_demo_on(monkeypatch: pytest.MonkeyPatch, sandboxes: SandboxSubstrate) -> None:
+    _QuietGateway.instances = []
+    monkeypatch.setattr(demo_mod, "ensure_images", lambda *a, **k: DemoImages("a", "g", ()))
+    monkeypatch.setattr(demo_mod, "sweep_stale", lambda *a, **k: ([], []))
+    monkeypatch.setattr(demo_mod, "GatewayContainer", _QuietGateway)
+    monkeypatch.setattr(demo_mod, "_DemoDockerSubstrate", lambda **kw: sandboxes)
+
+
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+def test_req5_a_demo_task_that_errors_keeps_its_egress_observation(tmp_path, monkeypatch):
+    """The run raises after the sandbox observed a blocked bypass attempt (probe 7 was the last complete one)."""
+    calls: list[str] = []
+    _run_demo_on(monkeypatch, _DemoStub(calls, run_error=True))
+    with pytest.raises(SandboxError, match="docker exec failed"):
+        run_demo(tmp_path / "ev")
+    tid = calls[0].split()[1]
+    assert f"teardown {tid}" in calls and _QuietGateway.instances[0].closed
+    log = tmp_path / "ev" / "runner.jsonl"
+    chain = read_records(log)
+    assert [(r.event, r.decision, r.target, r.reason) for r in chain] == [
+        ("admission", "allow", "sandbox:stub", None),
+        ("egress_attempt", "deny", "203.0.113.9:443", EGRESS_NO_ROUTE),
+        ("outcome", None, None, None),
+    ]
+    assert chain[-1].detail == {"status": "error", "egress_not_observed": True, "last_probe_seq": 7, "egress_attempts": 1}
+    assert {(r.task_id, r.actor, r.agent) for r in chain} == {(tid, DEFAULT_ACTOR, DEMO_AGENT)}
+    assert reconcile_file(log, expected_task_ids=[tid]) == []
+
+
+def _fail_outcome_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_append = EvidenceWriter.append
+
+    def append(self, record):
+        if record.event == "outcome":
+            raise OSError("disk full")
+        return real_append(self, record)
+
+    monkeypatch.setattr(EvidenceWriter, "append", append)
+
+
+@pytest.mark.parametrize(
+    ("outcome_fails", "teardown_fails", "expected"),
+    [
+        (True, False, ["task outcome not recorded (the evidence chain has no terminal outcome): "
+                       "recording the task outcome failed: disk full"]),
+        (False, True, ["sandbox teardown failed: sandbox teardown failed after the task ran: "
+                       "sandbox still present after teardown"]),
+        (True, True, [
+            "task outcome not recorded (the evidence chain has no terminal outcome): recording the task outcome "
+            "failed: disk full; sandbox teardown also failed: sandbox still present after teardown",
+            "sandbox teardown failed: recording the task outcome failed: disk full; sandbox teardown also failed: "
+            "sandbox still present after teardown",
+        ]),
+    ],
+)
+def test_a_failure_after_the_task_ran_is_reported_as_the_step_that_failed(
+    tmp_path, monkeypatch, capsys, outcome_fails, teardown_fails, expected
+):
+    _run_demo_on(monkeypatch, _StubSubstrate([], teardown_error=teardown_fails))
+    if outcome_fails:
+        _fail_outcome_writes(monkeypatch)
+    run = run_demo(tmp_path / "ev")
+    assert run.result.outcome == OUTCOME_COMPLETED  # the task's result is kept
+    assert list(run.cleanup_errors) == expected
+    assert [item.record.event for item in run.chain] == (["admission"] if outcome_fails else ["admission", "outcome"])
+    monkeypatch.setattr(demo_mod, "run_demo", lambda *a, **k: run)
+    assert demo_mod.main(["--evidence-dir", str(tmp_path / "unused")]) == 2
+    err = capsys.readouterr().err
+    assert all(f"error: {line}" in err for line in expected)
+
+
+def test_post_run_errors_never_swallow_a_failure_neither_record_shows():
+    exc = demo_mod.PostRunError("sandbox teardown failed after the task ran: gateway stop failed", None)
+    assert demo_mod.post_run_errors(exc, outcome_recorded=True, torn_down=True) == [
+        "a step after the task ran failed: sandbox teardown failed after the task ran: gateway stop failed"
+    ]
+
+
+def test_only_a_post_run_error_is_read_as_a_failure_after_the_task_ran(tmp_path, monkeypatch):
+    """Any other error after the substrate kept a result propagates: the demo never relabels it a teardown failure."""
+
+    class _RunnerLosingTheEngine:
+        def __init__(self, substrate, evidence, **kwargs) -> None:
+            self.substrate, self.evidence = substrate, evidence
+
+        def run_task(self, spec):
+            ids = {"task_id": "t1", "actor": DEFAULT_ACTOR, "agent": DEMO_AGENT}
+            self.evidence.admission(**ids, target="sandbox:stub")
+            self.evidence.outcome(**ids, detail={"status": OUTCOME_COMPLETED})
+            self.substrate.last_result = RunResult("t1", "stub", "stub-t1", OUTCOME_COMPLETED, 0, (), 0.0, "", "")
+            raise SandboxError("engine lost")
+
+    _run_demo_on(monkeypatch, _DemoStub([]))
+    monkeypatch.setattr(demo_mod, "SandboxRunner", _RunnerLosingTheEngine)
+    with pytest.raises(SandboxError, match="engine lost"):
+        run_demo(tmp_path / "ev")
+    assert _QuietGateway.instances[0].closed
 

@@ -108,8 +108,13 @@ is added to it as a note (admission's own cleanup of a half-made sandbox does th
 same). If the task ran to a `RunResult` but recording its outcome or the teardown then
 fails, the runner raises `PostRunError` with the result in `.result`, so the failure
 is loud and the result is not lost (a chain left without its outcome is a
-reconciliation finding). The demo still reads any `SandboxError` after a result as a
-teardown failure; telling `PostRunError`'s two causes apart there is board item #31. When `run` itself raises, the runner records the blocked
+reconciliation finding). The demo catches `PostRunError` by name (WI#31) and reports which
+step failed, read from what happened rather than from the error's text: whether the
+runner's evidence writer wrote the outcome, and whether the sandbox's teardown completed.
+Both can fail at once, and a `PostRunError` that neither shows is still reported. Each
+such failure makes the demo exit 2 with the task's result kept. Any other `SandboxError`
+from the run is not taken as a failure after the result: the run is aborted and cleaned
+up, and the error propagates. When `run` itself raises, the runner records the blocked
 egress the substrate observed until then (`SandboxSubstrate.observed_egress`) before
 the `error` outcome. If admission is refused (`AdmissionRefused`), nothing was
 created. Given an evidence writer, the runner records the refusal as that task's
@@ -267,8 +272,13 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   -- the outcome is `killed:probe` and marked `egress_not_observed` (tested with a backgrounded egress
   attempt, and with a backgrounded fork bomb at the pids limit). The kill exec and
   every probe signal are themselves bounded by `probe_timeout_s` (a task can stop the
-  kill exec's shell, which runs as its uid), so settling ends within about three
-  times `probe_timeout_s`. The signal count is raised before each signal is sent, so
+  kill exec's shell, which runs as its uid). On a daemon that answers promptly,
+  settling therefore ends within about four times `probe_timeout_s`: the kill exec,
+  the settle window, and a last probe begun just before the window closes, whose
+  signal and wait for an answer are each bounded by `probe_timeout_s`. The log reads
+  and the container-state read inside a probe have their own, longer bounds (30 s and
+  120 s), so on a daemon that stops answering settling takes longer, but it still
+  ends. The signal count is raised before each signal is sent, so
   a CLI that times out after delivering one can only make later answers miss, never
   let a late answer pass for a fresh one.
 - A sandbox that stops by itself is recognised. If the supervisor (PID 1) is
@@ -869,6 +879,22 @@ the ACA adapter lands (WI#13). SIGTERM unwinds through the same cleanup as a nor
     listing and kill, and the agent stub in the sandbox.
   - every probe ends its output with a terminator carrying a per-call nonce. Output that is
     empty, cut short or garbled is a failure, never "nothing found";
+  - the socket-table probe also puts that nonce in every table's header
+    (`@@table <nonce> <table>`), and reads the tables in a fixed order (`ALL_TABLES`) (WI#31).
+    Its output must be exactly that: the first line a header, then headers naming those
+    tables in that order, each at most once, each with the nonce. No kernel table has a
+    line starting with `@@`, so any other such line is a forged section. The check then
+    fails closed and names the line, and at stop the task is failed with
+    `GATEWAY_STOP_FAILED`. Without this, a process that can write to the probe's stdout
+    (plausibly any process in the container running as the gateway's uid, through the
+    probe shell's `/proc/<pid>/fd/1`; not tested) could insert a header that files the
+    rest of a table, a UDP listener say, under another table's name, where it is not
+    counted. Remaining gap: the nonce is in the probe shell's argv, which such a process
+    can read from `/proc/<pid>/cmdline` while the probe runs. A process that does both can
+    still forge a header with the nonce. The fixed order and the one-header-per-table rule
+    limit that forgery to a header for a table the kernel does not provide in this
+    container, placed in the last section read before it: a header for a table that is
+    read anyway is caught as a repeat, or as out of order, when the real header follows;
   - after each task the container's `/tmp` is emptied, and the stop fails unless it is
     empty, so nothing written there during one task is present for the next. The
     container's `/dev/shm` and `/dev/mqueue` are also writable and are *not* emptied:

@@ -70,6 +70,7 @@ from ..evidence import (
     WRITER_GATEWAY,
     WRITER_RUNNER,
     EvidenceError,
+    EvidenceRecord,
     EvidenceWriter,
     SourcedRecord,
     read_merged_chain,
@@ -81,6 +82,7 @@ from ..sandbox import (
     EgressAttempt,
     EgressObservation,
     Limits,
+    PostRunError,
     RunResult,
     SandboxError,
     SandboxHandle,
@@ -723,22 +725,44 @@ TCP_LISTEN = "0A"
 REQUIRED_TABLES = ("tcp", "udp")
 OPTIONAL_TABLES = ("tcp6", "udp6", "udplite", "udplite6", "raw", "raw6", "sctp/eps", "packet")
 ALL_TABLES = (*REQUIRED_TABLES, *OPTIONAL_TABLES)
-# Print each readable table after a marker line (an unreadable one gets no
-# marker), then the terminator with the nonce given as $1.
+TABLE_MARKER = "@@table"
+# Print each readable table, in the order given, after a header line carrying
+# the call's nonce ($1) and the table's name (an unreadable table gets no
+# header), then the terminator with the same nonce.
 _READ_TABLES = (
-    'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "@@table $t"; '
+    'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "' + TABLE_MARKER + ' $nonce $t"; '
     f'{CONTAINER_CAT} "/proc/net/$t" || exit 1; fi; done; echo "{TERMINATOR} $nonce"'
 )
 
 
-def split_tables(out: str, nonce: str) -> dict[str, str]:
-    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` without the terminator."""
+def split_tables(out: str, nonce: str, order: tuple[str, ...] = ALL_TABLES) -> dict[str, str]:
+    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` unless it is exactly what the script prints.
+
+    The script reads the tables in ``order`` and prints each readable one after
+    the header ``@@table <nonce> <table>``, so the headers must name tables of
+    ``order``, in that order, each at most once, the first line must be a header,
+    and every header must carry the call's nonce. No kernel table has a line
+    starting with ``@@``, so any other such line is a forged section: a
+    process that can write to the probe's stdout must not be able to file the
+    rest of a table, a UDP listener say, under another table's name and hide
+    it from ``exposed_sockets``. The error names the offending line.
+    """
     tables: dict[str, list[str]] = {}
     current: list[str] | None = None
+    position = -1  # index in ``order`` of the last table seen
     for line in require_terminator(out, nonce, "socket tables"):
-        if line.startswith("@@table "):
-            current = tables.setdefault(line.removeprefix("@@table ").strip(), [])
-        elif current is not None:
+        if line.startswith("@@"):
+            marker, _, rest = line.partition(" ")
+            got_nonce, _, table = rest.partition(" ")
+            if marker != TABLE_MARKER or got_nonce != nonce or table not in order:
+                raise ValueError(f"socket tables: forged section header {line[:200]!r}")
+            if order.index(table) <= position:
+                raise ValueError(f"socket tables: section {table!r} out of order or repeated ({line[:200]!r})")
+            position = order.index(table)
+            current = tables[table] = []
+        elif current is None:
+            raise ValueError(f"socket tables: output before the first section header: {line[:200]!r}")
+        else:
             current.append(line)
     return {table: "\n".join(lines) + "\n" for table, lines in tables.items()}
 
@@ -1236,7 +1260,7 @@ class GatewayContainer:
         nonce = new_nonce()
         out = self._d("exec", self.name, CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
         try:
-            tables = split_tables(out, nonce)
+            tables = split_tables(out, nonce, ALL_TABLES)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
         missing = [t for t in REQUIRED_TABLES if t not in tables]
@@ -1468,7 +1492,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
     * If stopping the gateway fails after the task ran, the task's result is
       kept, failed, and recorded with reason ``GATEWAY_STOP_FAILED``; the error
       is kept in ``stop_errors``.
-    * ``last_result`` keeps the task's result even if teardown later fails.
+    * ``last_result`` keeps the task's result even if teardown later fails;
+      ``torn_down`` holds the task ids whose sandbox teardown has completed.
     """
 
     def __init__(
@@ -1488,6 +1513,7 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         self.name = inner.name
         self.last_result: RunResult | None = None
         self.stop_errors: list[Exception] = []
+        self.torn_down: set[str] = set()
 
     def admit(self, spec: TaskSpec) -> SandboxHandle:
         handle = self.inner.admit(spec)
@@ -1602,6 +1628,7 @@ class GatewayBoundSubstrate(SandboxSubstrate):
                 self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
             finally:
                 self.inner.teardown(handle)
+                self.torn_down.add(handle.task_id)  # only once it returned
 
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
         return self.inner.inspect(task_id)
@@ -1619,11 +1646,42 @@ class DemoRun:
     runner_log: Path
     gateway_log: Path
     images: DemoImages
-    cleanup_errors: tuple[str, ...] = ()
+    cleanup_errors: tuple[str, ...] = ()  # every failure after the task ran (outcome recording, teardown, cleanup)
 
     @property
     def sources(self) -> dict[str, Path]:
         return {WRITER_RUNNER: self.runner_log, WRITER_GATEWAY: self.gateway_log}
+
+
+class _RunnerEvidence(EvidenceWriter):
+    """The runner's evidence writer; it also notes each task whose outcome record was written."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.outcomes: set[str] = set()
+
+    def outcome(self, *, task_id: str, actor: str, agent: str, **kw: Any) -> EvidenceRecord:
+        record = super().outcome(task_id=task_id, actor=actor, agent=agent, **kw)
+        self.outcomes.add(task_id)  # only once it was written
+        return record
+
+
+def post_run_errors(exc: PostRunError, *, outcome_recorded: bool, torn_down: bool) -> list[str]:
+    """What the operator is told when the task ran to a result and a step after it failed.
+
+    ``PostRunError`` has two causes, recording the task's outcome and tearing the
+    sandbox down, and both can fail at once. Which one did is read from what
+    happened, not from the error's text: whether the runner's evidence writer
+    wrote the outcome, whether the sandbox's teardown completed. If neither
+    shows a failure, the error is still reported: it is never swallowed.
+    """
+    text = "; ".join([str(exc), *getattr(exc, "__notes__", ())])
+    errors = []
+    if not outcome_recorded:
+        errors.append(f"task outcome not recorded (the evidence chain has no terminal outcome): {text}")
+    if not torn_down:
+        errors.append(f"sandbox teardown failed: {text}")
+    return errors or [f"a step after the task ran failed: {text}"]
 
 
 def agent_command(echo_text: str, egress_target: str) -> tuple[str, ...]:
@@ -1688,18 +1746,21 @@ def run_demo(
                 say(f"warning: sweeping stale demo resources failed: {exc}")
             gateway = GatewayContainer(images.gateway, gateway_log, actor=actor, agent=agent, docker_bin=docker_bin)
             gateway.start()
-            runner_evidence = EvidenceWriter(runner_log)
+            runner_evidence = _RunnerEvidence(runner_log)
             sandboxes = _DemoDockerSubstrate(image=images.agent_id, docker_bin=docker_bin, gateway=gateway.route)
             substrate = GatewayBoundSubstrate(sandboxes, gateway, runner_evidence, actor=actor, agent=agent)
             runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
             try:
                 result = runner.run_task(TaskSpec(command=agent_command(echo_text, egress_target), limits=DEMO_LIMITS))
-            except SandboxError as exc:
-                if substrate.last_result is None:
-                    raise
-                # The task ran and its outcome is recorded; only the teardown failed.
-                result = substrate.last_result
-                cleanup_errors.append(f"sandbox teardown failed: {exc}")
+            except PostRunError as exc:
+                # The task ran to a result; recording its outcome or the teardown failed.
+                # Any other error propagates: the run itself did not complete.
+                result = exc.result
+                cleanup_errors += post_run_errors(
+                    exc,
+                    outcome_recorded=result.task_id in runner_evidence.outcomes,
+                    torn_down=result.task_id in substrate.torn_down,
+                )
             cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
             inventory = substrate.inspect(result.task_id)
     except BaseException as exc:
