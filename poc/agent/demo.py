@@ -59,7 +59,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +67,7 @@ from typing import IO, Any, NoReturn, Protocol
 
 from ..evidence import (
     DECISION_DENY,
+    EVENT_OUTCOME,
     WRITER_GATEWAY,
     WRITER_RUNNER,
     EvidenceError,
@@ -81,6 +82,7 @@ from ..sandbox import (
     EgressAttempt,
     EgressObservation,
     Limits,
+    PostRunError,
     RunResult,
     SandboxError,
     SandboxHandle,
@@ -161,6 +163,9 @@ GATEWAY_EVIDENCE_PATH = "/evidence/gateway.jsonl"
 # Used for the gateway container only when the host user or group is root, so
 # the gateway itself never runs as root.
 GATEWAY_FALLBACK_UID = 10002
+# The gateway's read-only probes (its sockets, forwarding, process list) run as
+# this uid and gid, which no gateway process has (see probe_user).
+GATEWAY_PROBE_UID = 10003
 GATEWAY_START_TIMEOUT_S = 60.0
 GATEWAY_STOP_TIMEOUT_S = 15.0
 # The gateway container exits by itself (and --rm removes it) this long after
@@ -708,9 +713,15 @@ def parse_process_listing(out: str, nonce: str) -> list[str]:
     return pids
 
 
-def parse_forwarding(out: str) -> dict[str, str]:
-    """The two forwarding values; raises ``ValueError`` unless both are exactly 0."""
-    values = out.split()
+FORWARDING_PATHS = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+# Print each forwarding value, then the terminator with the call's nonce ($1).
+_READ_FORWARDING = f'nonce=$1; shift; {CONTAINER_CAT} "$@" || exit 1; echo "{TERMINATOR} $nonce"'
+
+
+def parse_forwarding(out: str, nonce: str) -> dict[str, str]:
+    """The two forwarding values from ``_READ_FORWARDING``; raises ``ValueError``
+    unless the output is complete and both are exactly 0."""
+    values = require_terminator(out, nonce, "forwarding read-back")
     if values != ["0", "0"]:
         raise ValueError(f"IP forwarding is not off (read {values!r})")
     return {"ipv4": "0", "ipv6": "0"}
@@ -723,23 +734,127 @@ TCP_LISTEN = "0A"
 REQUIRED_TABLES = ("tcp", "udp")
 OPTIONAL_TABLES = ("tcp6", "udp6", "udplite", "udplite6", "raw", "raw6", "sctp/eps", "packet")
 ALL_TABLES = (*REQUIRED_TABLES, *OPTIONAL_TABLES)
-# Print each readable table after a marker line (an unreadable one gets no
-# marker), then the terminator with the nonce given as $1.
+TABLE_MARKER = "@@table"
+# Print each readable table, in the order given (ALL_TABLES), after a header
+# line carrying the call's nonce ($1) and the table's name (an unreadable table
+# gets no header), then the terminator with the same nonce.
 _READ_TABLES = (
-    'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "@@table $t"; '
+    'nonce=$1; shift; for t in "$@"; do if [ -r "/proc/net/$t" ]; then echo "' + TABLE_MARKER + ' $nonce $t"; '
     f'{CONTAINER_CAT} "/proc/net/$t" || exit 1; fi; done; echo "{TERMINATOR} $nonce"'
 )
 
+# What the kernel prints in each table (the tables' seq_file show functions):
+# a column header, then rows of one shape. Fields are separated by spaces.
+_INET_COLUMNS = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode"
+_INET6_COLUMNS = _INET_COLUMNS.replace("rem_address", "remote_address")
+_DGRAM_COLUMNS = " ref pointer drops"
+TABLE_COLUMNS = {
+    "tcp": _INET_COLUMNS,
+    "udp": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "tcp6": _INET6_COLUMNS,
+    "udp6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "udplite": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "udplite6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "raw": _INET_COLUMNS + _DGRAM_COLUMNS,
+    "raw6": _INET6_COLUMNS + _DGRAM_COLUMNS,
+    "sctp/eps": "ENDPT SOCK STY SST HBKT LPORT UID INODE LADDRS",
+    "packet": "sk RefCnt Type Proto Iface R Rmem User Inode",
+}
+_X = "[0-9A-F]"
+_PTR = r"(?:[0-9a-f]+|\(_*ptrval_*\))"  # %pK: zeros, a hashed value, or the early-boot placeholder
+_U, _D = "[0-9]+", "-?[0-9]+"  # %u/%lu, %d
+_V4, _V6 = f"{_X}{{8}}:{_X}{{4}}", f"{_X}{{32}}:{_X}{{4}}"
+_SCTP_ADDR = r"\*?(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{4}(?::[0-9a-f]{4}){7})"
 
+
+def _line(*fields: str, tail: str = "") -> re.Pattern[str]:
+    return re.compile(" *" + " +".join(fields) + tail + " *", re.ASCII)
+
+
+def _inet_row(addr: str, tail: str) -> re.Pattern[str]:
+    # sl local remote st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ref pointer, then the tail
+    return _line(
+        "[0-9]+:", addr, addr, f"{_X}{{2}}", f"{_X}{{8}}:{_X}{{8}}", f"{_X}{{2}}:{_X}{{8,}}", f"{_X}{{8}}",
+        _U, _D, _U, _D, _PTR, tail=tail,
+    )
+
+
+_TCP_TAIL = f"(?: +{_U} +{_U} +{_U} +{_U} +{_D})?"  # rto ato quick cwnd ssthresh; TIME_WAIT/SYN_RECV rows stop before
+_DGRAM_TAIL = f" +{_U}"  # drops
+TABLE_HEADERS = {table: _line(*map(re.escape, columns.split())) for table, columns in TABLE_COLUMNS.items()}
+TABLE_ROWS = {
+    "tcp": _inet_row(_V4, _TCP_TAIL),
+    "udp": _inet_row(_V4, _DGRAM_TAIL),
+    "tcp6": _inet_row(_V6, _TCP_TAIL),
+    "udp6": _inet_row(_V6, _DGRAM_TAIL),
+    "udplite": _inet_row(_V4, _DGRAM_TAIL),
+    "udplite6": _inet_row(_V6, _DGRAM_TAIL),
+    "raw": _inet_row(_V4, _DGRAM_TAIL),
+    "raw6": _inet_row(_V6, _DGRAM_TAIL),
+    # ENDPT SOCK STY SST HBKT LPORT UID INODE, then each local address
+    "sctp/eps": _line(_PTR, _PTR, _D, _D, _D, _D, _U, _U, tail=f"(?: +{_SCTP_ADDR})*"),
+    # sk RefCnt Type Proto Iface R Rmem User Inode
+    "packet": _line(_PTR, _D, _D, "[0-9a-f]{4}", _D, "[0-9]", _U, _U, _U),
+}
+
+
+# DEFERRED: WI#51 (strict row grammar is brittle to kernel format changes)
 def split_tables(out: str, nonce: str) -> dict[str, str]:
-    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` without the terminator."""
+    """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` on a line the script or kernel would not print.
+
+    Every line before the terminator must be one of:
+
+    * a header ``@@table <nonce> <table>`` naming a table of ``ALL_TABLES``,
+      in that order, each at most once; the first line is one;
+    * the line after a header: its table's column header (``TABLE_HEADERS``);
+    * any other line of a section: a row of that table's shape
+      (``TABLE_ROWS``: anchored, every field typed, in the kernel's order; a
+      tcp/tcp6 row may stop before its five-field tail, as TIME_WAIT and
+      SYN_RECV rows do, and an sctp/eps row ends in its list of local addresses).
+
+    A line holding ``@@`` anywhere but as such a header is a forged or glued
+    header (no kernel table prints ``@@``). So bytes written just before a real
+    header, which glue it onto the end of the line before, fail the check
+    instead of filing the next table, a UDP listener say, under the previous
+    table's rules; bytes glued onto a row or a column header fail it too. Any
+    failure names the section it was found in.
+
+    What this does not stop: a writer that has the nonce (it is in the probe's
+    argv, readable from ``/proc/<pid>/cmdline`` while the probe runs) and can
+    write to the probe's stdout can add well-formed sections and rows of its
+    own. Writing alone is not known to hide a socket (every insertion tried in
+    review either failed the check or only added sockets); hiding one also
+    takes lines out of the stream, which a process that can read that stdout
+    can do, and then write well-formed output in their place. No check on the
+    output can tell such output from the kernel's. What keeps a gateway process
+    from the probe's stdout is that the probe runs as a uid the gateway does not
+    use (``GatewayContainer.probe``).
+    """
+    headers = {f"{TABLE_MARKER} {nonce} {table}": i for i, table in enumerate(ALL_TABLES)}
     tables: dict[str, list[str]] = {}
-    current: list[str] | None = None
+    section: str | None = None
+    position = -1  # index in ALL_TABLES of the current section
     for line in require_terminator(out, nonce, "socket tables"):
-        if line.startswith("@@table "):
-            current = tables.setdefault(line.removeprefix("@@table ").strip(), [])
-        elif current is not None:
-            current.append(line)
+        index = headers.get(line)
+        if index is not None:
+            if index <= position:
+                raise ValueError(f"socket tables: section {ALL_TABLES[index]!r} out of order or repeated: {line!r}")
+            position, section = index, ALL_TABLES[index]
+            tables[section] = []
+        elif "@@" in line:
+            shown = line[max(0, line.index("@@") - 80) :][:200]  # what was glued on, and the header
+            raise ValueError(f"socket tables: forged section header in section {section!r}: {shown!r}")
+        elif section is None:
+            raise ValueError(f"socket tables: output before the first section header: {line[:200]!r}")
+        elif not tables[section] and not TABLE_HEADERS[section].fullmatch(line):
+            raise ValueError(f"socket tables: section {section!r} lacks its column header: {line[:200]!r}")
+        elif tables[section] and not TABLE_ROWS[section].fullmatch(line):
+            raise ValueError(f"socket tables: malformed row in section {section!r}: {line[:200]!r}")
+        else:
+            tables[section].append(line)
+    for table, lines in tables.items():
+        if not lines:
+            raise ValueError(f"socket tables: section {table!r} has no column header")
     return {table: "\n".join(lines) + "\n" for table, lines in tables.items()}
 
 
@@ -822,6 +937,21 @@ def gateway_user(uid: int, gid: int) -> tuple[int, int]:
     if uid == 0 or gid == 0:
         return GATEWAY_FALLBACK_UID, GATEWAY_FALLBACK_UID
     return uid, gid
+
+
+def probe_user(gateway_uid: int, gateway_gid: int) -> tuple[int, int]:
+    """The uid:gid the gateway's read-only probes run as: neither the gateway's uid nor its gid, never root.
+
+    A process of another uid (and without capabilities) cannot open a probe's
+    ``/proc/<pid>/fd``, signal it or trace it, so a gateway process can neither
+    write into a probe's output nor read it. Killing the gateway's processes and
+    emptying its ``/tmp`` act on its own processes and files, so they run as
+    the gateway's uid.
+    """
+    probe = GATEWAY_PROBE_UID
+    while probe in (gateway_uid, gateway_gid):
+        probe += 1
+    return probe, probe
 
 
 def gateway_deadline_s(limits: Limits = DEMO_LIMITS) -> int:
@@ -1000,29 +1130,54 @@ class _Serving:
     stderr: BoundedReader
 
 
-# Run by the container's own python: optionally SIGKILL every process the
-# gateway user may signal (kill(-1) never signals the caller or the namespace's
-# PID 1), then print every process other than PID 1 and itself that is not a
-# zombie. The state is the field after the LAST ") " of /proc/<pid>/stat, so a
-# process whose name contains ") Z " cannot pass for a zombie.
+# Run by the container's own python, in one of two modes:
+#
+# * ``kill``: SIGKILL every process the caller's uid may signal (kill(-1) never
+#   signals the caller or the namespace's PID 1), then print only the
+#   terminator. It walks and prints no process list; the host does not read it.
+# * ``list <gateway uid>``: print every process other than PID 1 and itself
+#   that has a thread that is not a zombie, so a zombie leader whose other
+#   threads still run counts as alive. A thread's state is the field after the
+#   LAST ") " of its stat, so a process whose name contains ") Z " cannot pass
+#   for a zombie. It fails (no terminator) unless PID 1 is visible as the
+#   gateway's uid, which shows this uid can see the gateway's processes, and on
+#   any process it cannot read: only a process or thread that is gone (ENOENT,
+#   ESRCH) is skipped.
 _PROCESSES_PY = """
 import os, signal, sys
-nonce, mode = sys.argv[1], sys.argv[2:]
-if mode == ["kill"]:
+proc = "/proc"
+nonce, mode = sys.argv[1], sys.argv[2]
+if mode == "kill":
     try:
         os.kill(-1, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    print("@@end", nonce)
+    sys.exit(0)
+if mode != "list":
+    sys.exit(f"unknown mode {mode!r}")
+gateway_uid = sys.argv[3]
+with open(f"{proc}/1/status") as fh:
+    uids = [line.split()[1:5] for line in fh if line.startswith("Uid:")]
+if uids != [[gateway_uid] * 4]:
+    sys.exit(f"PID 1 is not visible as uid {gateway_uid}: {uids!r}")
+gone = (FileNotFoundError, ProcessLookupError)
 me = os.getpid()
-for pid in os.listdir("/proc"):
+for pid in os.listdir(proc):
     if not pid.isdigit() or int(pid) in (1, me):
         continue
     try:
-        with open(f"/proc/{pid}/stat") as fh:
-            stat = fh.read()
-    except OSError:
+        tids = os.listdir(f"{proc}/{pid}/task")
+    except gone:
         continue
-    if stat.rpartition(") ")[2].split()[0] != "Z":
+    states = []
+    for tid in tids:
+        try:
+            with open(f"{proc}/{pid}/task/{tid}/stat") as fh:
+                states.append(fh.read().rpartition(") ")[2].split()[0])
+        except gone:
+            continue
+    if any(state != "Z" for state in states):
         print(pid)
 print("@@end", nonce)
 """
@@ -1144,7 +1299,9 @@ class GatewayContainer:
     task network is attached by then), and fails unless the gateway port is the
     only exposed socket. ``stop`` re-checks the exposed sockets, ends the gateway
     and kills every other process in the container except PID 1, and returns
-    anything unexpected it saw. ``close`` removes the container and the network.
+    anything unexpected it saw. A stop that fails or does not complete retires
+    the container: ``serve`` refuses every later task. ``close`` removes the
+    container and the network.
     """
 
     def __init__(
@@ -1181,6 +1338,9 @@ class GatewayContainer:
         # value or the error (see ``stop_findings``).
         self._stop_exposed: dict[str, frozenset[tuple[str, str, int]]] = {}
         self._stop_failed: dict[str, Exception] = {}
+        # Set by a stop that failed or did not complete: a process may have
+        # outlived it, so the container serves no further task.
+        self.retired = False
 
     def _d(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return _docker(self.docker_bin, *args, check=check)
@@ -1189,6 +1349,15 @@ class GatewayContainer:
     def user(self) -> str:
         uid, gid = gateway_user(os.getuid(), os.getgid())
         return f"{uid}:{gid}"
+
+    @property
+    def probe_user(self) -> str:
+        uid, gid = probe_user(*gateway_user(os.getuid(), os.getgid()))
+        return f"{uid}:{gid}"
+
+    def probe(self, *argv: str) -> subprocess.CompletedProcess[str]:
+        """``docker exec`` of a read-only probe in the container, as ``probe_user``, out of the gateway's reach."""
+        return self._d("exec", "--user", self.probe_user, self.name, *argv)
 
     def run_args(self) -> list[str]:
         uid, gid = (int(part) for part in self.user.split(":"))
@@ -1225,16 +1394,17 @@ class GatewayContainer:
             raise
 
     def check_forwarding_off(self) -> None:
-        paths = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+        nonce = new_nonce()
         try:
-            parse_forwarding(self._d("exec", self.name, CONTAINER_CAT, *paths).stdout)
+            out = self.probe(CONTAINER_SH, "-c", _READ_FORWARDING, "forwarding", nonce, *FORWARDING_PATHS).stdout
+            parse_forwarding(out, nonce)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
     def exposed(self) -> set[tuple[str, str, int]]:
-        """Exposed sockets in the gateway's network namespace, read in one exec."""
+        """Exposed sockets in the gateway's network namespace, read in one exec (a probe)."""
         nonce = new_nonce()
-        out = self._d("exec", self.name, CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
+        out = self.probe(CONTAINER_SH, "-c", _READ_TABLES, "read-tables", nonce, *ALL_TABLES).stdout
         try:
             tables = split_tables(out, nonce)
         except ValueError as exc:
@@ -1246,6 +1416,10 @@ class GatewayContainer:
 
     def serve(self, task_id: str) -> None:
         """Start the gateway process bound to ``task_id``; return once it listens."""
+        if self.retired:
+            raise DemoError(
+                f"gateway {self.name} is retired: a stop failed or did not complete; it serves no further task"
+            )
         if self._serving:
             raise DemoError(f"gateway {self.name} already serves a task; one task at a time")
         self.check_forwarding_off()  # again: the task network is attached by now
@@ -1285,17 +1459,33 @@ class GatewayContainer:
                 exc.add_note(f"gateway stderr: {err.text.strip()[-2000:]}")
             raise
 
-    def _processes(self, *mode: str) -> list[str]:
-        nonce = new_nonce()
-        out = self._d("exec", self.name, *isolated_python_code(_PROCESSES_PY, nonce, *mode)).stdout
-        try:
-            return parse_process_listing(out, nonce)
-        except ValueError as exc:
-            raise DemoError(f"gateway {self.name}: {exc}") from exc
+    def _kill(self, *, as_probe: bool) -> None:
+        """SIGKILL every process of one uid in the container but PID 1: the gateway's, or the probes'.
+
+        kill(-1) reaches only the caller's own uid, so killing the gateway's
+        processes runs as the gateway's uid, and killing a probe left running
+        (one whose ``docker exec`` timed out, say) runs as the probe uid. The
+        exec's output is not read: what survived is read by ``alive_processes``.
+        """
+        argv = isolated_python_code(_PROCESSES_PY, new_nonce(), "kill")
+        if as_probe:
+            self.probe(*argv)
+        else:
+            self._d("exec", self.name, *argv)
 
     def alive_processes(self) -> list[str]:
-        """Pids of every live (non-zombie) process in the container except PID 1."""
-        return self._processes()
+        """Pids of every live process in the container except PID 1 (a probe).
+
+        A process is alive while any of its threads is not a zombie. The
+        listing fails unless it can see the gateway's processes (PID 1 visible
+        as the gateway's uid) and read every process it lists.
+        """
+        nonce = new_nonce()
+        argv = isolated_python_code(_PROCESSES_PY, nonce, "list", self.user.split(":")[0])
+        try:
+            return parse_process_listing(self.probe(*argv).stdout, nonce)
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
 
     def wipe_tmp(self) -> None:
         """Empty the container's only writable directory, so nothing a task's
@@ -1311,14 +1501,22 @@ class GatewayContainer:
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
+    # DEFERRED: WI#51 (same-uid ptrace residual: listing-snapshot evasion, Yama probe or non-dumpable binaries;
+    # kill exec exit status; retire on unexpected sockets; per-round exec count)
     def kill_all(self, timeout_s: float = GATEWAY_KILL_TIMEOUT_S) -> None:
         """SIGKILL everything but PID 1 until nothing else is alive; fail at the deadline.
 
         Repeated, because a process can fork between one kill and the next.
+        Each round kills as the gateway's uid and as the probe uid (a probe left
+        running is killed, not ignored, and does not fail every later stop).
+        What is still alive is read by a probe (``alive_processes``), never from
+        a kill exec: the gateway-uid one is within a gateway process's reach.
         """
         give_up = time.monotonic() + timeout_s
         while True:
-            alive = self._processes("kill")
+            self._kill(as_probe=False)
+            self._kill(as_probe=True)
+            alive = self.alive_processes()
             if not alive:
                 return
             if time.monotonic() >= give_up:
@@ -1330,13 +1528,15 @@ class GatewayContainer:
 
         Every process in the container except PID 1 is killed (``kill_all``),
         and the call fails if any survives; then ``/tmp`` is emptied
-        (``wipe_tmp``). A no-op (empty result) if nothing is served.
+        (``wipe_tmp``). A no-op (empty result) if nothing is served. A stop
+        that fails or does not complete retires the container (``retired``).
         """
         with _TERMINATION.shield():  # a SIGTERM must not leave the gateway half stopped
             serving = self._serving.pop(task_id, None)
             if serving is None:
                 return frozenset()
             unexpected: frozenset[tuple[str, str, int]] = frozenset()
+            completed = False
             try:
                 try:
                     unexpected = frozenset(self.exposed() - self.expected)
@@ -1359,9 +1559,13 @@ class GatewayContainer:
                         except subprocess.TimeoutExpired:
                             pass
                         serving.stderr.join(5)
+                completed = True
             except Exception as exc:
                 self._stop_failed[task_id] = exc
                 raise
+            finally:
+                if not completed:  # a process may have outlived the stop
+                    self.retired = True
             return unexpected
 
     def stop_findings(self, task_id: str) -> tuple[frozenset[tuple[str, str, int]], Exception | None]:
@@ -1468,7 +1672,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
     * If stopping the gateway fails after the task ran, the task's result is
       kept, failed, and recorded with reason ``GATEWAY_STOP_FAILED``; the error
       is kept in ``stop_errors``.
-    * ``last_result`` keeps the task's result even if teardown later fails.
+    * ``teardown_failures`` keeps, per task id, each teardown step that raised
+      and its error (see ``teardown``).
     """
 
     def __init__(
@@ -1486,8 +1691,8 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         self.actor = actor
         self.agent = agent
         self.name = inner.name
-        self.last_result: RunResult | None = None
         self.stop_errors: list[Exception] = []
+        self.teardown_failures: dict[str, list[tuple[str, Exception]]] = {}
 
     def admit(self, spec: TaskSpec) -> SandboxHandle:
         handle = self.inner.admit(spec)
@@ -1526,7 +1731,6 @@ class GatewayBoundSubstrate(SandboxSubstrate):
                 self.stop_errors.append(stop_error)
                 exc.add_note(f"stopping the gateway also failed: {stop_error}")
             raise
-        self.last_result = result
         attempts: list[EgressAttempt] = []
         try:
             unexpected = self.gateway.stop(handle.task_id)  # before the runner records the outcome
@@ -1543,7 +1747,6 @@ class GatewayBoundSubstrate(SandboxSubstrate):
                 outcome=result.outcome if result.killed else OUTCOME_FAILED,
                 egress_attempts=result.egress_attempts + tuple(attempts),
             )
-            self.last_result = result
         return result
 
     def _stop_failed_attempt(self) -> EgressAttempt:
@@ -1597,11 +1800,32 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         return dataclasses.replace(base, attempts=base.attempts + tuple(extra))
 
     def teardown(self, handle: SandboxHandle) -> None:
+        """Stop the gateway (a no-op unless ``run`` did not get to it), then tear the sandbox down.
+
+        The sandbox is torn down whatever the stop did. Each step that raised is
+        kept in ``teardown_failures``, so a stop error is never lost, and the
+        error raised is the last one kept: the sandbox's when both failed, with
+        the stop's added to it as a note.
+        """
+        failures: list[tuple[str, Exception]] = []
         with _TERMINATION.shield():  # a SIGTERM must not leave the sandbox or its network behind
             try:
-                self.gateway.stop(handle.task_id)  # a no-op unless run() did not get to it
-            finally:
-                self.inner.teardown(handle)
+                try:
+                    self.gateway.stop(handle.task_id)
+                except Exception as exc:
+                    failures.append(("stopping the gateway", exc))
+                finally:  # also after a BaseException from the stop, which then propagates
+                    try:
+                        self.inner.teardown(handle)
+                    except Exception as exc:
+                        for step, earlier in failures:
+                            exc.add_note(f"{step} also failed: {earlier}")
+                        failures.append(("removing the sandbox", exc))
+            finally:  # kept even when a BaseException from either step propagates
+                if failures:
+                    self.teardown_failures[handle.task_id] = failures
+            if failures:
+                raise failures[-1][1]
 
     def inspect(self, task_id: str | None = None) -> list[SandboxInfo]:
         return self.inner.inspect(task_id)
@@ -1619,11 +1843,54 @@ class DemoRun:
     runner_log: Path
     gateway_log: Path
     images: DemoImages
-    cleanup_errors: tuple[str, ...] = ()
+    cleanup_errors: tuple[str, ...] = ()  # every failure after the task ran (outcome recording, teardown, cleanup)
 
     @property
     def sources(self) -> dict[str, Path]:
         return {WRITER_RUNNER: self.runner_log, WRITER_GATEWAY: self.gateway_log}
+
+
+def has_outcome_record(runner_log: Path, task_id: str) -> bool | None:
+    """Whether the runner's log holds an outcome record for ``task_id``; None if it cannot be read."""
+    try:
+        chain = read_merged_chain({WRITER_RUNNER: runner_log}, task_id)
+    except OSError:
+        return None
+    return any(item.record.event == EVENT_OUTCOME for item in chain)
+
+
+_IN_LOG = {
+    True: "the runner's log holds the outcome record",
+    False: "the runner's log has no outcome record for the task",
+    None: "the runner's log could not be read",
+}
+
+
+# DEFERRED: WI#50 (PostRunError carries the failing step, set by the runner, instead of the identity check below)
+def post_run_errors(
+    exc: PostRunError, teardown_failures: Sequence[tuple[str, Exception]], *, outcome_in_log: Callable[[], bool | None]
+) -> list[str]:
+    """What the operator is told when the task ran to a result and a step after it failed.
+
+    The runner raises ``PostRunError`` from one of two steps, with that step's
+    own error as its ``__cause__``: recording the task's outcome, or the
+    sandbox's teardown. ``teardown_failures`` are the teardown steps that
+    raised (``GatewayBoundSubstrate.teardown_failures``); the error a failed
+    teardown raises is the last of them, so a cause that is not that error is
+    the outcome step's. A failed outcome step is still followed by the
+    teardown, which can fail too. Each message carries one step's own error.
+    A write can fail after its record reached the file, so whether the outcome
+    is in the runner's log is read from the log (``outcome_in_log``), not
+    inferred from the failure; ``outcome_in_log`` reads it, and is called only
+    when the outcome step failed. A ``PostRunError`` neither step accounts for
+    is still reported: it is never swallowed.
+    """
+    teardown_error = teardown_failures[-1][1] if teardown_failures else None
+    errors = []
+    if exc.__cause__ is not None and exc.__cause__ is not teardown_error:
+        errors.append(f"recording the task outcome failed: {exc.__cause__} ({_IN_LOG[outcome_in_log()]})")
+    errors += [f"sandbox teardown: {step} failed: {error}" for step, error in teardown_failures]
+    return errors or [f"a step after the task ran failed: {exc}"]
 
 
 def agent_command(echo_text: str, egress_target: str) -> tuple[str, ...]:
@@ -1682,6 +1949,7 @@ def run_demo(
         # cleanup short is the entry of a shield, which the abort sweep covers.
         with _TERMINATION.interruptible():
             images = ensure_images(docker_bin, root, say)
+            # DEFERRED: WI#50 (fold this task-network sweep into reap_stale; adapter _probe USR1 count rollback)
             try:
                 sweep_stale(docker_bin, say)
             except DemoError as exc:  # hygiene only; never blocks a run
@@ -1694,12 +1962,15 @@ def run_demo(
             runner = SandboxRunner(substrate, runner_evidence, actor=actor, agent=agent)
             try:
                 result = runner.run_task(TaskSpec(command=agent_command(echo_text, egress_target), limits=DEMO_LIMITS))
-            except SandboxError as exc:
-                if substrate.last_result is None:
-                    raise
-                # The task ran and its outcome is recorded; only the teardown failed.
-                result = substrate.last_result
-                cleanup_errors.append(f"sandbox teardown failed: {exc}")
+            except PostRunError as exc:
+                # The task ran to a result; recording its outcome or the teardown failed.
+                # Any other error propagates: the run itself did not complete.
+                result = exc.result
+                cleanup_errors += post_run_errors(
+                    exc,
+                    substrate.teardown_failures.get(result.task_id, []),
+                    outcome_in_log=lambda: has_outcome_record(runner_log, result.task_id),
+                )
             cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
             inventory = substrate.inspect(result.task_id)
     except BaseException as exc:
