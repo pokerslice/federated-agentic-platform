@@ -116,21 +116,24 @@ subject to residuals (a) and (b) below.**
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
 - `tests/**`, pytest config, harness config and mock state are protected (WI#22), as
   are every `.gitignore`, `.gitattributes` and `.gitmodules`, any `.git` below the
-  root, ruff config and the root `.ignore` (ruff honours it), dependency and
-  interpreter pin and tool files (requirements/constraints, uv, pip, Pipfile, poetry,
-  pdm, pylock, `.python-version`, `.tool-versions`, `runtime.txt`), Python modules at
-  any depth (`**/*.py` and compiled forms), root `*.egg-info/**` and `*.dist-info/**`,
-  and `docs/**` (WI#29) — edits need a work-item context. `.claude/gate.json` is the
+  root and any file named `HEAD`, ruff config and the root `.ignore` (ruff honours
+  it), dependency and interpreter pin and tool files (requirements/constraints, uv,
+  pip, Pipfile, poetry, pdm, pylock, `.python-version`, `.tool-versions`,
+  `runtime.txt`), Python modules at any depth (`**/*.py` and compiled forms), root
+  `*.egg-info/**` and `*.dist-info/**`, and `docs/**` (WI#29) — edits need a work-item context. `.claude/gate.json` is the
   authoritative list; `tests/test_governance.py` pins a required subset of it (and
   `tests/test_infra.py` pins `infra/**`), so an entry outside that subset can be
   dropped without a test failing. The test also fails on any nested repository (a
-  submodule, or a directory holding a `.git`) outside `.claude/worktrees/`, and on an
-  interpreter running from inside the repo.
+  submodule, or a directory holding a `.git` or a `HEAD`) outside `.claude/worktrees/`,
+  and on an interpreter running from inside the repo anywhere but its git-ignored root
+  `.venv`.
 - Gate residual (dotfiles AB#747, harness scope): the hook allows every write whose
   git toplevel lookup fails. That covers any path inside the root `.git/` (appending
   `bare = true` to `.git/config` turns the gate off for the whole repo) and any path in
   or below a directory that holds a planted `.git` git cannot open. The `**/.git` entries stop the edit tools
   planting one, but the `.git/` route stays open until the hook is fixed.
+  A bare-repository layout (`HEAD` beside `objects/` and `refs/`) fails the lookup the
+  same way without any `.git`; `**/HEAD` stops the edit tools writing one (WI#29).
 
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress

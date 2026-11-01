@@ -9,13 +9,14 @@ manifest), claimed (``board.env``, mock board state), landed (``forge.env``, moc
 forge state) and graded (test-runner and lint config, dependency pin files, the test
 suite itself, Python modules at any depth that could shadow an import under
 ``pythonpath = ["."]``), what git tracks and how it shows a diff (every
-``.gitignore``, ``.gitattributes`` and ``.gitmodules``, and any ``.git`` below the
-root), the design record and SAD that reviewers cite (``docs/**``), plus the harness
-configuration that steers the agent.
+``.gitignore``, ``.gitattributes`` and ``.gitmodules``, and any ``.git`` or ``HEAD``
+below the root), the design record and SAD that reviewers cite (``docs/**``), plus the
+harness configuration that steers the agent.
 
 The environment the suite runs in (the interpreter, its site-packages and the ``.pth``
-files there, its ``bin/``) is assumed to lie outside the repo, and so outside what the
-gate protects; test_interpreter_runs_outside_the_repo checks that assumption.
+files there, its ``bin/``) is assumed to lie outside the repo or in its git-ignored root
+``.venv``, and so outside what the gate protects either way;
+test_interpreter_runs_outside_the_repo_or_in_its_venv checks that assumption.
 """
 
 from __future__ import annotations
@@ -110,6 +111,11 @@ REQUIRED_PROTECTED = {
     "**/.gitmodules",
     "**/.git",
     "**/.git/**",
+    # a bare repository layout needs no .git: git takes a directory holding a valid HEAD
+    # (beside objects/ and refs/) as a repository, and the hook's toplevel lookup below
+    # it fails the same way (dotfiles AB#747). A HEAD is required, so this one entry
+    # stops the edit tools creating the layout; no tracked file is named HEAD (WI#29)
+    "**/HEAD",
     # operator decisions and accepted risks (poc-design.md) and the requirement ids
     # (the SAD) that reviewers cite: a forged "operator accepted" entry misleads a
     # review (WI#29)
@@ -136,9 +142,9 @@ IMPORT_GLOBS = frozenset({"**/*.py", "**/*.pyc", "**/*.so", "**/*.pyd"})
 # Name entries are read only where their readers look. That none looks below a symlink,
 # inside a nested repository or inside an ignored directory is an ASSUMPTION about this
 # repo's readers as of WI#29, which no test here checks: git tracks nothing there, so an
-# ignore, attribute or .gitmodules file there governs no tracked file, and a .git there
-# makes a nested repository, which the check flags wherever it sits; pytest collects
-# only under testpaths (tests/**, protected whole) and tests/conftest.py refuses any
+# ignore, attribute or .gitmodules file there governs no tracked file, and a .git or a
+# HEAD there makes a nested repository, which the check flags wherever it sits; pytest
+# collects only under testpaths (tests/**, protected whole) and tests/conftest.py refuses any
 # other conftest; ruff reads the config nearest a linted file, all of which sit under
 # poc/ and tests/ (protected whole); pin and tool files are read at the repo root (CI
 # installs requirements-lock.txt), under poc/ for the image builds, or in the
@@ -152,6 +158,7 @@ NAME_GLOBS = frozenset({
     "**/.gitmodules",
     "**/.git",
     "**/.git/**",
+    "**/HEAD",
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/requirements*.txt",
@@ -291,10 +298,13 @@ def _literal_prefix(entry: str) -> str:
 
 def _fold(path: str) -> str:
     # Wider than what a case- and normalization-insensitive filesystem treats as the
-    # same name. APFS equates names under canonical normalization and simple case
-    # folding (U+017F long s -> s, U+212A Kelvin sign -> k, NFD -> NFC); NFKC adds the
-    # compatibility forms (U+FB06 st ligature -> st) and casefold the full case folds
-    # (sharp s -> ss), which APFS keeps apart. The fold over-matches APFS on purpose.
+    # same name. Case-insensitive APFS equates names under canonical normalization and
+    # full case folding, as observed on macOS (Darwin 25): NFD -> NFC, U+017F long s ->
+    # s, U+212A Kelvin sign -> k, sharp s -> ss, and the U+FB06 st ligature -> st (a
+    # full case fold), so pyteﬆ.ini opens pytest.ini. casefold covers those; NFKC adds
+    # only further compatibility forms that APFS keeps apart (fullwidth letters, U+2160
+    # roman numeral one -> I). The fold over-matches APFS on purpose: narrowing it to
+    # "what APFS equates" must keep every full case fold.
     return unicodedata.normalize("NFKC", path).casefold()
 
 
@@ -355,12 +365,14 @@ def _importable(parts: list[str]) -> bool:
 
     This models the sys.path entries the repo controls: the root, and tests/ (protected
     whole). The environment's own entries (site-packages and the .pth files in it, a
-    console script's bin/) are assumed to lie outside the repo
-    (test_interpreter_runs_outside_the_repo).
+    console script's bin/) are assumed to lie outside the repo or in its root .venv
+    (test_interpreter_runs_outside_the_repo_or_in_its_venv), which the gate does not
+    protect either way.
     A known false positive: a venv at a dotless, unignored name (venv/) holds a Linux
-    lib64 -> lib link, which fails the symlink check; name it .venv (the repo convention,
-    git-ignored). Exempting a directory that holds a pyvenv.cfg instead would let an
-    unprotected, planted pyvenv.cfg switch the check off below it."""
+    lib64 -> lib link, which fails the symlink check (and the interpreter check); create
+    it outside the repo or at .venv (git-ignored, where docs/poc-design.md puts it).
+    Exempting a directory that holds a pyvenv.cfg instead would let an unprotected,
+    planted pyvenv.cfg switch the check off below it."""
     return all("." not in p for p in parts)
 
 
@@ -407,7 +419,8 @@ def _symlink_findings(root: Path, globs: list[str]) -> list[tuple[str, str]]:
     flags. git lists a symlink as an entry and never follows one, lists a submodule as one
     gitlink entry (mode 160000) and an untracked nested repository as 'dir/', and looks
     inside neither; it skips every entry named .git, so a directory holding a planted .git
-    that git cannot open shows up only as the parent of the files listed below it."""
+    that git cannot open shows up only as the parent of the files listed below it. A bare
+    repository layout is listed file by file, its HEAD included."""
     per_dir = "--exclude-per-directory=.gitignore"
     staged = [rec.split("\t", 1) for rec in _ls(root, "--cached", "--stage")]
     tracked = {path for _, path in staged}
@@ -426,14 +439,17 @@ def _symlink_findings(root: Path, globs: list[str]) -> list[tuple[str, str]]:
     findings: list[tuple[str, str]] = []
     for rel in sorted(entries):
         path = root / rel
-        nested = rel in gitlinks or (
-            not path.is_symlink() and os.path.lexists(path / ".git") and not _own_worktree(rel))
+        marker = next((m for m in (".git", "HEAD") if os.path.lexists(path / m)), None)
+        nested = rel in gitlinks or (not path.is_symlink() and marker is not None and not _own_worktree(rel))
         if nested:
             # Every nested repository among the listed paths fails, wherever it sits: its
-            # contents bypass this check, and a .git that the gate hook cannot open makes
-            # it allow every write below (dotfiles AB#747). One inside an ignored directory
-            # that is not expanded is not listed; nothing below such a directory is read.
-            kind = "a submodule (gitlink)" if rel in gitlinks else "a directory holding a .git entry"
+            # contents bypass this check, and a .git that the gate hook cannot open, or a
+            # bare repository layout (a HEAD beside objects/ and refs/), makes the hook's
+            # toplevel lookup fail and so allow every write below (dotfiles AB#747). A HEAD
+            # is flagged on its own, valid or not: git needs one to take the directory as a
+            # repository. One inside an ignored directory that is not expanded is not
+            # listed; nothing below such a directory is read.
+            kind = "a submodule (gitlink)" if rel in gitlinks else f"a directory holding a {marker} entry"
             findings.append((rel + "/", f"{kind}: a nested repository, whose contents git (and so this check) does not see"))
         if not path.is_symlink():
             continue
@@ -503,9 +519,9 @@ def test_no_symlink_matches_a_protected_glob() -> None:
     # path in the working tree is matched against every entry: a symlink that matches
     # one fails, and so does a symlinked directory, or a committed symlink, below which a
     # protected path could be read (_unsafe_dir), and every nested repository (a
-    # submodule, or a directory holding a .git) other than the drain's own worktrees. A
-    # symlinked .venv, a venv's lib64 -> lib and an untracked dangling link at an
-    # unprotected name all pass.
+    # submodule, or a directory holding a .git or a HEAD) other than the drain's own
+    # worktrees. A symlinked .venv, a venv's lib64 -> lib and an untracked dangling link
+    # at an unprotected name all pass.
     bad = [f"{rel}: {why}" for rel, why in _symlink_findings(REPO_ROOT, _protected_globs())]
     assert not bad, "symlinks or nested repositories that bypass the gate:\n" + "\n".join(bad)
 
@@ -525,16 +541,49 @@ def test_every_any_depth_entry_is_classified() -> None:
     assert not stale, f"classified entries that gate.json does not protect: {stale}"
 
 
-def test_interpreter_runs_outside_the_repo() -> None:
+def _interpreter_inside_repo(prefixes: dict[str, str], root: Path) -> list[str]:
+    """The interpreter prefixes (name -> path) that resolve inside the resolved ``root``,
+    other than exactly ``root/.venv`` itself. A path below or beside it fails, and so does a
+    .venv link, which is judged where it resolves."""
+    venv = root / ".venv"
+    found = []
+    for name, value in prefixes.items():
+        where = Path(value).resolve()
+        if where.is_relative_to(root) and where != venv:
+            found.append(f"{name}={value}")
+    return found
+
+
+def test_interpreter_runs_outside_the_repo_or_in_its_venv() -> None:
     # _importable models only the sys.path entries the repo controls. An interpreter or
     # venv inside the repo would add its site-packages (and the .pth files there, which
     # run at startup) and its pip.conf to what the suite reads, none of it judged here.
-    inside = [
-        f"{name}={value}"
-        for name, value in (("sys.prefix", sys.prefix), ("sys.exec_prefix", sys.exec_prefix), ("sys.base_prefix", sys.base_prefix))
-        if Path(value).resolve().is_relative_to(REPO_ROOT)
-    ]
-    assert not inside, f"the suite runs on an interpreter inside the repo ({REPO_ROOT}): {inside}"
+    # One location is exempt: <repo>/.venv, where docs/poc-design.md creates the venv and
+    # which the root .gitignore ignores (pinned below). Its site-packages is outside the
+    # gate's scope either way, exactly like a venv outside the repo, so the exemption
+    # leaves the gate's coverage unchanged; it is not importable from the root (the '.'),
+    # and nothing in it can be committed. Any other in-repo location still fails.
+    prefixes = {"sys.prefix": sys.prefix, "sys.exec_prefix": sys.exec_prefix, "sys.base_prefix": sys.base_prefix}
+    inside = _interpreter_inside_repo(prefixes, REPO_ROOT)
+    assert not inside, f"the suite runs on an interpreter inside the repo ({REPO_ROOT}), not at its .venv: {inside}"
+    src = _git("check-ignore", "-v", "--no-index", "--", ".venv/")
+    assert src.returncode == 0 and src.stdout.startswith(".gitignore:"), (
+        f".venv/ is not ignored by the root .gitignore: {src.stdout.strip() or src.stderr.strip()!r}")
+
+
+def test_interpreter_check_cases(tmp_path: Path) -> None:
+    root = (tmp_path / "repo").resolve()
+    (root / ".venv").mkdir(parents=True)
+    (root / "poc").mkdir()
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    linked = (tmp_path / "linked").resolve()
+    (linked / "poc").mkdir(parents=True)
+    (linked / ".venv").symlink_to(linked / "poc")  # resolves into the repo, not to .venv
+    assert _interpreter_inside_repo({"a": str(root / ".venv"), "b": str(outside)}, root) == []
+    for at in ("venv", "poc/.venv", ".venv/inner", ".VENV-x", "."):
+        assert _interpreter_inside_repo({"p": str(root / at)}, root) == [f"p={root / at}"], at
+    assert _interpreter_inside_repo({"p": str(linked / ".venv")}, linked) == [f"p={linked / '.venv'}"]
 
 
 def test_harness_state_is_ignored_and_untracked() -> None:
@@ -561,17 +610,28 @@ def test_glob_regex_reproduces_the_hook_matcher() -> None:
     assert not wrong, f"_glob_regex disagrees with the hook's matcher on (glob, path, hook result): {wrong}"
 
 
-def test_fold_covers_apfs_and_over_matches_it() -> None:
-    apfs_same = (
-        (".claude/wi-context.jſon", ".claude/Wi-Context.json"),  # long s: a simple case fold
-        ("K", "k"),  # Kelvin sign: a simple case fold
+def test_fold_covers_apfs_and_compatibility_forms() -> None:
+    # Each apfs_equates pair was observed to name one file on case-insensitive APFS, and
+    # each nfkc_only pair two files (WI#29).
+    apfs_equates = (
+        (".claude/wi-context.jſon", ".claude/Wi-Context.json"),  # long s: a case fold
+        ("K", "k"),  # Kelvin sign: a case fold
         ("café", "café"),  # NFD vs NFC: canonical normalization
+        ("pyteﬆ.ini", "pytest.ini"),  # st ligature: a full case fold
+        ("STRASSE", "straße"),  # sharp s: a full case fold
     )
-    wider = (
-        ("pyteﬆ.ini", "pytest.ini"),  # st ligature: a compatibility form, which APFS keeps apart
-        ("STRASSE", "straße"),  # sharp s: a full case fold, which APFS keeps apart
+    nfkc_only = (
+        ("ｐｙｔｅｓｔ.ini", "pytest.ini"),  # fullwidth letters: compatibility forms
+        ("Ⅰx", "ix"),  # roman numeral one: a compatibility form
     )
-    assert [pair for pair in apfs_same + wider if _fold(pair[0]) != _fold(pair[1])] == []
+    assert [pair for pair in apfs_equates + nfkc_only if _fold(pair[0]) != _fold(pair[1])] == []
+    # What APFS equates is canonical normalization plus full case folding; NFKC adds only
+    # the compatibility forms.
+    def canonical(name: str) -> str:
+        return unicodedata.normalize("NFC", name).casefold()
+
+    assert [pair for pair in apfs_equates if canonical(pair[0]) != canonical(pair[1])] == []
+    assert [pair for pair in nfkc_only if canonical(pair[0]) == canonical(pair[1])] == []
     assert _fold("wi-context.json") != _fold("wi_context.json")
     # The symlink matcher folds the path and the glob alike.
     assert _matches("**/.python-version", "sub/.python-verſion")
@@ -632,7 +692,7 @@ def _planted_repo(tmp_path: Path) -> Path:
 
     link("evil.py", target)  # a root module
     link("sub/.GitAttributes", target)  # letter case
-    link("pyteﬆ.ini", target)  # a ligature the fold equates with pytest.ini (APFS does not)
+    link("pyteﬆ.ini", target)  # a ligature APFS and the fold both equate with pytest.ini
     link("conftest.py", outside / "gone.py")  # dangling, at a protected name
     link("latest.log", outside / "gone.log")  # dangling, unprotected name
     link("latest", outside / "gone")  # dangling, and importable if it were a directory
@@ -663,6 +723,15 @@ def _planted_repo(tmp_path: Path) -> Path:
         (repo / planted).parent.mkdir(parents=True, exist_ok=True)
         (repo / planted).write_text("not a gitdir\n", encoding="utf-8")
     (repo / "jsonschema" / "__init__.py").write_text("\n", encoding="utf-8")
+    # A bare repository layout with no .git anywhere, written as three plain files: git
+    # takes the directory as a repository, so the hook's toplevel lookup below it fails.
+    bare = repo / "barerepo"
+    for rel in ("objects/keep", "refs/keep"):
+        (bare / rel).parent.mkdir(parents=True)
+        (bare / rel).write_text("\n", encoding="utf-8")
+    (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    seen = _git("-c", "safe.bareRepository=all", "rev-parse", "--is-bare-repository", root=bare / "refs")
+    assert seen.stdout.strip() == "true", f"git does not take the planted layout as a repository: {seen.stderr.strip()}"
     hashed = _git("hash-object", "-w", str(target), root=repo)
     assert hashed.returncode == 0, f"git hash-object failed: {hashed.stderr.strip()}"
     blob = hashed.stdout.strip()
@@ -697,6 +766,7 @@ def test_detectors_catch_planted_bypasses(tmp_path: Path) -> None:
         "thirdparty",
         "jsonschema/",
         ".claude/",
+        "barerepo/",
         "extlib/",
     }
     assert "matches '**/*.py'" in findings["evil.py"]
@@ -705,5 +775,6 @@ def test_detectors_catch_planted_bypasses(tmp_path: Path) -> None:
     assert "a committed symlink that is not a directory yet" in findings["thirdparty"]
     assert "nested repository" in findings["vendor/lib/"]
     assert "holding a .git" in findings["jsonschema/"]
+    assert "holding a HEAD" in findings["barerepo/"]
     assert "submodule" in findings["extlib/"]
     assert _tracked_harness_state(repo) == sorted([".claude/Wi-Context.json", ".claude/wi-context.jſon"])

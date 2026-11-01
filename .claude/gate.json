@@ -37,6 +37,7 @@
     "**/.gitmodules",
     "**/.git",
     "**/.git/**",
+    "**/HEAD",
     "**/requirements*.txt",
     "**/constraints*.txt",
     "**/uv.lock",
