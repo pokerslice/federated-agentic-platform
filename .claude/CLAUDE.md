@@ -49,9 +49,8 @@ subject to residuals (a) and (b) below.**
   the repo root, `pyproject.toml` as the ini file, no `-o` beyond what the pinned `addopts`
   sets, and no collect-only. `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` must be empty, only the
   locked entry-point plugins may load, and the sentinel path must be fresh. It writes the
-  sentinel at a clean session end. The Test step then fails unless that sentinel exists and
-  records every collected test as passed or as an allowlisted skip, which catches
-  `os._exit` and other early exits.
+  sentinel at a clean session end. The Test step then fails unless that sentinel exists and records every collected
+  test as passed or as an allowlisted skip, which catches `os._exit` and other early exits.
 - The CI skip allowlist holds exactly two tests, pinned in `tests/test_repo_hosting.py`.
   Only the CI run skips them: one azure test (the live subscription what-if) and the
   harness forge-loader test (the runner has no `~/.claude`).
@@ -115,9 +114,12 @@ subject to residuals (a) and (b) below.**
   `tests/test_lint_tooling.py` pins the whole `[tool.ruff]` table and fails on any other
   ruff config at the repo root or under `poc/` or `tests/`, tracked, untracked or
   git-ignored (a `ruff.toml`, a `.ruff.toml`, a nested `pyproject.toml` with
-  `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`, and the same
-  test fails on any `noqa` directive naming PGH004, which would switch that off; a `noqa`
-  with other rule codes still silences those rules, left to the edit gate on `**/*.py`.
+  `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`. The same test
+  fails on any occurrence of `PGH004` (any case) in a file ruff lints there, since a
+  `noqa` naming it, even joined to another code (`E501PGH004`), switches that off, and on
+  any `.ipynb` there. The residual is an in-file suppression comment naming specific
+  codes (`# noqa: X`, `# ruff: noqa: X`, `# ruff: ignore[X]`, `# ruff: disable[X]`
+  ranges), which still silences those rules; it is left to the edit gate on `**/*.py`.
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq
@@ -136,8 +138,9 @@ subject to residuals (a) and (b) below.**
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
 - `tests/**`, pytest config, harness config and mock state are protected (WI#22), as
   are every `.gitignore`, `.gitattributes` and `.gitmodules`, any `.git` below the
-  root and any file named `HEAD`, ruff config, every `.ignore` and `.rgignore`
-  (ripgrep-based search honours both; ruff stopped reading `.ignore` in WI#37),
+  root and any file named `HEAD`, ruff config, every `.ignore`, `.rgignore` and
+  `.fdignore` (ripgrep- and fd-based search honour them; ruff stopped reading `.ignore`
+  in WI#37),
   dependency and interpreter pin and tool files (requirements/constraints, uv, pip,
   Pipfile, poetry, pdm, pylock, `.python-version`, `.tool-versions`, `runtime.txt`),
   Python modules at any depth (`**/*.py` and compiled forms), root `*.egg-info/**` and
@@ -152,8 +155,8 @@ subject to residuals (a) and (b) below.**
 - Gate residual (dotfiles AB#747, harness scope): the hook allows every write whose
   git toplevel lookup fails. That covers any path inside the root `.git/` (appending
   `bare = true` to `.git/config` turns the gate off for the whole repo) and any path in
-  or below a directory that holds a planted `.git` git cannot open. The `**/.git` entries
-  stop the edit tools planting one, but the `.git/` route stays open until the hook is fixed.
+  or below a directory that holds a planted `.git` git cannot open. The `**/.git` entries stop the edit tools
+  planting one, but the `.git/` route stays open until the hook is fixed.
   A bare-repository layout (`HEAD` beside `objects/` and `refs/`) fails the lookup the
   same way without any `.git`; `**/HEAD` stops the edit tools writing one (WI#29).
 

@@ -6,10 +6,10 @@ its verdict sits under the same controls as pytest's: the edit gate protects eve
 ruff reads its configuration from; the root ``[tool.ruff]`` table is pinned whole, and
 it tells ruff to lint every file under the given paths whatever an ignore file or its
 built-in excludes say; no other ruff config file, tracked, untracked or git-ignored, may
-sit at the repo root or under poc/ or tests/; no file ruff lints there names PGH004 in a
-noqa directive; and the tool itself installs only from sha256 hashes
-(``requirements-lint.txt``; tests/test_gateway.py holds it to the pyproject ``lint``
-group).
+sit at the repo root or under poc/ or tests/; no file ruff lints there holds the
+blanket-noqa rule's code at all, and no notebook sits there; and the tool itself installs
+only from sha256 hashes (``requirements-lint.txt``; tests/test_gateway.py holds it to the
+pyproject ``lint`` group).
 """
 
 from __future__ import annotations
@@ -22,8 +22,14 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GATE = REPO_ROOT / ".claude" / "gate.json"
+
+# The code of ruff's blanket-noqa rule, assembled at run time: the scan below fails on any
+# linted file that holds it, this one included.
+_BLANKET_NOQA = "PGH" + "004"
 
 # gate.json entries the lint step relies on. A required subset, like the one in
 # tests/test_governance.py: an entry missing from gate.json fails, an extra one does not.
@@ -35,10 +41,12 @@ LINT_PROTECTED = {
     "**/ruff.toml",
     "**/.ruff.toml",
     # a .ignore naming a file, or '*.py', hid files from ruff before
-    # respect-gitignore = false; ripgrep-based search (code search during review) still
-    # honours a .ignore, and a .rgignore, at any depth. '**/' also matches the root.
+    # respect-gitignore = false; ripgrep- and fd-based search (code search during review)
+    # still honours a .ignore at any depth, ripgrep a .rgignore and fd an .fdignore.
+    # '**/' also matches the root.
     "**/.ignore",
     "**/.rgignore",
+    "**/.fdignore",
     # the hash-pinned lint install, requirements-lint.txt
     "**/requirements*.txt",
 }
@@ -58,15 +66,15 @@ LINT_PROTECTED = {
 #   with [tool.ruff] beside the seeded file each replaced the root config and hid the F401
 #   (test_no_other_ruff_config_at_the_root_or_under_the_linted_paths); a pyproject.toml
 #   without one did not.
-# The WI#37 round-2 reviewer verified in a real git repository that, with this config, no
-# .gitignore, .git/info/exclude, outer or inner .ignore, .rgignore, .ruffignore or .fdignore
-# hides a file from ruff (reviewer-verified; not re-run by this suite).
+# The WI#37 review re-ran the ignore cases by hand in a real git repository with ruff
+# 0.16.10 and this config: no .gitignore, .git/info/exclude, outer or inner .ignore,
+# .rgignore, .ruffignore or .fdignore hid a file from ruff.
 EXPECTED_RUFF_TABLE = {
     "line-length": 120,
     "respect-gitignore": False,
     "exclude": [],
     "lint": {
-        "select": ["E4", "E7", "E9", "F", "I", "PGH004"],
+        "select": ["E4", "E7", "E9", "F", "I", _BLANKET_NOQA],
         "isort": {"combine-as-imports": True},
     },
 }
@@ -78,8 +86,12 @@ _RUFF_CONFIG_NAMES = ("ruff.toml", ".ruff.toml", "pyproject.toml")
 _RUFF_CONFIG_SPECS = tuple(
     spec for name in _RUFF_CONFIG_NAMES
     for spec in (f":(icase){name}", f":(glob,icase)poc/**/{name}", f":(glob,icase)tests/**/{name}"))
-# The files ruff lints under those paths by default (its `include`: *.py, *.pyi, *.ipynb).
-_LINTED_SPECS = tuple(f":(glob){top}/**/*.{ext}" for top in ("poc", "tests") for ext in ("py", "pyi", "ipynb"))
+# The files ruff lints under those paths by default (its `include`: *.py, *.pyi, *.ipynb),
+# matched case-insensitively, which only widens the scan. Notebooks are refused outright
+# rather than scanned: ruff reads the JSON-decoded cell source, so an escaped code in the
+# raw file would slip past a text scan.
+_LINTED_SPECS = tuple(f":(glob,icase){top}/**/*.{ext}" for top in ("poc", "tests") for ext in ("py", "pyi"))
+_NOTEBOOK_SPECS = tuple(f":(glob,icase){top}/**/*.ipynb" for top in ("poc", "tests"))
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -91,8 +103,13 @@ def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return dict(pairs)
 
 
+def _parse_gate(text: str) -> object:
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
 def _protected() -> list[str]:
-    gate = json.loads(GATE.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+    gate = _parse_gate(GATE.read_text(encoding="utf-8"))
+    assert isinstance(gate, dict)
     protected = gate.get("protected")
     assert isinstance(protected, list)
     return protected
@@ -103,24 +120,39 @@ def _ruff_table(path: Path) -> object:
 
 
 def _git_listed(*pathspecs: str) -> list[str]:
-    """Every path matching ``pathspecs`` that is tracked, untracked or git-ignored, in one
-    ``git ls-files`` call. No exclude option is passed, so ``--others`` applies no ignore
-    rule (no .gitignore, .git/info/exclude or core.excludesFile), just as ruff with
-    respect-gitignore = false applies none. GIT_* variables are dropped so this repository
-    is the one read, as in tests/test_governance.py's _git. ``git ls-files``, not a
-    directory listing: the template-access guard in test_infra.py flags listing calls."""
+    """Every regular file matching ``pathspecs`` that is tracked, untracked or git-ignored,
+    from one ``git ls-files`` call. No exclude option is passed, so ``--others`` applies no
+    ignore rule (no .gitignore, .git/info/exclude or core.excludesFile), just as ruff with
+    respect-gitignore = false applies none. A tracked path deleted from the worktree is
+    dropped: ruff cannot read it either. GIT_* variables are dropped so this repository is
+    the one read, as in tests/test_governance.py's _git. ``git ls-files``, not a directory
+    listing: the template-access guard in test_infra.py flags listing calls."""
     git = shutil.which("git")
     assert git, "git is required to list the files ruff reads"
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     proc = subprocess.run(
         [git, "ls-files", "-z", "--cached", "--others", "--", *pathspecs],
         cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=True, timeout=60)
-    return sorted({name for name in proc.stdout.split("\0") if name})
+    return sorted({name for name in proc.stdout.split("\0") if name and (REPO_ROOT / name).is_file()})
+
+
+def _names_blanket_noqa_code(text: str) -> bool:
+    # Any occurrence, in any case, not just inside a well-formed directive: ruff 0.16.10
+    # honours a code joined to its neighbour (`noqa: E501<code>`, `noqa: <code>F401`,
+    # in the ruff and the flake8 form) with only a "joined rule code(s)" warning.
+    return re.search(re.escape(_BLANKET_NOQA), text, re.IGNORECASE) is not None
 
 
 def test_gate_protects_the_lint_config_and_the_lint_lockfile() -> None:
     missing = LINT_PROTECTED - set(_protected())
     assert not missing, f"lint controls missing from gate.json: {sorted(missing)}"
+
+
+def test_the_gate_reader_refuses_a_duplicate_key() -> None:
+    # The duplicate-key guard is a copy of tests/test_governance.py's; this pins the copy.
+    with pytest.raises(AssertionError, match=r"duplicate keys in gate.json: \['protected'\]"):
+        _parse_gate('{"protected": ["pyproject.toml"], "protected": []}')
+    assert _parse_gate('{"protected": ["pyproject.toml"]}') == {"protected": ["pyproject.toml"]}
 
 
 def test_the_root_ruff_table_is_pinned_whole() -> None:
@@ -143,12 +175,32 @@ def test_no_other_ruff_config_at_the_root_or_under_the_linted_paths() -> None:
     assert not with_ruff, f"a nested pyproject.toml with [tool.ruff] would replace the root config: {with_ruff}"
 
 
-def test_no_noqa_directive_names_pgh004() -> None:
-    # A file-level noqa naming PGH004 (the ruff or the flake8 form) turns the blanket-noqa
-    # check off for that file, after which a bare noqa silences every rule again. The code
-    # is assembled at run time so this file never names it in a directive itself.
-    code = "PGH" + "004"
-    directive = re.compile(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\s*:[^#\n]*\b" + code + r"\b", re.IGNORECASE)
+def test_no_linted_file_names_the_blanket_noqa_code() -> None:
+    # A file-level noqa naming the blanket-noqa rule (the ruff or the flake8 form, the code
+    # alone or joined to another) turns that check off for the file, after which a
+    # bare noqa silences every rule again.
     hits = [p for p in _git_listed(*_LINTED_SPECS)
-            if directive.search((REPO_ROOT / p).read_text(encoding="utf-8", errors="replace"))]
-    assert not hits, f"a noqa directive names {code}, which re-enables blanket noqa: {hits}"
+            if _names_blanket_noqa_code((REPO_ROOT / p).read_text(encoding="utf-8", errors="replace"))]
+    assert not hits, f"{_BLANKET_NOQA} appears in a linted file, where a noqa naming it re-enables blanket noqa: {hits}"
+
+
+@pytest.mark.parametrize("comment", [
+    "# ruff: noqa: {code}",
+    "# flake8: noqa: {code}",
+    "import os  # noqa: {code}",
+    # joined codes: ruff warns and still honours each of these
+    "# ruff: noqa: E501{code}",
+    "# ruff: noqa: {code}F401",
+    "# ruff: noqa: F401{code}",
+    "# flake8: noqa: E501{code}",
+    "# ruff: noqa: {lower}",
+])
+def test_the_blanket_noqa_scan_catches_every_spelling(comment: str) -> None:
+    text = "import os\n" + comment.format(code=_BLANKET_NOQA, lower=_BLANKET_NOQA.lower()) + "\n"
+    assert _names_blanket_noqa_code(text)
+    assert not _names_blanket_noqa_code("# ruff: noqa: E501\nimport os  # noqa: F401\n")
+
+
+def test_no_notebook_under_the_linted_paths() -> None:
+    notebooks = _git_listed(*_NOTEBOOK_SPECS)
+    assert not notebooks, f"ruff lints notebooks, which the noqa scan cannot read reliably: {notebooks}"

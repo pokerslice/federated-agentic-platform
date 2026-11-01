@@ -61,7 +61,7 @@ REQUIRED_PROTECTED = {
     # to respect-gitignore = false (WI#37); ripgrep-based search still honours one, at
     # any depth. The gate hook's '**/' also matches the root, so this one entry covers
     # the root .ignore pinned here since WI#29; tests/test_lint_tooling.py pins it too,
-    # with '**/.rgignore' (WI#37)
+    # with '**/.rgignore' and '**/.fdignore' (WI#37)
     "**/.ignore",
     "**/ruff.toml",
     "**/.ruff.toml",
@@ -147,9 +147,12 @@ IMPORT_GLOBS = frozenset({"**/*.py", "**/*.pyc", "**/*.so", "**/*.pyd"})
 # repo's readers as of WI#29, which no test here checks: git tracks nothing there, so an
 # ignore, attribute or .gitmodules file there governs no tracked file, and a .git or a
 # HEAD there makes a nested repository, which the check flags wherever it sits; ripgrep
-# and fd (code search during review) read a .ignore, and ripgrep a .rgignore, in the
-# directories they search, and by default neither follows a symlink nor descends into an
-# ignored directory (WI#37; ruff no longer reads a .ignore at all); pytest
+# and fd (code search during review) read a .ignore, ripgrep a .rgignore and fd an
+# .fdignore, in the directories they search, and by default neither follows a symlink nor
+# descends into an ignored directory (WI#37; ruff no longer reads a .ignore at all).
+# Gating these names does not cover an ignore file in a parent directory, in
+# .git/info/exclude or in the global git excludes, so review search should use `git grep`
+# or `rg --no-ignore`; pytest
 # collects only under testpaths (tests/**, protected whole) and tests/conftest.py refuses any
 # other conftest; ruff reads the config nearest a linted file, all of which sit under
 # poc/ and tests/ (protected whole); pin and tool files are read at the repo root (CI
@@ -169,6 +172,7 @@ NAME_GLOBS = frozenset({
     "**/.ruff.toml",
     "**/.ignore",
     "**/.rgignore",
+    "**/.fdignore",
     "**/requirements*.txt",
     "**/constraints*.txt",
     "**/uv.lock",

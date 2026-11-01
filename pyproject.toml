@@ -49,10 +49,12 @@ exclude = []
 # the pinned ruff's implicit default is several hundred rules wider. PGH004 rejects a
 # blanket noqa (`# noqa`, `# ruff: noqa`, `# flake8: noqa` without codes), which would
 # otherwise silence every rule on a line or in a whole file (WI#37). A file-level noqa
-# naming PGH004 itself would turn that check off, so tests/test_lint_tooling.py fails on
-# any noqa directive naming it. What remains, a noqa with codes silencing the rules it
-# names, is left to the edit gate, which protects every *.py (**/*.py in gate.json) and
-# all of poc/ and tests/.
+# naming PGH004 itself, even joined to another code (E501PGH004), would turn that check
+# off, so tests/test_lint_tooling.py fails on any occurrence of PGH004 in a linted file,
+# and on any .ipynb under poc/ or tests/. What remains, an in-file suppression comment
+# naming specific codes (`# noqa: X`, `# ruff: noqa: X`, `# ruff: ignore[X]`,
+# `# ruff: disable[X]` ranges) silencing the rules it names, is left to the edit gate,
+# which protects every *.py (**/*.py in gate.json) and all of poc/ and tests/.
 select = ["E4", "E7", "E9", "F", "I", "PGH004"]
 
 [tool.ruff.lint.isort]
