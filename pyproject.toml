@@ -37,14 +37,19 @@ line-length = 120
 # skips files named in a .ignore or .gitignore, in .git/info/exclude or the global git
 # excludes, including ignore files in directories ABOVE the repo root (a
 # .claude/worktrees/.ignore above a drain worktree), where the edit gate cannot reach.
-# A skipped file is not reported, and no files at all still passes. The tool's built-in
-# excludes (.venv, __pycache__, build, ...) still apply (WI#37).
+# A skipped file is not reported, and no files at all still passes (WI#37).
 respect-gitignore = false
+# Drop ruff's built-in directory excludes as well: 0.16.10 skips any directory named, among
+# others, dist, _build, venv, .venv, site-packages or node_modules, so a poc/x/dist/f.py
+# would never be linted. poc/ and tests/ hold no virtualenv or build output (WI#37).
+exclude = []
 
 [tool.ruff.lint]
 # ruff's long-standing default set (E4, E7, E9, F) plus import sorting, spelled out:
-# the pinned ruff's implicit default is several hundred rules wider.
-select = ["E4", "E7", "E9", "F", "I"]
+# the pinned ruff's implicit default is several hundred rules wider. PGH004 rejects a
+# blanket noqa (`# noqa`, `# ruff: noqa`, `# flake8: noqa` without codes), which would
+# otherwise silence every rule on a line or in a whole file (WI#37).
+select = ["E4", "E7", "E9", "F", "I", "PGH004"]
 
 [tool.ruff.lint.isort]
 # Keep `NAME as ALIAS` inside its parenthesised `from` import instead of splitting it out.

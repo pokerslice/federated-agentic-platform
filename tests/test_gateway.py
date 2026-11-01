@@ -19,6 +19,7 @@ No test here needs Docker.
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import importlib.metadata
 import inspect
@@ -1838,11 +1839,25 @@ def _canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+_BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)
+# pip decodes a requirements file by a BOM, else by a PEP 263 declaration on either of its
+# first two lines (pip/_internal/req/req_file.py _decode_req_file, same pattern), else UTF-8.
+_CODING = re.compile(rb"coding[:=]\s*([-\w.]+)")
+
+
 def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
-    """name -> (version, hashes). Every requirement must be an exact pin with hashes."""
+    """name -> (version, hashes). Every requirement must be an exact pin with hashes.
+
+    The file must be plain ASCII with no BOM and no coding declaration, so pip and this
+    parser decode the same bytes to the same text (WI#37)."""
+    data = path.read_bytes()
+    assert not data.startswith(_BOMS), f"{path.name}: starts with a byte-order mark"
+    assert data.isascii(), f"{path.name}: holds a non-ASCII byte"
+    assert not any(_CODING.search(line) for line in data.split(b"\n")[:2]), (
+        f"{path.name}: a coding declaration in the first two lines")
     pins: dict[str, tuple[str, set[str]]] = {}
     current: str | None = None
-    for raw in path.read_text().splitlines():
+    for raw in data.decode("ascii").splitlines():
         line = raw.split("#", 1)[0].strip() if not raw.lstrip().startswith("--hash") else raw.strip()
         if not line:
             continue
@@ -1885,19 +1900,36 @@ LINT_LOCKFILE = REPO_ROOT / "requirements-lint.txt"
 
 
 def test_the_lint_lockfile_pins_with_hashes_only():
-    # _read_lock fails on any line that is not an exact pin or a sha256 hash (an
-    # --index-url, a -e, a bare name) and on a pin without hashes: pip's
-    # --require-hashes then accepts only these files (WI#37).
-    lint = _read_lock(LINT_LOCKFILE)
-    assert lint, "requirements-lint.txt pins nothing"
-    for name, (_, hashes) in lint.items():
-        assert hashes, f"{name} has no hashes in requirements-lint.txt"
+    # _read_lock fails on a file pip would decode differently (a BOM, a non-ASCII byte, a
+    # coding declaration), on any line that is not an exact pin or a sha256 hash (an
+    # --index-url, a -e, a bare name) and on a pin without hashes. Installed with
+    # --require-hashes, pip then takes nothing but these pins, each only from a file
+    # whose sha256 is listed here (WI#37).
+    assert _read_lock(LINT_LOCKFILE), "requirements-lint.txt pins nothing"
+
+
+@pytest.mark.parametrize(("content", "message"), [
+    (codecs.BOM_UTF8 + b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "byte-order mark"),
+    (codecs.BOM_UTF16_LE + "ruff==1.0\n".encode("utf-16-le"), "byte-order mark"),
+    (b"# \xc3\xa9\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "non-ASCII byte"),
+    (b"# -*- coding: latin-1 -*-\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "coding declaration"),
+    (b"# lock\n# vim: set fileencoding=ascii :\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n",
+     "coding declaration"),
+])
+def test_read_lock_refuses_a_file_pip_could_decode_differently(tmp_path, content, message):
+    path = tmp_path / "requirements-x.txt"
+    path.write_bytes(content)
+    with pytest.raises(AssertionError, match=message):
+        _read_lock(path)
+    # The same pin, plain ASCII, parses: the refusal is the encoding, nothing else.
+    path.write_bytes(b"# lock\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n")
+    assert _read_lock(path) == {"ruff": ("1.0", {"0" * 64})}
 
 
 def test_the_lint_group_and_the_lint_lockfile_pin_the_same_set():
-    # N10, one hash-pinned set: the pyproject lint group and requirements-lint.txt name
-    # the same distributions at the same exact versions (ruff has no dependencies, so
-    # the group is the whole closure) (WI#37).
+    # One hash-pinned set, as for the host lock above: the pyproject lint group and
+    # requirements-lint.txt name the same distributions at the same exact versions (ruff
+    # has no dependencies, so the group is the whole closure) (WI#37).
     lint = _read_lock(LINT_LOCKFILE)
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     group = {}

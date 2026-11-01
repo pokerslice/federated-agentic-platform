@@ -36,7 +36,7 @@ GATE = REPO_ROOT / ".claude" / "gate.json"
 
 # A required subset of gate.json, not the whole of it: an entry missing from gate.json
 # fails, an extra gate.json entry does not. The infrastructure entry is pinned by
-# test_infra.py::test_gate_protects_infra.
+# test_infra.py::test_gate_protects_infra, the lint entries by test_lint_tooling.py.
 REQUIRED_PROTECTED = {
     "poc/**",
     "catalogue/**",
@@ -58,8 +58,9 @@ REQUIRED_PROTECTED = {
     "pytest.toml",
     ".pytest.toml",
     # a .ignore file naming a file, or '*.py', silenced the Lint step until ruff was set
-    # to respect-gitignore = false (WI#37); ripgrep-based search still honours one, so
-    # it stays protected here and at any depth (tests/test_lint_tooling.py) (WI#29)
+    # to respect-gitignore = false (WI#37); ripgrep-based search still honours one. This
+    # root entry is pinned here (WI#29); '**/.ignore' (which also matches the root) and
+    # '**/.rgignore' are pinned by tests/test_lint_tooling.py (WI#37)
     ".ignore",
     "**/ruff.toml",
     "**/.ruff.toml",
@@ -163,6 +164,7 @@ NAME_GLOBS = frozenset({
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/.ignore",
+    "**/.rgignore",
     "**/requirements*.txt",
     "**/constraints*.txt",
     "**/uv.lock",

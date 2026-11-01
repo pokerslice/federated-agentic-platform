@@ -49,8 +49,9 @@ subject to residuals (a) and (b) below.**
   the repo root, `pyproject.toml` as the ini file, no `-o` beyond what the pinned `addopts`
   sets, and no collect-only. `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` must be empty, only the
   locked entry-point plugins may load, and the sentinel path must be fresh. It writes the
-  sentinel at a clean session end. The Test step then fails unless that sentinel exists and records every collected
-  test as passed or as an allowlisted skip, which catches `os._exit` and other early exits.
+  sentinel at a clean session end. The Test step then fails unless that sentinel exists and
+  records every collected test as passed or as an allowlisted skip, which catches
+  `os._exit` and other early exits.
 - The CI skip allowlist holds exactly two tests, pinned in `tests/test_repo_hosting.py`.
   Only the CI run skips them: one azure test (the live subscription what-if) and the
   harness forge-loader test (the runner has no `~/.claude`).
@@ -102,10 +103,17 @@ subject to residuals (a) and (b) below.**
   `pip install --require-hashes --only-binary=:all: -r requirements-lint.txt`.
   `requirements-lint.txt` pins the same ruff as the `lint` group, with the sha256 of
   every macOS and manylinux wheel; `tests/test_gateway.py` fails if the two disagree.
+  Only those wheels are hashed, so the install fails on musllinux (Alpine) and Windows:
+  pip picks that platform's wheel, finds its hash unlisted and stops with a hash mismatch.
   CI still installs ruff by version only until WI#41 switches it.
-- `[tool.ruff]` sets `respect-gitignore = false`, so no `.ignore`, `.gitignore` or git
-  exclude file can hide a file from the lint step, including one above the repo root
-  (`.claude/worktrees/.ignore` above a drain worktree), which the gate cannot protect.
+- `[tool.ruff]` sets `respect-gitignore = false` and `exclude = []`, so ruff checks every
+  `*.py` under `poc/` and `tests/`. No ignore file (`.ignore`, `.gitignore`, git's exclude
+  files, including one above the repo root such as `.claude/worktrees/.ignore`, which the
+  gate cannot protect) and no built-in exclude (`dist`, `venv`, `.venv`, ...) drops one.
+  `tests/test_lint_tooling.py` pins the whole `[tool.ruff]` table and fails on any other
+  ruff config git lists (a `ruff.toml`, a `.ruff.toml`, a nested `pyproject.toml` with
+  `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`; a `noqa` with
+  rule codes still silences those rules.
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq
@@ -124,22 +132,24 @@ subject to residuals (a) and (b) below.**
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
 - `tests/**`, pytest config, harness config and mock state are protected (WI#22), as
   are every `.gitignore`, `.gitattributes` and `.gitmodules`, any `.git` below the
-  root and any file named `HEAD`, ruff config and the root `.ignore` (ruff ignores
-  it since WI#37; other tools honour it), dependency and interpreter pin and tool files (requirements/constraints, uv,
-  pip, Pipfile, poetry, pdm, pylock, `.python-version`, `.tool-versions`,
-  `runtime.txt`), Python modules at any depth (`**/*.py` and compiled forms), root
-  `*.egg-info/**` and `*.dist-info/**`, and `docs/**` (WI#29) — edits need a work-item context. `.claude/gate.json` is the
-  authoritative list; `tests/test_governance.py` pins a required subset of it (and
-  `tests/test_infra.py` pins `infra/**`), so an entry outside that subset can be
-  dropped without a test failing. The test also fails on any nested repository (a
-  submodule, or a directory holding a `.git` or a `HEAD`) outside `.claude/worktrees/`,
-  and on an interpreter running from inside the repo anywhere but its git-ignored root
-  `.venv`.
+  root and any file named `HEAD`, ruff config, every `.ignore` and `.rgignore`
+  (ripgrep-based search honours both; ruff stopped reading `.ignore` in WI#37),
+  dependency and interpreter pin and tool files (requirements/constraints, uv, pip,
+  Pipfile, poetry, pdm, pylock, `.python-version`, `.tool-versions`, `runtime.txt`),
+  Python modules at any depth (`**/*.py` and compiled forms), root `*.egg-info/**` and
+  `*.dist-info/**`, and `docs/**` (WI#29) — edits need a work-item context.
+  `.claude/gate.json` is the authoritative list; `tests/test_governance.py` pins a
+  required subset of it (`tests/test_infra.py` pins `infra/**`, and
+  `tests/test_lint_tooling.py` the lint entries), so an entry outside those subsets can
+  be dropped without a test failing. The governance test also fails on any nested
+  repository (a submodule, or a directory holding a `.git` or a `HEAD`) outside
+  `.claude/worktrees/`, and on an interpreter running from inside the repo anywhere but
+  its git-ignored root `.venv`.
 - Gate residual (dotfiles AB#747, harness scope): the hook allows every write whose
   git toplevel lookup fails. That covers any path inside the root `.git/` (appending
   `bare = true` to `.git/config` turns the gate off for the whole repo) and any path in
-  or below a directory that holds a planted `.git` git cannot open. The `**/.git` entries stop the edit tools
-  planting one, but the `.git/` route stays open until the hook is fixed.
+  or below a directory that holds a planted `.git` git cannot open. The `**/.git` entries
+  stop the edit tools planting one, but the `.git/` route stays open until the hook is fixed.
   A bare-repository layout (`HEAD` beside `objects/` and `refs/`) fails the lookup the
   same way without any `.git`; `**/HEAD` stops the edit tools writing one (WI#29).
 

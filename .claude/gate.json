@@ -19,6 +19,7 @@
     ".pytest.toml",
     ".ignore",
     "**/.ignore",
+    "**/.rgignore",
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/conftest.py",
