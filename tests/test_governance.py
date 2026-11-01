@@ -410,6 +410,8 @@ def _own_worktree(rel: str) -> bool:
     return len(parts) == 3 and parts[:2] == [".claude", "worktrees"]
 
 
+# DEFERRED: WI#52 (worktree exemption restricted to real linked worktrees; HEAD+commondir planted case;
+# nested-repo coverage wording; ignored-dir expansion cost)
 def _symlink_findings(root: Path, globs: list[str]) -> list[tuple[str, str]]:
     """Every symlink or nested repository in the working tree at ``root`` that lets a
     protected path change, or be read, without passing the gate: (path, why).
@@ -554,6 +556,7 @@ def _interpreter_inside_repo(prefixes: dict[str, str], root: Path) -> list[str]:
     return found
 
 
+# DEFERRED: WI#52 (assert git ls-files -- .venv is empty so the exemption's premise is checked)
 def test_interpreter_runs_outside_the_repo_or_in_its_venv() -> None:
     # _importable models only the sys.path entries the repo controls. An interpreter or
     # venv inside the repo would add its site-packages (and the .pth files there, which
