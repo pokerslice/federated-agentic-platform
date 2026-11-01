@@ -713,9 +713,15 @@ def parse_process_listing(out: str, nonce: str) -> list[str]:
     return pids
 
 
-def parse_forwarding(out: str) -> dict[str, str]:
-    """The two forwarding values; raises ``ValueError`` unless both are exactly 0."""
-    values = out.split()
+FORWARDING_PATHS = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+# Print each forwarding value, then the terminator with the call's nonce ($1).
+_READ_FORWARDING = f'nonce=$1; shift; {CONTAINER_CAT} "$@" || exit 1; echo "{TERMINATOR} $nonce"'
+
+
+def parse_forwarding(out: str, nonce: str) -> dict[str, str]:
+    """The two forwarding values from ``_READ_FORWARDING``; raises ``ValueError``
+    unless the output is complete and both are exactly 0."""
+    values = require_terminator(out, nonce, "forwarding read-back")
     if values != ["0", "0"]:
         raise ValueError(f"IP forwarding is not off (read {values!r})")
     return {"ipv4": "0", "ipv6": "0"}
@@ -801,7 +807,9 @@ def split_tables(out: str, nonce: str) -> dict[str, str]:
       in that order, each at most once; the first line is one;
     * the line after a header: its table's column header (``TABLE_HEADERS``);
     * any other line of a section: a row of that table's shape
-      (``TABLE_ROWS``: anchored, every field typed, a fixed number of fields).
+      (``TABLE_ROWS``: anchored, every field typed, in the kernel's order; a
+      tcp/tcp6 row may stop before its five-field tail, as TIME_WAIT and
+      SYN_RECV rows do, and an sctp/eps row ends in its list of local addresses).
 
     A line holding ``@@`` anywhere but as such a header is a forged or glued
     header (no kernel table prints ``@@``). So bytes written just before a real
@@ -812,11 +820,14 @@ def split_tables(out: str, nonce: str) -> dict[str, str]:
 
     What this does not stop: a writer that has the nonce (it is in the probe's
     argv, readable from ``/proc/<pid>/cmdline`` while the probe runs) and can
-    write to the probe's stdout can suppress a real header and supply a
-    well-formed section of its own; a process that can read that stdout can
-    take lines out of it. No check on the output can tell such output from
-    the kernel's. What keeps a gateway process from the probe's stdout is that
-    the probe runs as a uid the gateway does not use (``GatewayContainer.probe``).
+    write to the probe's stdout can add well-formed sections and rows of its
+    own. Writing alone is not known to hide a socket (every insertion tried in
+    review either failed the check or only added sockets); hiding one also
+    takes lines out of the stream, which a process that can read that stdout
+    can do, and then write well-formed output in their place. No check on the
+    output can tell such output from the kernel's. What keeps a gateway process
+    from the probe's stdout is that the probe runs as a uid the gateway does not
+    use (``GatewayContainer.probe``).
     """
     headers = {f"{TABLE_MARKER} {nonce} {table}": i for i, table in enumerate(ALL_TABLES)}
     tables: dict[str, list[str]] = {}
@@ -1118,29 +1129,54 @@ class _Serving:
     stderr: BoundedReader
 
 
-# Run by the container's own python: optionally SIGKILL every process the
-# gateway user may signal (kill(-1) never signals the caller or the namespace's
-# PID 1), then print every process other than PID 1 and itself that is not a
-# zombie. The state is the field after the LAST ") " of /proc/<pid>/stat, so a
-# process whose name contains ") Z " cannot pass for a zombie.
+# Run by the container's own python, in one of two modes:
+#
+# * ``kill``: SIGKILL every process the caller's uid may signal (kill(-1) never
+#   signals the caller or the namespace's PID 1), then print only the
+#   terminator. It walks and prints no process list; the host does not read it.
+# * ``list <gateway uid>``: print every process other than PID 1 and itself
+#   that has a thread that is not a zombie, so a zombie leader whose other
+#   threads still run counts as alive. A thread's state is the field after the
+#   LAST ") " of its stat, so a process whose name contains ") Z " cannot pass
+#   for a zombie. It fails (no terminator) unless PID 1 is visible as the
+#   gateway's uid, which shows this uid can see the gateway's processes, and on
+#   any process it cannot read: only a process or thread that is gone (ENOENT,
+#   ESRCH) is skipped.
 _PROCESSES_PY = """
 import os, signal, sys
-nonce, mode = sys.argv[1], sys.argv[2:]
-if mode == ["kill"]:
+proc = "/proc"
+nonce, mode = sys.argv[1], sys.argv[2]
+if mode == "kill":
     try:
         os.kill(-1, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    print("@@end", nonce)
+    sys.exit(0)
+if mode != "list":
+    sys.exit(f"unknown mode {mode!r}")
+gateway_uid = sys.argv[3]
+with open(f"{proc}/1/status") as fh:
+    uids = [line.split()[1:5] for line in fh if line.startswith("Uid:")]
+if uids != [[gateway_uid] * 4]:
+    sys.exit(f"PID 1 is not visible as uid {gateway_uid}: {uids!r}")
+gone = (FileNotFoundError, ProcessLookupError)
 me = os.getpid()
-for pid in os.listdir("/proc"):
+for pid in os.listdir(proc):
     if not pid.isdigit() or int(pid) in (1, me):
         continue
     try:
-        with open(f"/proc/{pid}/stat") as fh:
-            stat = fh.read()
-    except OSError:
+        tids = os.listdir(f"{proc}/{pid}/task")
+    except gone:
         continue
-    if stat.rpartition(") ")[2].split()[0] != "Z":
+    states = []
+    for tid in tids:
+        try:
+            with open(f"{proc}/{pid}/task/{tid}/stat") as fh:
+                states.append(fh.read().rpartition(") ")[2].split()[0])
+        except gone:
+            continue
+    if any(state != "Z" for state in states):
         print(pid)
 print("@@end", nonce)
 """
@@ -1262,7 +1298,9 @@ class GatewayContainer:
     task network is attached by then), and fails unless the gateway port is the
     only exposed socket. ``stop`` re-checks the exposed sockets, ends the gateway
     and kills every other process in the container except PID 1, and returns
-    anything unexpected it saw. ``close`` removes the container and the network.
+    anything unexpected it saw. A stop that fails or does not complete retires
+    the container: ``serve`` refuses every later task. ``close`` removes the
+    container and the network.
     """
 
     def __init__(
@@ -1299,6 +1337,9 @@ class GatewayContainer:
         # value or the error (see ``stop_findings``).
         self._stop_exposed: dict[str, frozenset[tuple[str, str, int]]] = {}
         self._stop_failed: dict[str, Exception] = {}
+        # Set by a stop that failed or did not complete: a process may have
+        # outlived it, so the container serves no further task.
+        self.retired = False
 
     def _d(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return _docker(self.docker_bin, *args, check=check)
@@ -1352,9 +1393,10 @@ class GatewayContainer:
             raise
 
     def check_forwarding_off(self) -> None:
-        paths = ("/proc/sys/net/ipv4/ip_forward", "/proc/sys/net/ipv6/conf/all/forwarding")
+        nonce = new_nonce()
         try:
-            parse_forwarding(self.probe(CONTAINER_CAT, *paths).stdout)
+            out = self.probe(CONTAINER_SH, "-c", _READ_FORWARDING, "forwarding", nonce, *FORWARDING_PATHS).stdout
+            parse_forwarding(out, nonce)
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
@@ -1373,6 +1415,10 @@ class GatewayContainer:
 
     def serve(self, task_id: str) -> None:
         """Start the gateway process bound to ``task_id``; return once it listens."""
+        if self.retired:
+            raise DemoError(
+                f"gateway {self.name} is retired: a stop failed or did not complete; it serves no further task"
+            )
         if self._serving:
             raise DemoError(f"gateway {self.name} already serves a task; one task at a time")
         self.check_forwarding_off()  # again: the task network is attached by now
@@ -1412,20 +1458,33 @@ class GatewayContainer:
                 exc.add_note(f"gateway stderr: {err.text.strip()[-2000:]}")
             raise
 
-    def _processes(self, *mode: str) -> list[str]:
-        nonce = new_nonce()
-        argv = isolated_python_code(_PROCESSES_PY, nonce, *mode)
-        # Killing must run as the gateway's uid (it signals the gateway's processes);
-        # a listing alone is a probe.
-        out = (self._d("exec", self.name, *argv) if mode == ("kill",) else self.probe(*argv)).stdout
-        try:
-            return parse_process_listing(out, nonce)
-        except ValueError as exc:
-            raise DemoError(f"gateway {self.name}: {exc}") from exc
+    def _kill(self, *, as_probe: bool) -> None:
+        """SIGKILL every process of one uid in the container but PID 1: the gateway's, or the probes'.
+
+        kill(-1) reaches only the caller's own uid, so killing the gateway's
+        processes runs as the gateway's uid, and killing a probe left running
+        (one whose ``docker exec`` timed out, say) runs as the probe uid. The
+        exec's output is not read: what survived is read by ``alive_processes``.
+        """
+        argv = isolated_python_code(_PROCESSES_PY, new_nonce(), "kill")
+        if as_probe:
+            self.probe(*argv)
+        else:
+            self._d("exec", self.name, *argv)
 
     def alive_processes(self) -> list[str]:
-        """Pids of every live (non-zombie) process in the container except PID 1 (a probe)."""
-        return self._processes()
+        """Pids of every live process in the container except PID 1 (a probe).
+
+        A process is alive while any of its threads is not a zombie. The
+        listing fails unless it can see the gateway's processes (PID 1 visible
+        as the gateway's uid) and read every process it lists.
+        """
+        nonce = new_nonce()
+        argv = isolated_python_code(_PROCESSES_PY, nonce, "list", self.user.split(":")[0])
+        try:
+            return parse_process_listing(self.probe(*argv).stdout, nonce)
+        except ValueError as exc:
+            raise DemoError(f"gateway {self.name}: {exc}") from exc
 
     def wipe_tmp(self) -> None:
         """Empty the container's only writable directory, so nothing a task's
@@ -1445,13 +1504,15 @@ class GatewayContainer:
         """SIGKILL everything but PID 1 until nothing else is alive; fail at the deadline.
 
         Repeated, because a process can fork between one kill and the next.
-        What is still alive is read by a probe (``alive_processes``): the kill
-        exec runs as the gateway's uid, so a gateway process could reach its
-        output, and its own listing decides nothing.
+        Each round kills as the gateway's uid and as the probe uid (a probe left
+        running is killed, not ignored, and does not fail every later stop).
+        What is still alive is read by a probe (``alive_processes``), never from
+        a kill exec: the gateway-uid one is within a gateway process's reach.
         """
         give_up = time.monotonic() + timeout_s
         while True:
-            self._processes("kill")
+            self._kill(as_probe=False)
+            self._kill(as_probe=True)
             alive = self.alive_processes()
             if not alive:
                 return
@@ -1464,13 +1525,15 @@ class GatewayContainer:
 
         Every process in the container except PID 1 is killed (``kill_all``),
         and the call fails if any survives; then ``/tmp`` is emptied
-        (``wipe_tmp``). A no-op (empty result) if nothing is served.
+        (``wipe_tmp``). A no-op (empty result) if nothing is served. A stop
+        that fails or does not complete retires the container (``retired``).
         """
         with _TERMINATION.shield():  # a SIGTERM must not leave the gateway half stopped
             serving = self._serving.pop(task_id, None)
             if serving is None:
                 return frozenset()
             unexpected: frozenset[tuple[str, str, int]] = frozenset()
+            completed = False
             try:
                 try:
                     unexpected = frozenset(self.exposed() - self.expected)
@@ -1493,9 +1556,13 @@ class GatewayContainer:
                         except subprocess.TimeoutExpired:
                             pass
                         serving.stderr.join(5)
+                completed = True
             except Exception as exc:
                 self._stop_failed[task_id] = exc
                 raise
+            finally:
+                if not completed:  # a process may have outlived the stop
+                    self.retired = True
             return unexpected
 
     def stop_findings(self, task_id: str) -> tuple[frozenset[tuple[str, str, int]], Exception | None]:
@@ -1602,8 +1669,7 @@ class GatewayBoundSubstrate(SandboxSubstrate):
     * If stopping the gateway fails after the task ran, the task's result is
       kept, failed, and recorded with reason ``GATEWAY_STOP_FAILED``; the error
       is kept in ``stop_errors``.
-    * ``last_result`` keeps the task's result even if teardown later fails;
-      ``teardown_failures`` keeps, per task id, each teardown step that raised
+    * ``teardown_failures`` keeps, per task id, each teardown step that raised
       and its error (see ``teardown``).
     """
 
@@ -1622,7 +1688,6 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         self.actor = actor
         self.agent = agent
         self.name = inner.name
-        self.last_result: RunResult | None = None
         self.stop_errors: list[Exception] = []
         self.teardown_failures: dict[str, list[tuple[str, Exception]]] = {}
 
@@ -1663,7 +1728,6 @@ class GatewayBoundSubstrate(SandboxSubstrate):
                 self.stop_errors.append(stop_error)
                 exc.add_note(f"stopping the gateway also failed: {stop_error}")
             raise
-        self.last_result = result
         attempts: list[EgressAttempt] = []
         try:
             unexpected = self.gateway.stop(handle.task_id)  # before the runner records the outcome
@@ -1680,7 +1744,6 @@ class GatewayBoundSubstrate(SandboxSubstrate):
                 outcome=result.outcome if result.killed else OUTCOME_FAILED,
                 egress_attempts=result.egress_attempts + tuple(attempts),
             )
-            self.last_result = result
         return result
 
     def _stop_failed_attempt(self) -> EgressAttempt:
@@ -1744,16 +1807,18 @@ class GatewayBoundSubstrate(SandboxSubstrate):
         failures: list[tuple[str, Exception]] = []
         with _TERMINATION.shield():  # a SIGTERM must not leave the sandbox or its network behind
             try:
-                self.gateway.stop(handle.task_id)
-            except Exception as exc:
-                failures.append(("stopping the gateway", exc))
-            finally:  # also after a BaseException from the stop, which then propagates
                 try:
-                    self.inner.teardown(handle)
+                    self.gateway.stop(handle.task_id)
                 except Exception as exc:
-                    for step, earlier in failures:
-                        exc.add_note(f"{step} also failed: {earlier}")
-                    failures.append(("removing the sandbox", exc))
+                    failures.append(("stopping the gateway", exc))
+                finally:  # also after a BaseException from the stop, which then propagates
+                    try:
+                        self.inner.teardown(handle)
+                    except Exception as exc:
+                        for step, earlier in failures:
+                            exc.add_note(f"{step} also failed: {earlier}")
+                        failures.append(("removing the sandbox", exc))
+            finally:  # kept even when a BaseException from either step propagates
                 if failures:
                     self.teardown_failures[handle.task_id] = failures
             if failures:
@@ -1798,8 +1863,9 @@ _IN_LOG = {
 }
 
 
+# DEFERRED: WI#50 (PostRunError carries the failing step, set by the runner, instead of the identity check below)
 def post_run_errors(
-    exc: PostRunError, teardown_failures: Sequence[tuple[str, Exception]], *, outcome_in_log: bool | None
+    exc: PostRunError, teardown_failures: Sequence[tuple[str, Exception]], *, outcome_in_log: Callable[[], bool | None]
 ) -> list[str]:
     """What the operator is told when the task ran to a result and a step after it failed.
 
@@ -1812,13 +1878,14 @@ def post_run_errors(
     teardown, which can fail too. Each message carries one step's own error.
     A write can fail after its record reached the file, so whether the outcome
     is in the runner's log is read from the log (``outcome_in_log``), not
-    inferred from the failure. A ``PostRunError`` neither step accounts for is
-    still reported: it is never swallowed.
+    inferred from the failure; ``outcome_in_log`` reads it, and is called only
+    when the outcome step failed. A ``PostRunError`` neither step accounts for
+    is still reported: it is never swallowed.
     """
     teardown_error = teardown_failures[-1][1] if teardown_failures else None
     errors = []
     if exc.__cause__ is not None and exc.__cause__ is not teardown_error:
-        errors.append(f"recording the task outcome failed: {exc.__cause__} ({_IN_LOG[outcome_in_log]})")
+        errors.append(f"recording the task outcome failed: {exc.__cause__} ({_IN_LOG[outcome_in_log()]})")
     errors += [f"sandbox teardown: {step} failed: {error}" for step, error in teardown_failures]
     return errors or [f"a step after the task ran failed: {exc}"]
 
@@ -1879,7 +1946,7 @@ def run_demo(
         # cleanup short is the entry of a shield, which the abort sweep covers.
         with _TERMINATION.interruptible():
             images = ensure_images(docker_bin, root, say)
-            # DEFERRED: AB#50 (fold this task-network sweep into reap_stale; adapter _probe USR1 count rollback)
+            # DEFERRED: WI#50 (fold this task-network sweep into reap_stale; adapter _probe USR1 count rollback)
             try:
                 sweep_stale(docker_bin, say)
             except DemoError as exc:  # hygiene only; never blocks a run
@@ -1899,7 +1966,7 @@ def run_demo(
                 cleanup_errors += post_run_errors(
                     exc,
                     substrate.teardown_failures.get(result.task_id, []),
-                    outcome_in_log=has_outcome_record(runner_log, result.task_id),
+                    outcome_in_log=lambda: has_outcome_record(runner_log, result.task_id),
                 )
             cleanup_errors += [f"gateway stop failed: {exc}" for exc in substrate.stop_errors]
             inventory = substrate.inspect(result.task_id)
