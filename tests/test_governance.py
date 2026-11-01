@@ -9,8 +9,13 @@ manifest), claimed (``board.env``, mock board state), landed (``forge.env``, moc
 forge state) and graded (test-runner and lint config, dependency pin files, the test
 suite itself, Python modules at any depth that could shadow an import under
 ``pythonpath = ["."]``), what git tracks and how it shows a diff (every
-``.gitignore`` and ``.gitattributes``), the design record and SAD that reviewers
-cite (``docs/**``), plus the harness configuration that steers the agent.
+``.gitignore``, ``.gitattributes`` and ``.gitmodules``, and any ``.git`` below the
+root), the design record and SAD that reviewers cite (``docs/**``), plus the harness
+configuration that steers the agent.
+
+The environment the suite runs in (the interpreter, its site-packages and the ``.pth``
+files there, its ``bin/``) is assumed to lie outside the repo, and so outside what the
+gate protects; test_interpreter_runs_outside_the_repo checks that assumption.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -50,6 +56,9 @@ REQUIRED_PROTECTED = {
     # so a ruff.toml protects at any depth (WI#29)
     "pytest.toml",
     ".pytest.toml",
+    # ruff honours a .ignore file: a root one naming a file, or '*.py', silences the
+    # Lint step (one under poc/ or tests/ is already protected) (WI#29)
+    ".ignore",
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/conftest.py",
@@ -67,6 +76,13 @@ REQUIRED_PROTECTED = {
     "**/pdm.lock",
     "**/pylock.toml",
     "**/pylock.*.toml",
+    # repo-local tool config that picks the environment or interpreter: poetry.toml
+    # (the venv location), pdm.toml, .pdm-python (the interpreter), pip.ini (pip's
+    # Windows name for pip.conf, which pip reads inside a venv) (WI#29)
+    "**/poetry.toml",
+    "**/pdm.toml",
+    "**/.pdm-python",
+    "**/pip.ini",
     "**/.python-version",
     "**/.python-versions",
     "**/.tool-versions",
@@ -87,6 +103,13 @@ REQUIRED_PROTECTED = {
     # '-diff' or 'binary' attribute hides a file's content from review (WI#29)
     "**/.gitignore",
     "**/.gitattributes",
+    # a submodule declaration, and a .git below the root: git treats the directory as
+    # another repository and hides its contents, and the gate hook allows every write
+    # once a planted .git fails its toplevel lookup (dotfiles AB#747). The root .git/
+    # is unaffected: the hook allows writes inside it before any glob is read (WI#29)
+    "**/.gitmodules",
+    "**/.git",
+    "**/.git/**",
     # operator decisions and accepted risks (poc-design.md) and the requirement ids
     # (the SAD) that reviewers cite: a forged "operator accepted" entry misleads a
     # review (WI#29)
@@ -100,23 +123,35 @@ REQUIRED_PROTECTED = {
     "**/*.pyc",
     "**/*.so",
     "**/*.pyd",
+    # distribution metadata at the root, which importlib.metadata reads from sys.path:
+    # an entry_points.txt there can register a pytest11 plugin for a local run (WI#29)
+    "*.egg-info/**",
+    "*.dist-info/**",
 }
 
-# How the symlink check treats a '**/' entry below a symlinked directory, an untracked
-# nested repository or an ignored directory, by what reads a file of that name there.
+# How the symlink check treats a '**/' entry below a symlinked directory, a committed
+# symlink or an ignored directory, by what reads a file of that name there.
 # Import entries matter below any directory Python can import from (_importable).
 IMPORT_GLOBS = frozenset({"**/*.py", "**/*.pyc", "**/*.so", "**/*.pyd"})
-# Name entries are read only where their readers look, and none looks below a symlink,
-# inside a nested repository or inside an ignored directory: git tracks nothing there,
-# so an ignore or attribute file there governs no tracked file; pytest collects only
-# under testpaths (tests/**, protected whole) and tests/conftest.py refuses any other
-# conftest; ruff reads the config nearest a linted file, all of which sit under poc/
-# and tests/ (protected whole); pin files are read at the repo root (CI installs
-# requirements-lock.txt), under poc/ for the image builds, or outside the repo.
+# Name entries are read only where their readers look. That none looks below a symlink,
+# inside a nested repository or inside an ignored directory is an ASSUMPTION about this
+# repo's readers as of WI#29, which no test here checks: git tracks nothing there, so an
+# ignore, attribute or .gitmodules file there governs no tracked file, and a .git there
+# makes a nested repository, which the check flags wherever it sits; pytest collects
+# only under testpaths (tests/**, protected whole) and tests/conftest.py refuses any
+# other conftest; ruff reads the config nearest a linted file, all of which sit under
+# poc/ and tests/ (protected whole); pin and tool files are read at the repo root (CI
+# installs requirements-lock.txt), under poc/ for the image builds, or in the
+# environment (pip reads <venv>/pip.conf), which lies outside the repo. What CI and the
+# images read is set in .github/** and poc/**, both protected: a change there that
+# reads one of these names somewhere new must revisit this list.
 NAME_GLOBS = frozenset({
     "**/conftest.py",
     "**/.gitignore",
     "**/.gitattributes",
+    "**/.gitmodules",
+    "**/.git",
+    "**/.git/**",
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/requirements*.txt",
@@ -130,6 +165,10 @@ NAME_GLOBS = frozenset({
     "**/pdm.lock",
     "**/pylock.toml",
     "**/pylock.*.toml",
+    "**/poetry.toml",
+    "**/pdm.toml",
+    "**/.pdm-python",
+    "**/pip.ini",
     "**/.python-version",
     "**/.python-versions",
     "**/.tool-versions",
@@ -159,10 +198,12 @@ MUST_BE_IGNORED = (
 )
 
 # (glob, path, expected): the gate hook's matcher, lib.sh hook_glob_to_regex, applied as
-# gate-tracked-edit.sh applies it (glob and path lowercased ASCII-wise). Every case was
-# run through the hook's own function when this table was written (WI#29), so the table
-# pins the hook's behaviour as of this commit and _glob_regex must reproduce it. A
-# change to the hook's glob language needs a matching change here and in _glob_regex.
+# gate-tracked-edit.sh applies it (glob and path lowercased ASCII-wise). A documented
+# SNAPSHOT: every case was run through the hook's own function when this table was
+# written, and again by the round-2 review (WI#29), and _glob_regex must reproduce it.
+# Nothing here runs the hook, so a later change to it goes unnoticed until this table and
+# _glob_regex are updated by hand; a live comparison would need the hook (which lives in
+# ~/.claude, absent on the CI runner) and so a change to the pinned CI skip allowlist.
 HOOK_GLOB_CASES = (
     ("**/conftest.py", "conftest.py", True),
     ("**/conftest.py", "a/b/CONFTEST.py", True),
@@ -249,9 +290,11 @@ def _literal_prefix(entry: str) -> str:
 
 
 def _fold(path: str) -> str:
-    # The spelling a case- and normalization-insensitive filesystem (APFS) treats as
-    # the same name: NFKC folds compatibility forms (U+017F long s -> s, U+FB06 st
-    # ligature -> st), casefold folds letter case.
+    # Wider than what a case- and normalization-insensitive filesystem treats as the
+    # same name. APFS equates names under canonical normalization and simple case
+    # folding (U+017F long s -> s, U+212A Kelvin sign -> k, NFD -> NFC); NFKC adds the
+    # compatibility forms (U+FB06 st ligature -> st) and casefold the full case folds
+    # (sharp s -> ss), which APFS keeps apart. The fold over-matches APFS on purpose.
     return unicodedata.normalize("NFKC", path).casefold()
 
 
@@ -260,9 +303,11 @@ def _glob_regex(glob: str) -> re.Pattern[str]:
     """The gate hook's glob language (lib.sh hook_glob_to_regex, pinned by HOOK_GLOB_CASES):
     '**/' is zero or more whole components, any other '**' crosses '/', '*' and '?' stay
     inside one component, everything else is literal. Compiled over the folded glob, to be
-    matched against a folded path (_matches): the hook lowercases ASCII only, so this fold
-    is a superset of the hook's and at least as wide as APFS's. The check over-matches the
-    hook, never under-matches it."""
+    matched against a folded path (_matches). The hook lowercases ASCII only, so this fold
+    over-matches it, with one known exception: NFKC maps a few characters onto '/' or '.'
+    (U+FF0F fullwidth solidus -> '/'), so a name holding one can match the hook's byte
+    regex and not this one. No filesystem folds those characters and no reader opens such
+    a name as a protected one, so the exception is accepted, not closed."""
     out: list[str] = []
     folded = _fold(glob)
     i = 0
@@ -306,14 +351,23 @@ def _importable(parts: list[str]) -> bool:
     """Could Python import a module from below the directory ``parts``? The repo root is on
     sys.path, and a dotted module name can spell any component except one holding a '.'
     (.venv, .claude, .pytest_cache), so only those cut a directory off from the import system.
-    Judged on the raw name: Python splits on an ASCII '.' only."""
+    Judged on the raw name: Python splits on an ASCII '.' only.
+
+    This models the sys.path entries the repo controls: the root, and tests/ (protected
+    whole). The environment's own entries (site-packages and the .pth files in it, a
+    console script's bin/) are assumed to lie outside the repo
+    (test_interpreter_runs_outside_the_repo).
+    A known false positive: a venv at a dotless, unignored name (venv/) holds a Linux
+    lib64 -> lib link, which fails the symlink check; name it .venv (the repo convention,
+    git-ignored). Exempting a directory that holds a pyvenv.cfg instead would let an
+    unprotected, planted pyvenv.cfg switch the check off below it."""
     return all("." not in p for p in parts)
 
 
 def _unsafe_dir(rel: str, globs: list[str]) -> str | None:
     """Why a protected path, read by something this repo grades with, could lie at or below
-    the directory ``rel`` when what it holds is not checked (a symlinked directory, an
-    untracked nested repository, an ignored directory); None when nothing could."""
+    the directory ``rel`` when what it holds is not checked (a symlinked directory, a
+    committed symlink that may become one, an ignored directory); None when nothing could."""
     parts = rel.split("/")
     for g in globs:
         if _matches(g, rel):
@@ -337,41 +391,63 @@ def _ls(root: Path, *args: str) -> list[str]:
     return _git_paths("--literal-pathspecs", "-c", "core.excludesFile=/dev/null", "ls-files", "-z", *args, root=root)
 
 
-def _symlink_findings(root: Path, globs: list[str]) -> list[tuple[str, str]]:
-    """Every symlink or untracked nested repository in the working tree at ``root`` that
-    lets a protected path change, or be read, without passing the gate: (path, why).
+def _own_worktree(rel: str) -> bool:
+    # The drain's per-item worktrees, .claude/worktrees/<item>, git-ignored by the root
+    # .gitignore: each holds a .git file by design, and nothing below one is read here.
+    parts = rel.split("/")
+    return len(parts) == 3 and parts[:2] == [".claude", "worktrees"]
 
-    Lists tracked and untracked files one by one, ignored ones collapsed to their directory
-    (one git call), then expands only the ignored directories _unsafe_dir flags. git lists a
-    symlink as an entry and never follows one, and lists an untracked nested repository as
-    'dir/' without looking inside it."""
+
+def _symlink_findings(root: Path, globs: list[str]) -> list[tuple[str, str]]:
+    """Every symlink or nested repository in the working tree at ``root`` that lets a
+    protected path change, or be read, without passing the gate: (path, why).
+
+    Lists tracked (with their modes) and untracked files one by one, ignored ones collapsed
+    to their directory (one git call), then expands only the ignored directories _unsafe_dir
+    flags. git lists a symlink as an entry and never follows one, lists a submodule as one
+    gitlink entry (mode 160000) and an untracked nested repository as 'dir/', and looks
+    inside neither; it skips every entry named .git, so a directory holding a planted .git
+    that git cannot open shows up only as the parent of the files listed below it."""
     per_dir = "--exclude-per-directory=.gitignore"
-    tracked = _ls(root, "--cached")
+    staged = [rec.split("\t", 1) for rec in _ls(root, "--cached", "--stage")]
+    tracked = {path for _, path in staged}
+    gitlinks = {path for meta, path in staged if meta.startswith("160000 ")}
     untracked = _ls(root, "--others", per_dir)
     collapsed = _ls(root, "--others", "--ignored", per_dir, "--directory")
-    expand = [d for d in collapsed if d.endswith("/") and _unsafe_dir(d.rstrip("/"), globs)]
+    # Every flagged ignored directory is expanded, caches (__pycache__) included: finding
+    # the symlinks or nested repositories in one means listing it anyway, and the cost is
+    # one git call plus an lstat per listed path (about 0.1 s on this tree).
+    expand =[d for d in collapsed if d.endswith("/") and _unsafe_dir(d.rstrip("/"), globs)]
     expanded = _ls(root, "--others", "--ignored", per_dir, "--", *expand) if expand else []
-    findings: list[tuple[str, str]] = []
-    for rel in sorted({p.rstrip("/") for p in untracked + expanded if p.endswith("/")}):
-        why = _unsafe_dir(rel, globs)
-        if why:
-            findings.append((rel + "/", f"an untracked nested repository, whose contents git (and so this check) does not see, and {why}"))
-    entries = {p.rstrip("/") for p in tracked + untracked + collapsed + expanded}
+    entries = {p.rstrip("/") for p in [*tracked, *untracked, *collapsed, *expanded]}
     for rel in list(entries):
         parts = rel.split("/")
         entries.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
+    findings: list[tuple[str, str]] = []
     for rel in sorted(entries):
         path = root / rel
+        nested = rel in gitlinks or (
+            not path.is_symlink() and os.path.lexists(path / ".git") and not _own_worktree(rel))
+        if nested:
+            # Every nested repository among the listed paths fails, wherever it sits: its
+            # contents bypass this check, and a .git that the gate hook cannot open makes
+            # it allow every write below (dotfiles AB#747). One inside an ignored directory
+            # that is not expanded is not listed; nothing below such a directory is read.
+            kind = "a submodule (gitlink)" if rel in gitlinks else "a directory holding a .git entry"
+            findings.append((rel + "/", f"{kind}: a nested repository, whose contents git (and so this check) does not see"))
         if not path.is_symlink():
             continue
         hit = next((g for g in globs if _matches(g, rel)), None)
         if hit:
             findings.append((rel, f"a symlink at a protected path (it matches {hit!r})"))
-        elif path.is_dir():
-            # is_dir follows the link: a link to a file, or a dangling link, holds nothing.
+        elif path.is_dir() or rel in tracked:
+            # is_dir follows the link: an untracked link to a file, or a dangling one, holds
+            # nothing. A committed link is judged whatever it points at today: a dangling one
+            # comes alive once its target appears (a build, another machine).
             why = _unsafe_dir(rel, globs)
             if why:
-                findings.append((rel, f"a symlinked directory, and {why}"))
+                kind = "a symlinked directory" if path.is_dir() else "a committed symlink that is not a directory yet"
+                findings.append((rel, f"{kind}, and {why}"))
     return findings
 
 
@@ -410,6 +486,9 @@ def test_no_symlink_on_any_protected_path() -> None:
     # at any directory on the way to one, lets the content change through an
     # unprotected target. Checked for every entry in gate.json, so each protected
     # root directory (tests, poc, .claude, ...) is covered by its literal prefix.
+    # Largely overlapped by the whole-tree check below, and kept for the one case that
+    # check exempts: an untracked link at a literal prefix that is dangling or points at
+    # a file (docs -> nowhere).
     for entry in _protected_globs():
         prefix = _literal_prefix(entry)
         parts = Path(prefix).parts if prefix else ()
@@ -422,11 +501,40 @@ def test_no_symlink_matches_a_protected_glob() -> None:
     # The prefix walk above cannot see what a wildcard entry matches ('**/*.py',
     # '**/conftest.py', '**/.gitignore', ...): their literal prefix is empty. So every
     # path in the working tree is matched against every entry: a symlink that matches
-    # one fails, and so does a symlinked directory or an untracked nested repository
-    # below which a protected path could be read (_unsafe_dir). A symlinked .venv, a
-    # venv's lib64 -> lib and a dangling link at an unprotected name all pass.
+    # one fails, and so does a symlinked directory, or a committed symlink, below which a
+    # protected path could be read (_unsafe_dir), and every nested repository (a
+    # submodule, or a directory holding a .git) other than the drain's own worktrees. A
+    # symlinked .venv, a venv's lib64 -> lib and an untracked dangling link at an
+    # unprotected name all pass.
     bad = [f"{rel}: {why}" for rel, why in _symlink_findings(REPO_ROOT, _protected_globs())]
     assert not bad, "symlinks or nested repositories that bypass the gate:\n" + "\n".join(bad)
+
+
+def test_every_any_depth_entry_is_classified() -> None:
+    # The symlink check judges a '**/' entry below an unchecked directory by its class
+    # (IMPORT_GLOBS or NAME_GLOBS); an unclassified one would fail every such directory
+    # with a message about that directory, not about the entry.
+    any_depth = {g for g in _protected_globs() if g.startswith("**/")}
+    classified = IMPORT_GLOBS | NAME_GLOBS
+    assert not IMPORT_GLOBS & NAME_GLOBS, f"entries in both classes: {sorted(IMPORT_GLOBS & NAME_GLOBS)}"
+    unclassified = sorted(any_depth - classified)
+    assert not unclassified, (
+        f"'**/' entries in gate.json in neither IMPORT_GLOBS nor NAME_GLOBS: {unclassified}; "
+        "add each to one of them, with the reason, in tests/test_governance.py")
+    stale = sorted(classified - any_depth)
+    assert not stale, f"classified entries that gate.json does not protect: {stale}"
+
+
+def test_interpreter_runs_outside_the_repo() -> None:
+    # _importable models only the sys.path entries the repo controls. An interpreter or
+    # venv inside the repo would add its site-packages (and the .pth files there, which
+    # run at startup) and its pip.conf to what the suite reads, none of it judged here.
+    inside = [
+        f"{name}={value}"
+        for name, value in (("sys.prefix", sys.prefix), ("sys.exec_prefix", sys.exec_prefix), ("sys.base_prefix", sys.base_prefix))
+        if Path(value).resolve().is_relative_to(REPO_ROOT)
+    ]
+    assert not inside, f"the suite runs on an interpreter inside the repo ({REPO_ROOT}): {inside}"
 
 
 def test_harness_state_is_ignored_and_untracked() -> None:
@@ -453,19 +561,22 @@ def test_glob_regex_reproduces_the_hook_matcher() -> None:
     assert not wrong, f"_glob_regex disagrees with the hook's matcher on (glob, path, hook result): {wrong}"
 
 
-def test_fold_equates_what_apfs_equates() -> None:
-    same = (
-        (".claude/wi-context.jſon", ".claude/Wi-Context.json"),  # long s
-        ("pyteﬆ.ini", "pytest.ini"),  # st ligature
-        ("K", "k"),  # Kelvin sign
-        ("café", "café"),  # NFD vs NFC
-        ("STRASSE", "straße"),  # sharp s
+def test_fold_covers_apfs_and_over_matches_it() -> None:
+    apfs_same = (
+        (".claude/wi-context.jſon", ".claude/Wi-Context.json"),  # long s: a simple case fold
+        ("K", "k"),  # Kelvin sign: a simple case fold
+        ("café", "café"),  # NFD vs NFC: canonical normalization
     )
-    assert [pair for pair in same if _fold(pair[0]) != _fold(pair[1])] == []
+    wider = (
+        ("pyteﬆ.ini", "pytest.ini"),  # st ligature: a compatibility form, which APFS keeps apart
+        ("STRASSE", "straße"),  # sharp s: a full case fold, which APFS keeps apart
+    )
+    assert [pair for pair in apfs_same + wider if _fold(pair[0]) != _fold(pair[1])] == []
     assert _fold("wi-context.json") != _fold("wi_context.json")
-    # The symlink matcher uses the fold, so it is at least as wide as APFS.
+    # The symlink matcher folds the path and the glob alike.
     assert _matches("**/.python-version", "sub/.python-verſion")
     assert _matches("pytest.ini", "pyteﬆ.ini")
+    assert _matches("straße/**", "STRASSE/x")
 
 
 def test_may_hold_protected_cases() -> None:
@@ -492,11 +603,13 @@ def test_unsafe_dir_cases() -> None:
     assert _importable(["my-dir"])
     assert not _importable(".venv/lib64".split("/"))
     assert not _importable("pkg/a.b".split("/"))
-    flagged = ("opentelemetry", "build/pkg", "vendor/lib", ".claude/hooks", "docs", "tests/x")
+    flagged = ("opentelemetry", "build/pkg", "vendor/lib", ".claude/hooks", "docs", "tests/x", "x.egg-info")
     passed = (".venv", ".venv/lib64", ".cache", ".claude/worktrees", ".claude/worktrees/wi-1", ".pytest_cache")
     assert [d for d in flagged if _unsafe_dir(d, globs) is None] == []
     assert [d for d in passed if _unsafe_dir(d, globs) is not None] == []
     assert "importable" in (_unsafe_dir("opentelemetry", globs) or "")
+    # A directory whose own name is protected, and that nothing else would flag.
+    assert _unsafe_dir("sub/.git", globs) == "its own path matches '**/.git'"
     # A '**/' entry nobody has classified fails closed everywhere.
     assert _unsafe_dir(".venv", ["**/new.cfg"]) is not None
 
@@ -519,7 +632,7 @@ def _planted_repo(tmp_path: Path) -> Path:
 
     link("evil.py", target)  # a root module
     link("sub/.GitAttributes", target)  # letter case
-    link("pyteﬆ.ini", target)  # a ligature APFS opens as pytest.ini
+    link("pyteﬆ.ini", target)  # a ligature the fold equates with pytest.ini (APFS does not)
     link("conftest.py", outside / "gone.py")  # dangling, at a protected name
     link("latest.log", outside / "gone.log")  # dangling, unprotected name
     link("latest", outside / "gone")  # dangling, and importable if it were a directory
@@ -530,6 +643,13 @@ def _planted_repo(tmp_path: Path) -> Path:
     link(".cache/lib64", outside)  # ignored and not importable
     link("docs", outside)  # a protected tree
     link("scratch/link", outside)  # hidden only by a machine-local exclude
+    link("nl\ndir/evil.py", target)  # a newline in a directory name
+    link("evil.egg-info", outside)  # distribution metadata read from the repo root
+    # Committed links, listed by git only as tracked entries.
+    link("mod.py", target)  # a root module
+    link("thirdparty", outside / "gone")  # dangling now, importable once its target appears
+    link("old.log", outside / "gone.log")  # dangling, unprotected name
+    _git_paths("add", "mod.py", "thirdparty", "old.log", root=repo)
     info = repo / ".git" / "info"
     info.mkdir(parents=True, exist_ok=True)
     with (info / "exclude").open("a", encoding="utf-8") as fh:
@@ -537,9 +657,21 @@ def _planted_repo(tmp_path: Path) -> Path:
     for nested in ("vendor/lib", "build/nest", ".claude/worktrees/wi-1"):
         (repo / nested).mkdir(parents=True)
         _git_paths("init", "-q", root=repo / nested)
+    # A .git that git cannot open (the gate hook then allows every write below it): git
+    # treats the directory as an ordinary one and lists only the files beside the .git.
+    for planted in ("jsonschema/.git", ".claude/.git"):
+        (repo / planted).parent.mkdir(parents=True, exist_ok=True)
+        (repo / planted).write_text("not a gitdir\n", encoding="utf-8")
+    (repo / "jsonschema" / "__init__.py").write_text("\n", encoding="utf-8")
+    hashed = _git("hash-object", "-w", str(target), root=repo)
+    assert hashed.returncode == 0, f"git hash-object failed: {hashed.stderr.strip()}"
+    blob = hashed.stdout.strip()
+    assert re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", blob), f"git hash-object printed {blob!r}"
+    # A submodule: a gitlink entry with nothing on disk, as in a checkout that does not
+    # fetch submodules.
+    _git_paths("update-index", "--add", "--cacheinfo", f"160000,{blob},extlib", root=repo)
     # Harness state tracked under spellings APFS folds onto the marker: index-only, so no
     # file named like a marker is ever created.
-    blob = _git("hash-object", "-w", str(target), root=repo).stdout.strip()
     for rel in (".claude/Wi-Context.json", ".claude/wi-context.jſon", ".claude/mock-board.json.bak"):
         _git_paths("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}", root=repo)
     return repo
@@ -559,8 +691,19 @@ def test_detectors_catch_planted_bypasses(tmp_path: Path) -> None:
         "scratch/link",
         "vendor/lib/",
         "build/nest/",
+        "nl\ndir/evil.py",
+        "evil.egg-info",
+        "mod.py",
+        "thirdparty",
+        "jsonschema/",
+        ".claude/",
+        "extlib/",
     }
     assert "matches '**/*.py'" in findings["evil.py"]
+    assert "matches '**/*.py'" in findings["mod.py"]
     assert "importable" in findings["opentelemetry/trace"]
+    assert "a committed symlink that is not a directory yet" in findings["thirdparty"]
     assert "nested repository" in findings["vendor/lib/"]
+    assert "holding a .git" in findings["jsonschema/"]
+    assert "submodule" in findings["extlib/"]
     assert _tracked_harness_state(repo) == sorted([".claude/Wi-Context.json", ".claude/wi-context.jſon"])
