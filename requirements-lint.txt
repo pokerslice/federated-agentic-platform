@@ -1,0 +1,22 @@
+# Lockfile for the lint tool: pyproject.toml's `lint` dependency group (ruff, which
+# has no dependencies) pinned to the same exact version, with the sha256 of every
+# wheel PyPI publishes for it on macOS and manylinux. Install with:
+#
+#   .venv/bin/pip install --require-hashes --only-binary=:all: -r requirements-lint.txt
+#
+# Kept apart from requirements-lock.txt, which covers `dependencies` and the `test`
+# group only. Same format, flags and trust model: the hashes were taken from
+# https://pypi.org/pypi/ruff/0.16.10/json when the pin was set (trust on first use),
+# and a changed upstream file fails the install. To move the pin, change it here and
+# in pyproject.toml, re-take every macOS and manylinux wheel hash, and run the suite;
+# tests/test_gateway.py keeps the two in agreement.
+ruff==0.16.10 \
+    --hash=sha256:e748ff95c934c4e978783b8e687bc174e7bd84e8ad24e3243e1ecfcda5e0282d \
+    --hash=sha256:3031a4a2e8e7b8a46f70be45f198c35a11ece509a94b80334d8d397a33c67550 \
+    --hash=sha256:494401c86df4c4c25f69b9419605d944467ee98c42fb6ad405ef4fa40b8fb67d \
+    --hash=sha256:d203abc0ff2b773ee33d00ab8df0bb67046fbc7c07b119332f08b9b345cf8221 \
+    --hash=sha256:bd83d1235a5258d318477bc5b576303974cbdef5df0c01a1bff14efcc23bd12a \
+    --hash=sha256:bc2610fb269fa56dd8a68669ae470fa6272902668c0fc2ebc3aa112b2633d5b8 \
+    --hash=sha256:3e70175e29cc94c26ea296c80e470180b744b7419026898e58f520c6ab32578e \
+    --hash=sha256:f33f43a864a8483eebd160e713336c8bab02c934feaff0a33cf5ccb41546d09a \
+    --hash=sha256:1dfc6f0088149fb6a362c1c446bcbb3fd2157b3852fe2fa68409276eab9ad9b3

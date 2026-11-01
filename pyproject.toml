@@ -23,7 +23,9 @@ test = [
     "packaging>=24",  # tests/test_gateway.py parses the lockfile and pyproject requirements with it
 ]
 # Exact pin, outside requirements-lock.txt: that lock covers `dependencies` and the
-# `test` group only (tests/test_gateway.py holds it to exactly that set).
+# `test` group only (tests/test_gateway.py holds it to exactly that set). The
+# hash-pinned install for this group is requirements-lint.txt; tests/test_gateway.py holds
+# the two to the same pin.
 lint = [
     "ruff==0.16.10",
 ]
@@ -31,6 +33,13 @@ lint = [
 [tool.ruff]
 # The code's existing width; only the import sorter's wrapping uses it (E501 is not selected).
 line-length = 120
+# Lint every file under the given paths whatever an ignore file says. By default ruff
+# skips files named in a .ignore or .gitignore, in .git/info/exclude or the global git
+# excludes, including ignore files in directories ABOVE the repo root (a
+# .claude/worktrees/.ignore above a drain worktree), where the edit gate cannot reach.
+# A skipped file is not reported, and no files at all still passes. The tool's built-in
+# excludes (.venv, __pycache__, build, ...) still apply (WI#37).
+respect-gitignore = false
 
 [tool.ruff.lint]
 # ruff's long-standing default set (E4, E7, E9, F) plus import sorting, spelled out:

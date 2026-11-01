@@ -1881,6 +1881,37 @@ def test_the_host_lockfile_and_the_image_lockfile_pin_the_same_runtime_set():
     assert set(lock) - set(image) == _test_group_closure() - set(image)
 
 
+LINT_LOCKFILE = REPO_ROOT / "requirements-lint.txt"
+
+
+def test_the_lint_lockfile_pins_with_hashes_only():
+    # _read_lock fails on any line that is not an exact pin or a sha256 hash (an
+    # --index-url, a -e, a bare name) and on a pin without hashes: pip's
+    # --require-hashes then accepts only these files (WI#37).
+    lint = _read_lock(LINT_LOCKFILE)
+    assert lint, "requirements-lint.txt pins nothing"
+    for name, (_, hashes) in lint.items():
+        assert hashes, f"{name} has no hashes in requirements-lint.txt"
+
+
+def test_the_lint_group_and_the_lint_lockfile_pin_the_same_set():
+    # N10, one hash-pinned set: the pyproject lint group and requirements-lint.txt name
+    # the same distributions at the same exact versions (ruff has no dependencies, so
+    # the group is the whole closure) (WI#37).
+    lint = _read_lock(LINT_LOCKFILE)
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    group = {}
+    for raw in project["dependency-groups"]["lint"]:
+        requirement = Requirement(raw)
+        [spec] = requirement.specifier
+        assert spec.operator == "==" and not requirement.marker, f"lint group entry is not an exact pin: {raw!r}"
+        group[_canonical(requirement.name)] = spec.version
+    assert group == {name: version for name, (version, _) in lint.items()}, (
+        "pyproject.toml's lint group and requirements-lint.txt disagree: move both together")
+    # The lint pins stay out of the host lock, which covers `dependencies` and `test` only.
+    assert not set(group) & set(_read_lock(LOCKFILE)), "a lint pin is also in requirements-lock.txt"
+
+
 def _test_group_closure() -> set[str]:
     """The test group and everything it requires on this platform, from installed metadata."""
     from packaging.markers import default_environment

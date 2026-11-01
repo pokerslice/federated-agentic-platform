@@ -98,6 +98,14 @@ subject to residuals (a) and (b) below.**
 ## Lint Command
 - `ruff check poc tests` (from repo root; config in `pyproject.toml` `[tool.ruff]`,
   ruff pinned exactly in its `lint` dependency group)
+- Install the linter from hashes only (WI#37):
+  `pip install --require-hashes --only-binary=:all: -r requirements-lint.txt`.
+  `requirements-lint.txt` pins the same ruff as the `lint` group, with the sha256 of
+  every macOS and manylinux wheel; `tests/test_gateway.py` fails if the two disagree.
+  CI still installs ruff by version only until WI#41 switches it.
+- `[tool.ruff]` sets `respect-gitignore = false`, so no `.ignore`, `.gitignore` or git
+  exclude file can hide a file from the lint step, including one above the repo root
+  (`.claude/worktrees/.ignore` above a drain worktree), which the gate cannot protect.
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq
@@ -116,8 +124,8 @@ subject to residuals (a) and (b) below.**
   write is denied and even read-only `az` calls fail; run az sandbox-exempt.
 - `tests/**`, pytest config, harness config and mock state are protected (WI#22), as
   are every `.gitignore`, `.gitattributes` and `.gitmodules`, any `.git` below the
-  root and any file named `HEAD`, ruff config and the root `.ignore` (ruff honours
-  it), dependency and interpreter pin and tool files (requirements/constraints, uv,
+  root and any file named `HEAD`, ruff config and the root `.ignore` (ruff ignores
+  it since WI#37; other tools honour it), dependency and interpreter pin and tool files (requirements/constraints, uv,
   pip, Pipfile, poetry, pdm, pylock, `.python-version`, `.tool-versions`,
   `runtime.txt`), Python modules at any depth (`**/*.py` and compiled forms), root
   `*.egg-info/**` and `*.dist-info/**`, and `docs/**` (WI#29) — edits need a work-item context. `.claude/gate.json` is the
