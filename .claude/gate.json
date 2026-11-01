@@ -17,7 +17,6 @@
     "setup.cfg",
     "pytest.toml",
     ".pytest.toml",
-    ".ignore",
     "**/.ignore",
     "**/.rgignore",
     "**/ruff.toml",

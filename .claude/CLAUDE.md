@@ -98,22 +98,26 @@ subject to residuals (a) and (b) below.**
 
 ## Lint Command
 - `ruff check poc tests` (from repo root; config in `pyproject.toml` `[tool.ruff]`,
-  ruff pinned exactly in its `lint` dependency group)
+  ruff pinned exactly in its `lint` dependency group). The explicit paths are part of
+  the command: with `exclude = []` a bare `ruff check` walks the whole tree, `.venv` and
+  `.claude/worktrees/` included, and is not supported.
 - Install the linter from hashes only (WI#37):
   `pip install --require-hashes --only-binary=:all: -r requirements-lint.txt`.
   `requirements-lint.txt` pins the same ruff as the `lint` group, with the sha256 of
   every macOS and manylinux wheel; `tests/test_gateway.py` fails if the two disagree.
-  Only those wheels are hashed, so the install fails on musllinux (Alpine) and Windows:
-  pip picks that platform's wheel, finds its hash unlisted and stops with a hash mismatch.
+  Only those wheels are hashed, so the install fails on musllinux (Alpine), Windows and
+  `linux_armv6l`: no wheel ruff publishes for those platforms has a listed hash.
   CI still installs ruff by version only until WI#41 switches it.
 - `[tool.ruff]` sets `respect-gitignore = false` and `exclude = []`, so ruff checks every
   `*.py` under `poc/` and `tests/`. No ignore file (`.ignore`, `.gitignore`, git's exclude
   files, including one above the repo root such as `.claude/worktrees/.ignore`, which the
   gate cannot protect) and no built-in exclude (`dist`, `venv`, `.venv`, ...) drops one.
   `tests/test_lint_tooling.py` pins the whole `[tool.ruff]` table and fails on any other
-  ruff config git lists (a `ruff.toml`, a `.ruff.toml`, a nested `pyproject.toml` with
-  `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`; a `noqa` with
-  rule codes still silences those rules.
+  ruff config at the repo root or under `poc/` or `tests/`, tracked, untracked or
+  git-ignored (a `ruff.toml`, a `.ruff.toml`, a nested `pyproject.toml` with
+  `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`, and the same
+  test fails on any `noqa` directive naming PGH004, which would switch that off; a `noqa`
+  with other rule codes still silences those rules, left to the edit gate on `**/*.py`.
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq

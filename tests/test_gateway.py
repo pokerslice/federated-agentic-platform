@@ -1849,7 +1849,10 @@ def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
     """name -> (version, hashes). Every requirement must be an exact pin with hashes.
 
     The file must be plain ASCII with no BOM and no coding declaration, so pip and this
-    parser decode the same bytes to the same text (WI#37)."""
+    parser decode the same bytes to the same text, and its lines must join and lose their
+    comments the same way under pip's rules as under this parser's (WI#37). These checks
+    apply to every lockfile read here: requirements-lock.txt, poc/agent/requirements.txt
+    and requirements-lint.txt."""
     data = path.read_bytes()
     assert not data.startswith(_BOMS), f"{path.name}: starts with a byte-order mark"
     assert data.isascii(), f"{path.name}: holds a non-ASCII byte"
@@ -1857,8 +1860,22 @@ def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
         f"{path.name}: a coding declaration in the first two lines")
     pins: dict[str, tuple[str, set[str]]] = {}
     current: str | None = None
+    # pip (req_file.py join_lines, then ignore_comments) joins a line ending in a backslash
+    # to the next one, then strips a comment only from a '#' at line start or after
+    # whitespace. So the only join accepted here is a pin or hash line, ending in a space
+    # and one backslash and holding no '#', onto a hash line; every hash line must be such
+    # a join; and the first '#' on any line must start a comment as pip reads it.
+    continued = False
     for raw in data.decode("ascii").splitlines():
-        line = raw.split("#", 1)[0].strip() if not raw.lstrip().startswith("--hash") else raw.strip()
+        is_hash = raw.lstrip().startswith("--hash")
+        assert is_hash == continued, (
+            f"{path.name}: a hash line must follow, and only a hash line may follow, a line ending in ' \\': {raw!r}")
+        first = raw.find("#")
+        assert first <= 0 or raw[first - 1].isspace(), f"{path.name}: a '#' pip does not read as a comment: {raw!r}"
+        continued = raw.endswith("\\")
+        assert not continued or (raw.endswith(" \\") and not raw.endswith("\\\\") and "#" not in raw), (
+            f"{path.name}: a line ending in a backslash must end in ' \\' and hold no '#': {raw!r}")
+        line = raw.split("#", 1)[0].strip() if not is_hash else raw.strip()
         if not line:
             continue
         if line.startswith("--hash"):
@@ -1872,6 +1889,7 @@ def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
         current = _canonical(match.group(1))
         assert current not in pins, f"{path.name}: {current} pinned twice"
         pins[current] = (match.group(2), set())
+    assert not continued, f"{path.name}: the last line ends in a backslash"
     assert all(hashes for _, hashes in pins.values()), f"{path.name}: a pin without hashes"
     return pins
 
@@ -1901,7 +1919,9 @@ LINT_LOCKFILE = REPO_ROOT / "requirements-lint.txt"
 
 def test_the_lint_lockfile_pins_with_hashes_only():
     # _read_lock fails on a file pip would decode differently (a BOM, a non-ASCII byte, a
-    # coding declaration), on any line that is not an exact pin or a sha256 hash (an
+    # coding declaration) or would join and strip of comments differently (a backslash
+    # continuation onto anything but a hash line, a comment on a continued line, a '#'
+    # pip keeps), on any line that is not an exact pin or a sha256 hash (an
     # --index-url, a -e, a bare name) and on a pin without hashes. Installed with
     # --require-hashes, pip then takes nothing but these pins, each only from a file
     # whose sha256 is listed here (WI#37).
@@ -1915,13 +1935,30 @@ def test_the_lint_lockfile_pins_with_hashes_only():
     (b"# -*- coding: latin-1 -*-\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "coding declaration"),
     (b"# lock\n# vim: set fileencoding=ascii :\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n",
      "coding declaration"),
+    # pip joins the commented line to the hash line, then the comment swallows the hash
+    (b"ruff==1.0 # c \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "hold no '#'"),
+    # pip keeps a '#' with no whitespace before it: it reads 'ruff==1.0#c' as the pin
+    (b"ruff==1.0#c \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "does not read as a comment"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"#c\n", "does not read as a comment"),
+    # a comment or a blank line ends pip's join, so the hash after it belongs to no pin
+    (b"ruff==1.0 \\\n# c\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    (b"ruff==1.0 \\\n\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    # no continuation (no backslash, or a space after it): pip does not join at all
+    (b"ruff==1.0\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    (b"ruff==1.0 \\ \n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    # no space before the backslash: pip glues the two hashes into one token
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\\\n--hash=sha256:" + b"1" * 64 + b"\n", "hold no '#'"),
+    # pip never joins a comment line, even one ending in a backslash
+    (b"# c \\\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "hold no '#'"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b" \\\n", "last line ends in a backslash"),
 ])
-def test_read_lock_refuses_a_file_pip_could_decode_differently(tmp_path, content, message):
+def test_read_lock_refuses_a_file_pip_could_read_differently(tmp_path, content, message):
     path = tmp_path / "requirements-x.txt"
     path.write_bytes(content)
     with pytest.raises(AssertionError, match=message):
         _read_lock(path)
-    # The same pin, plain ASCII, parses: the refusal is the encoding, nothing else.
+    # The same pin, plain ASCII and joined as pip joins it, parses: the refusal is the case
+    # above, nothing else.
     path.write_bytes(b"# lock\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n")
     assert _read_lock(path) == {"ruff": ("1.0", {"0" * 64})}
 
@@ -1941,6 +1978,9 @@ def test_the_lint_group_and_the_lint_lockfile_pin_the_same_set():
     assert group == {name: version for name, (version, _) in lint.items()}, (
         "pyproject.toml's lint group and requirements-lint.txt disagree: move both together")
     # The lint pins stay out of the host lock, which covers `dependencies` and `test` only.
+    # Not implied by the host-lock closure test above: that one passes when ruff is also
+    # declared in `dependencies` (and the image lock) or in the `test` group, and a second
+    # ruff pin there is what this refuses.
     assert not set(group) & set(_read_lock(LOCKFILE)), "a lint pin is also in requirements-lock.txt"
 
 
