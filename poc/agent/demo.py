@@ -798,6 +798,7 @@ TABLE_ROWS = {
 }
 
 
+# DEFERRED: WI#51 (strict row grammar is brittle to kernel format changes)
 def split_tables(out: str, nonce: str) -> dict[str, str]:
     """The output of ``_READ_TABLES`` -> {table: text}; ``ValueError`` on a line the script or kernel would not print.
 
@@ -1500,6 +1501,8 @@ class GatewayContainer:
         except ValueError as exc:
             raise DemoError(f"gateway {self.name}: {exc}") from exc
 
+    # DEFERRED: WI#51 (same-uid ptrace residual: listing-snapshot evasion, Yama probe or non-dumpable binaries;
+    # kill exec exit status; retire on unexpected sockets; per-round exec count)
     def kill_all(self, timeout_s: float = GATEWAY_KILL_TIMEOUT_S) -> None:
         """SIGKILL everything but PID 1 until nothing else is alive; fail at the deadline.
 
