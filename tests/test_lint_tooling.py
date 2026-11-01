@@ -29,9 +29,10 @@ LINT_PROTECTED = {
     # beats pyproject.toml in the same directory, so these protect at any depth
     "**/ruff.toml",
     "**/.ruff.toml",
-    # a root .ignore naming a file, or '*.py', hid files from ruff before
-    # respect-gitignore = false; kept for the other tools that honour it
+    # a .ignore naming a file, or '*.py', hid files from ruff before
+    # respect-gitignore = false; kept, at any depth, for the other tools that honour it
     ".ignore",
+    "**/.ignore",
     # the hash-pinned lint install, requirements-lint.txt
     "**/requirements*.txt",
 }

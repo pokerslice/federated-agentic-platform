@@ -57,8 +57,9 @@ REQUIRED_PROTECTED = {
     # so a ruff.toml protects at any depth (WI#29)
     "pytest.toml",
     ".pytest.toml",
-    # ruff honours a .ignore file: a root one naming a file, or '*.py', silences the
-    # Lint step (one under poc/ or tests/ is already protected) (WI#29)
+    # a .ignore file naming a file, or '*.py', silenced the Lint step until ruff was set
+    # to respect-gitignore = false (WI#37); ripgrep-based search still honours one, so
+    # it stays protected here and at any depth (tests/test_lint_tooling.py) (WI#29)
     ".ignore",
     "**/ruff.toml",
     "**/.ruff.toml",
@@ -161,6 +162,7 @@ NAME_GLOBS = frozenset({
     "**/HEAD",
     "**/ruff.toml",
     "**/.ruff.toml",
+    "**/.ignore",
     "**/requirements*.txt",
     "**/constraints*.txt",
     "**/uv.lock",
