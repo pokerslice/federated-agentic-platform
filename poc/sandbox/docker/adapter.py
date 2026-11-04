@@ -29,9 +29,11 @@ Lifecycle per task:
    probes missing or incomplete (``killed:probe``) -- the whole container is
    killed and the outcome is ``killed:<limit>``. If the sandbox stops by itself
    (its supervisor was OOM-killed), the engine's ``State.OOMKilled`` makes it
-   ``killed:memory``. Blocked egress observed by the probes is returned in
-   ``RunResult.egress_attempts``; ``RunResult.egress_observed`` says whether the
-   final probe was complete.
+   ``killed:memory``; if it ended with exit code 137 but the flag is not there
+   yet, the state is re-read for up to ``oom_flag_grace_s`` (the engine does not
+   order its exit and OOM events). Blocked egress observed by the probes is
+   returned in ``RunResult.egress_attempts``; ``RunResult.egress_observed`` says
+   whether the final probe was complete.
 3. ``teardown``: ``docker rm --force --volumes``, detach the gateway and remove
    the task network, and wait until both are gone. The container is not started
    with ``--rm``: its record must outlive PID 1 so ``run`` can read how it
@@ -125,6 +127,13 @@ WORKDIR_SIZE_MB = 16
 # The supervisor self-destructs this long after the task's own timeout, so a
 # sandbox never outlives a crashed runner by more than this.
 DEADLINE_GRACE_S = 30
+# A sandbox that stopped by itself with exit code 137 (SIGKILL) may have been
+# taken by the OOM killer. The engine learns of an exit and of an OOM kill from
+# separate events and does not order them, so ``State.OOMKilled`` can show up a
+# moment after the container is seen stopped. The runner re-reads the state for
+# at most this long before it stops looking for the flag (WI#54).
+OOM_FLAG_GRACE_S = 3.0
+EXIT_CODE_SIGKILL = 137
 # Per-stream cap on task output kept on the host. Bytes beyond it are read and
 # discarded (only counted), so a chatty task cannot grow the runner's memory.
 OUTPUT_LIMIT_BYTES = 64 * 1024
@@ -555,6 +564,7 @@ class DockerSubstrate(SandboxSubstrate):
         ready_timeout_s: float = 30.0,
         probe_timeout_s: float = 5.0,
         teardown_timeout_s: float = 30.0,
+        oom_flag_grace_s: float = OOM_FLAG_GRACE_S,
         gateway: GatewayRoute | None = None,
         admission_timeout_s: float = ADMISSION_TIMEOUT_S,
         max_missed_probes: int = MAX_MISSED_PROBES,
@@ -570,6 +580,7 @@ class DockerSubstrate(SandboxSubstrate):
         self.ready_timeout_s = ready_timeout_s
         self.probe_timeout_s = probe_timeout_s
         self.teardown_timeout_s = teardown_timeout_s
+        self.oom_flag_grace_s = oom_flag_grace_s
         self.max_missed_probes = max_missed_probes
         self._reaped = False
         # Per sandbox ref: USR1 signals sent, the newest supervisor probe number
@@ -702,6 +713,8 @@ class DockerSubstrate(SandboxSubstrate):
                         exceeded.add(LIMIT_PROBE)
             self._stop_client(proc)
             state = self._container_state(handle)
+            if final == PROBE_GONE and LIMIT_MEMORY not in exceeded:
+                state = self._await_oom_flag(handle, state)
             if state is not None and state.get("OOMKilled") is True:
                 # The engine saw an OOM kill in the sandbox -- also one that took
                 # the supervisor (PID 1) and with it every later probe.
@@ -1009,6 +1022,24 @@ class DockerSubstrate(SandboxSubstrate):
         except ValueError:
             return None
         return state if isinstance(state, dict) else None
+
+    def _await_oom_flag(self, handle: SandboxHandle, state: dict | None) -> dict | None:
+        """The state of a sandbox that stopped by itself, re-read for up to
+        ``oom_flag_grace_s`` while it ended with SIGKILL's exit code but carries no
+        OOM flag yet. Stops at once on the flag, on any other way of ending, or
+        when the engine cannot tell. Only the engine's own record counts: nothing
+        the task wrote, and no guess from the exit code alone."""
+        give_up = time.monotonic() + self.oom_flag_grace_s
+        while (
+            state is not None
+            and state.get("Running") is not True
+            and state.get("OOMKilled") is not True
+            and state.get("ExitCode") == EXIT_CODE_SIGKILL
+            and time.monotonic() < give_up
+        ):
+            time.sleep(0.05)
+            state = self._container_state(handle)
+        return state
 
     def _wait_ready(self, handle: SandboxHandle) -> None:
         """Wait for the supervisor's ``@@ready``; fail as soon as the container stops."""
