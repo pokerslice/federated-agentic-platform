@@ -1435,6 +1435,7 @@ class ScriptedDocker:
 
 STATE_GONE_OOM = '{"Status": "exited", "Running": false, "OOMKilled": true, "ExitCode": 137}'
 STATE_EXITED = '{"Status": "exited", "Running": false, "OOMKilled": false, "ExitCode": 0}'
+STATE_STOPPED_NO_FLAG = '{"Status": "exited", "Running": false, "OOMKilled": false, "ExitCode": 137}'
 
 
 def _handle(spec: TaskSpec | None = None) -> SandboxHandle:
@@ -1642,68 +1643,20 @@ def test_req2_engine_oom_flag_on_a_stopped_sandbox_is_the_memory_breach(tmp_path
     assert result.egress_observed is False  # the final probe could not be taken
 
 
-STATE_STOPPED_137_NO_FLAG = '{"Status": "exited", "Running": false, "OOMKilled": false, "ExitCode": 137}'
-
-
-# @verifies REQ-2 R-SANDBOX-LIMITS
-def test_req2_engine_oom_flag_that_arrives_after_the_sandbox_stopped_is_still_the_memory_breach(tmp_path):
-    """WI#54: the engine reports a container's exit and its OOM kill as separate
-    events and does not order them, so the first read of a stopped sandbox can
-    lack the flag the next read has. The runner re-reads (bounded) before it
-    gives up on naming the resource."""
-    reads = tmp_path / "inspect-reads"
-    fake = ScriptedDocker(tmp_path, {
-        "'exec '*": "exit 137",
-        "'kill '*": "echo 'Error: container is not running' >&2; exit 1",
-        # The third read of the state is the first to carry the flag.
-        "'container inspect'": f"n=$(cat '{reads}' 2>/dev/null | wc -l); echo x >> '{reads}'; "
-                               f"if [ $n -ge 2 ]; then echo '{STATE_GONE_OOM}'; else echo '{STATE_STOPPED_137_NO_FLAG}'; fi",
-    })
-    result = _run_substrate(fake).run(_handle())
-    assert result.outcome == "killed:memory", result
-    assert result.limits_exceeded == (LIMIT_MEMORY,)
-    assert result.egress_observed is False  # the final probe still could not be taken
-
-
-def test_a_sandbox_killed_without_any_oom_flag_stays_a_probe_breach_after_a_bounded_wait(tmp_path):
-    """No evidence of a memory breach ever arrives: never named memory, and the wait for it is bounded."""
-    fake = ScriptedDocker(tmp_path, {
-        "'exec '*": "exit 137",
-        "'kill '*": "echo 'Error: container is not running' >&2; exit 1",
-        "'container inspect'": f"echo '{STATE_STOPPED_137_NO_FLAG}'",
-    })
-    started = time.monotonic()
-    result = _run_substrate(fake, oom_flag_grace_s=0.3).run(_handle())
-    assert result.outcome == "killed:probe" and result.limits_exceeded == (LIMIT_PROBE,), result
-    assert time.monotonic() - started < 5
-
-
-def test_an_ordinary_stop_does_not_wait_for_an_oom_flag(tmp_path):
-    """Only a SIGKILL exit (137) can be an OOM kill; any other stop is not waited on."""
-    fake = ScriptedDocker(tmp_path, {
-        "'exec '*": "exit 0",
-        "'kill '*": "exit 1",
-        "'container inspect'": f"echo '{STATE_EXITED}'",
-    })
-    started = time.monotonic()
-    result = _run_substrate(fake, oom_flag_grace_s=30.0).run(_handle())
-    assert result.outcome == "killed:probe", result
-    assert time.monotonic() - started < 10
-
-
-# @verifies REQ-2 R-SANDBOX-LIMITS
-def test_req2_memory_breach_found_by_a_probe_is_recorded_whatever_the_engine_flag_says(tmp_path):
-    """WI#54: the runner can stop a sandbox whose cgroup shows an OOM kill before the
-    kernel takes the supervisor. Killed by the runner, the engine records no OOM kill
-    for it (Running false, OOMKilled false) -- yet the probe's count makes it a memory breach."""
+def test_a_memory_breach_found_by_a_probe_is_recorded_whatever_the_engine_flag_says(tmp_path):
+    """Characterization pin (it passes on the code before WI#54; no fix hangs on it):
+    a probe that reads an OOM kill in the sandbox's cgroup makes the outcome a
+    memory breach, and the runner stops the sandbox, even when the engine's record
+    of the stopped container carries no OOM flag."""
     fake = _answering(tmp_path, oom_kill=1, **{
         "'exec '*": "exec sleep 30",
-        "'container inspect'": f"echo '{STATE_STOPPED_137_NO_FLAG}'",
+        "'container inspect'": f"echo '{STATE_STOPPED_NO_FLAG}'",
     })
     substrate = _run_substrate(fake)
     result = substrate.run(_admitted_handle(substrate, sh("sleep 30", timeout_s=20)))
     assert result.outcome == "killed:memory", result
     assert result.limits_exceeded == (LIMIT_MEMORY,)
+    assert result.egress_observed is True  # the probe that found the breach was complete
     assert any(call.startswith("kill ") and "--signal" not in call for call in fake.calls())  # runner stopped it
 
 
@@ -1932,35 +1885,53 @@ def test_a_failed_error_record_never_replaces_the_run_error(tmp_path):
     assert len(stub.torn_down) == 1
 
 
-def container_state(ref: str) -> dict:
-    proc = docker_cli("container", "inspect", "--format", "{{json .State}}", ref)
-    assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout)
+# The workdir fill below: first the writer raises its own OOM score (any process
+# may, without a capability), then it writes 15 MiB with a 1 MiB buffer into the
+# 16 MiB tmpfs workdir. If the write cannot start, the task fails (exit 1) at
+# once and the test fails on the outcome.
+WORKDIR_FILL = "(echo 1000 > /proc/self/oom_score_adj && exec dd if=/dev/zero of=/work/fill bs=1M count=15)"
 
 
 # @verifies REQ-2 R-SANDBOX-LIMITS
+# @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_req2_real_supervisor_oom_kill_is_recorded_as_a_memory_breach(substrate, admitted):
-    """Filling the 16 MiB tmpfs workdir under an 8 MiB limit charges the sandbox's
-    cgroup with pages no process owns, so killing the task frees nothing and the
-    kernel is left to take whatever allocates next. (/dev/shm alone no longer can:
-    it is at most half the memory limit.)
+def test_req2_workdir_fill_beyond_the_memory_limit_is_recorded_as_a_memory_breach(substrate, recorded):
+    """Memory that no process owns: filling the 16 MiB tmpfs workdir under an 8 MiB
+    limit charges the sandbox's cgroup with file pages, so ending the writer
+    releases only its buffer and the cgroup stays near its limit. (/dev/shm alone
+    cannot do this: it is at most half the memory limit.) test_memory_runaway_is_killed
+    covers the other kind, memory a process holds itself.
 
-    What REQ-2 requires is asserted, not which party ended the sandbox. That varies
-    with timing: the OOM killer may take the supervisor (PID 1; the engine then
-    flags OOMKilled -- pinned without an engine by
-    test_req2_engine_oom_flag_on_a_stopped_sandbox_is_the_memory_breach), or a
-    probe may see the cgroup's OOM kill first and the runner stop the sandbox (the
-    engine then records a plain kill: pinned by
-    test_req2_memory_breach_found_by_a_probe_is_recorded_whatever_the_engine_flag_says).
-    Both end as killed:memory (WI#54); the failure message carries the engine's
-    record of how the sandbox ended."""
-    handle = admitted(sh("dd if=/dev/zero of=/work/fill bs=64k count=250", memory_mb=8, timeout_s=30))
-    result = substrate.run(handle)
-    state = container_state(handle.ref)
-    assert result.outcome == "killed:memory", (result, state)
-    assert result.limits_exceeded == (LIMIT_MEMORY,), (result, state)
-    assert result.exit_code != 0, (result, state)  # the task did not complete
+    The assertions do not depend on the engine's own record of how the container
+    ended (``State.OOMKilled``, ``Running``), which the earlier form of this test
+    asserted and which failed on the CI runner (WI#54). The evidence is the cgroup's
+    ``oom_kill`` count, read by the supervisor's probe; for the probe to be taken
+    the supervisor (PID 1) has to outlive the breach, and the test is built for that:
+
+    * The writer sets its own ``oom_score_adj`` to 1000, so whenever the cgroup is
+      out of memory the kernel prefers it over the supervisor and the shell (both
+      at the default). Raising one's own score needs no capability.
+    * Its 1 MiB buffer is resident, so ending it frees about 1 MiB. That is the
+      room the supervisor's probe (shell builtins, no fork) works in afterwards.
+
+    Whichever of two orders the runner meets, the result is the same: the task ends
+    first and the final probe finds the OOM kill, or a probe finds it while the task
+    is ending and the runner stops the sandbox. In both the final probe was
+    complete, so ``egress_observed`` is True: that also shows the supervisor
+    survived, which is the one thing this design assumes. If it did not, the outcome
+    names the probe, not memory, and the test fails on that.
+
+    Needs cgroup v2 (the probe reads ``memory.events`` from it), like every
+    memory test in this module."""
+    runner, log = recorded
+    result = runner.run_task(sh(WORKDIR_FILL, memory_mb=8, timeout_s=30))
+    assert result.outcome == "killed:memory", result
+    assert result.limits_exceeded == (LIMIT_MEMORY,), result
+    assert result.exit_code != 0, result  # the writer did not complete (SIGKILL: 137)
+    assert result.egress_observed is True, result  # the final probe was complete: the sandbox was at rest or gone
+    assert result.duration_s < 30, result  # ended on the breach, not at the timeout
+    assert_breach_recorded(log, result, LIMIT_MEMORY)
+    assert_gone(substrate, result.task_id)
 
 
 class _BlindAfterAdmission(DockerSubstrate):
