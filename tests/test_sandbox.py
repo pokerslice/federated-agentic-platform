@@ -1903,30 +1903,45 @@ WORKDIR_FILL_AT_DEFAULT_PRIORITY = "dd if=/dev/zero of=/work/fill bs=64k count=2
 
 
 class _Witness(DockerSubstrate):
-    """A substrate that notes how each run ended, read just before teardown forgets it:
-    whether the runner itself stopped the sandbox, whether the container was still
-    running when the run returned, and the largest ``oom_kill`` count any probe
-    read (the accumulated probe view; only kernel counters, never task output)."""
+    """A substrate that notes how each run ended, read as soon as ``run`` returns
+    (before anything else can change the container): whether the container was
+    still running, and the largest ``oom_kill`` count any probe read (the
+    accumulated probe view; only kernel counters, never task output). It also
+    notes every kill the runner issued, and whether the container was running at
+    that moment: a kill that finds the container stopped already stopped nothing."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.runner_stopped: set[str] = set()
+        # The module's shared substrate has swept stale resources already; a
+        # fresh sweep per test would only add engine round trips.
+        self._reaped = True
+        self.kills: dict[str, bool] = {}  # task id -> the container was running when the runner killed it
         self.ended: dict[str, dict] = {}
 
     def _kill(self, handle):
-        self.runner_stopped.add(handle.task_id)
+        state = self._container_state(handle)
+        self.kills[handle.task_id] = bool(state and state.get("Running") is True)
         super()._kill(handle)
 
-    def teardown(self, handle):
-        if handle.task_id not in self.ended:
-            proc = docker_cli("container", "inspect", "--format", "{{json .State}}", handle.ref)
-            running = json.loads(proc.stdout)["Running"] if proc.returncode == 0 else None
-            view = self._egress_latest.get(handle.ref) or {}
-            self.ended[handle.task_id] = {
-                "running": running,
-                "probe_oom_kill": view.get("memory.events", {}).get("oom_kill", 0),
-            }
-        super().teardown(handle)
+    def run(self, handle):
+        result = super().run(handle)
+        state = self._container_state(handle)
+        view = self._egress_latest.get(handle.ref) or {}
+        self.ended[handle.task_id] = {
+            "running": state.get("Running") if state else None,
+            "probe_oom_kill": view.get("memory.events", {}).get("oom_kill", 0),
+        }
+        return result
+
+    def runner_stopped(self, task_id: str) -> bool:
+        """The runner stopped a container that was running."""
+        return self.kills.get(task_id) is True
+
+    def stopped_by_itself(self, task_id: str) -> bool:
+        """The container was not running when the run returned and the runner never
+        issued a kill (one that found it already stopped counts as neither: the
+        runner's last probe had still seen it alive)."""
+        return self.ended[task_id]["running"] is False and task_id not in self.kills
 
 
 @pytest.fixture
@@ -1941,7 +1956,7 @@ def witnessed(substrate: DockerSubstrate, tmp_path: Path):
 # @verifies REQ-2 R-SANDBOX-LIMITS
 # @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_req2_workdir_fill_beyond_the_memory_limit_is_recorded_as_a_memory_breach(substrate, witnessed):
+def test_req2_workdir_fill_beyond_the_memory_limit_is_recorded_as_a_memory_breach(witnessed):
     """Memory that no process owns: filling the 16 MiB tmpfs workdir under an 8 MiB
     limit charges the sandbox's cgroup with file pages, so ending the writer
     releases only its buffer and the cgroup stays near its limit. (/dev/shm alone
@@ -1973,6 +1988,7 @@ def test_req2_workdir_fill_beyond_the_memory_limit_is_recorded_as_a_memory_breac
     Needs cgroup v2 (the probe reads ``memory.events`` from it), like every
     memory test in this module."""
     witness, runner, log = witnessed
+    # DEFERRED: AB#58
     result = runner.run_task(sh(WORKDIR_FILL, memory_mb=8, timeout_s=30))
     assert FILL_PRECONDITION_MESSAGE not in result.stderr, f"test setup, not the sandbox: {result}"
     assert result.outcome == "killed:memory", result
@@ -1989,7 +2005,9 @@ def test_req2_workdir_fill_beyond_the_memory_limit_is_recorded_as_a_memory_breac
 # @verifies REQ-2 R-SANDBOX-LIMITS
 # @verifies REQ-5 R-EVIDENCE-CHAIN
 @pytest.mark.docker
-def test_req2_workdir_fill_at_default_priority_is_never_a_completion_and_unobserved_egress_is_recorded(witnessed):
+def test_req2_workdir_fill_at_default_priority_is_never_a_completion_and_unobserved_egress_is_recorded(
+    witnessed, record_property
+):
     """The same kind of runaway without the help of the test above: the writer keeps
     the default OOM score and a small buffer, so the OOM killer may take the
     supervisor (PID 1) and with it the sandbox. Which party ends it, and whether
@@ -2000,29 +2018,78 @@ def test_req2_workdir_fill_at_default_priority_is_never_a_completion_and_unobser
       (memory if a probe or the engine saw the OOM kill, probe if neither did and
       the runner lost its view of the sandbox);
     * the termination is the recorded outcome of the task;
-    * if the sandbox stopped by itself (the container is not running and the
-      runner did not stop it), nothing could answer the final probe, so
-      ``egress_observed`` is False and the outcome record says so; and whenever
+    * if the sandbox stopped by itself (the container was not running when the run
+      returned and the runner issued no kill), nothing could answer the final probe,
+      so ``egress_observed`` is False and the outcome record says so; and whenever
       ``egress_observed`` is False the record says so.
 
-    Which of the two outcomes the attribution should give for a lost flag is
-    AB#57 and is deliberately not pinned here."""
+    The stopped-by-itself clause runs only when the workload really takes the
+    supervisor; the path taken is recorded as test properties (``stopped_by_itself``,
+    ``runner_stopped``) so a run shows which one ran, and the test below forces
+    that path every time. Which of the two outcomes the attribution should give
+    for a lost flag is AB#57 and is deliberately not pinned here."""
     witness, runner, log = witnessed
     result = runner.run_task(sh(WORKDIR_FILL_AT_DEFAULT_PRIORITY, memory_mb=8, timeout_s=30))
     assert result.killed and not result.succeeded, result
     assert result.limits_exceeded and set(result.limits_exceeded) <= {LIMIT_MEMORY, LIMIT_PROBE}, result
     assert result.outcome == f"killed:{result.limits_exceeded[0]}", result
+    # DEFERRED: AB#58
     assert result.exit_code != 0, result
     assert result.duration_s < 20, result  # ended on the breach, not at the timeout
     ended = witness.ended[result.task_id]
-    assert ended["running"] is not None, "the container's state could not be read before teardown"
-    stopped_by_itself = ended["running"] is False and result.task_id not in witness.runner_stopped
+    assert ended["running"] is not None, "the container's state could not be read after the run"
+    stopped_by_itself = witness.stopped_by_itself(result.task_id)
+    record_property("stopped_by_itself", stopped_by_itself)
+    record_property("runner_stopped", witness.runner_stopped(result.task_id))
     assert_breach_recorded(log, result, result.limits_exceeded[0])
     detail = read_chain(log, result.task_id)[-1].detail
     assert detail.get(EGRESS_NOT_OBSERVED, False) is (not result.egress_observed), (detail, result)
     if stopped_by_itself:
         assert result.egress_observed is False, result
         assert detail[EGRESS_NOT_OBSERVED] is True and detail[LAST_PROBE_SEQ] == result.last_probe_seq, detail
+    assert_gone(witness, result.task_id)
+
+
+class _StoppedFromOutside(_Witness):
+    """The sandbox is stopped from outside, with the task asleep inside it: at the
+    runner's first poll, the test itself kills the container (``docker kill``, the
+    engine's own record then says killed, not OOM-killed) before the poll's probe."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stopped = False
+
+    def _check(self, handle):
+        if not self._stopped:  # the first poll only: the task is running and asleep
+            self._stopped = True
+            assert docker_cli("kill", handle.ref).returncode == 0
+        return super()._check(handle)
+
+
+# The task is stopped by the test, not by exceeding a limit, so this demonstrates the
+# evidence requirement only: a sandbox that stops by itself is recorded, and its
+# unobserved egress is marked. (REQ-2's own clauses are the tests above.)
+# @verifies REQ-5 R-EVIDENCE-CHAIN
+@pytest.mark.docker
+def test_a_sandbox_stopped_from_outside_mid_run_is_never_a_completion_and_its_unobserved_egress_is_recorded(
+    substrate, tmp_path
+):
+    """The deterministic form of the stopped-by-itself branch of the test above."""
+    witness = _StoppedFromOutside(image=TEST_IMAGE)
+    log = tmp_path / "evidence.jsonl"
+    runner = SandboxRunner(witness, EvidenceWriter(log), actor=ACTOR, agent=AGENT)
+    result = runner.run_task(sh("echo started; sleep 60; echo never", timeout_s=30))
+    assert witness.stopped_by_itself(result.task_id), (witness.kills, witness.ended)  # the runner never killed it
+    assert result.killed and not result.succeeded, result
+    assert result.outcome == f"killed:{LIMIT_PROBE}", result  # no OOM flag: the runner lost its view
+    assert result.limits_exceeded == (LIMIT_PROBE,), result
+    assert "never" not in result.stdout
+    assert result.duration_s < 20, result
+    assert result.egress_observed is False, result
+    assert result.last_probe_seq is not None, result  # the admission baseline was complete
+    assert_breach_recorded(log, result, LIMIT_PROBE)
+    detail = read_chain(log, result.task_id)[-1].detail
+    assert detail[EGRESS_NOT_OBSERVED] is True and detail[LAST_PROBE_SEQ] == result.last_probe_seq, detail
     assert_gone(witness, result.task_id)
 
 

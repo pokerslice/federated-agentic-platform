@@ -292,11 +292,13 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   no probe can answer. After every run the runner reads the engine's
   `State.OOMKilled`; if it is true, the outcome is `killed:memory`. That attribution
   is tested against a fake engine that reports the flag. The real-engine test of a
-  supervisor OOM kill asserts only what holds whether or not the engine reports the
-  flag: the task is never a plain completion, the outcome is `killed:memory` or
-  `killed:probe`, and a sandbox that stopped by itself has `egress_observed` false
-  and its outcome record marked `egress_not_observed`. By the code, an engine that
-  does not report the flag gives `killed:probe` there, not `killed:memory`; whether
+  supervisor OOM kill runs a workload that can take the supervisor, and asserts what
+  holds whichever way it ends: the task is never a plain completion, the outcome is
+  `killed:memory` or `killed:probe`, and, whenever the sandbox stopped by itself,
+  `egress_observed` is false and its outcome record is marked `egress_not_observed`.
+  A companion test stops the sandbox from outside mid-run, so that path runs every
+  time. By the code, an engine that does not report the flag gives `killed:probe`
+  there only if no probe had read the OOM kill (otherwise `killed:memory`); whether
   that should be attributed to memory is open (AB#57). A sandbox that stops by
   itself without an OOM kill is never a plain completion: it is `killed:probe` (the
   runner lost its view of it), plus `time` if the wall clock had run out by then.
