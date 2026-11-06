@@ -287,13 +287,21 @@ the 2-process supervisor) · `timeout_s` (wall clock) · optional `cpu_seconds`
   a CLI that times out after delivering one can only make later answers miss, never
   let a late answer pass for a fresh one.
 - A sandbox that stops by itself is recognised. If the supervisor (PID 1) is
-  OOM-killed (for example by pages the task wrote to `/dev/shm`, which no process
-  owns and killing the task does not free), the container stops and no probe can
-  answer. After every run the runner reads the engine's `State.OOMKilled`; if it is
-  true, the outcome is `killed:memory` (tested with a real supervisor OOM kill). A
-  sandbox that stops by itself without an OOM kill is never a plain completion: it is
-  `killed:probe` (the runner lost its view of it), plus `time` if the wall clock had
-  run out by then.
+  OOM-killed (for example by the file pages the task wrote to the 16 MiB workdir,
+  which no process owns and killing the task does not free), the container stops and
+  no probe can answer. After every run the runner reads the engine's
+  `State.OOMKilled`; if it is true, the outcome is `killed:memory`. That attribution
+  is tested against a fake engine that reports the flag. The real-engine test of a
+  supervisor OOM kill runs a workload that can take the supervisor, and asserts what
+  holds whichever way it ends: the task is never a plain completion, the outcome is
+  `killed:memory` or `killed:probe`, and, whenever the sandbox stopped by itself,
+  `egress_observed` is false and its outcome record is marked `egress_not_observed`.
+  A companion test stops the sandbox from outside mid-run, so that path runs every
+  time. By the code, an engine that does not report the flag gives `killed:probe`
+  there only if no probe had read the OOM kill (otherwise `killed:memory`); whether
+  that should be attributed to memory is open (AB#57). A sandbox that stops by
+  itself without an OOM kill is never a plain completion: it is `killed:probe` (the
+  runner lost its view of it), plus `time` if the wall clock had run out by then.
 - Window: the probe that detects a breach is taken just before the kill. Egress the
   task attempts between that probe and the kill (one `docker kill` round trip) is not
   observed.
