@@ -7,7 +7,7 @@
 //
 // WI#16: the VNet's DNS resolver policy blocks every name outside its allowlist
 // (dnsPolicy.bicep), and this module adds the one entry that depends on the gateway
-// environment: its default domain, as an exact subtree (domain list `dnsdl-lf-gateway`,
+// environment: its default domain, as an exact subtree (domain list `dnsdl-fap-gateway`,
 // rule `allow-gateway`, priority 110, on the existing policy). It is safe for the same
 // reason as privatelink.azurecr.io: the VNet-linked private zone above answers for the
 // whole subtree, so no query under it is resolved on the internet.
@@ -63,7 +63,7 @@ resource dnsPolicy 'Microsoft.Network/dnsResolverPolicies@2025-05-01' existing =
 }
 
 resource gatewayDomainList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
-  name: 'dnsdl-lf-gateway'
+  name: 'dnsdl-fap-gateway'
   location: location
   tags: tags
   properties: {

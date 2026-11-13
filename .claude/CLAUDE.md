@@ -1,4 +1,4 @@
-# Project: LF Federated Agentic AI — PoC
+# Project: Federated Agentic Platform — PoC
 
 PoC for the *Federated Agentic AI Platform Security Architecture Document* (SAD v0.1,
 kept as `docs/security-architecture.md`). First slice: **sandboxed agent execution +
@@ -44,7 +44,7 @@ subject to residuals (a) and (b) below.**
   - a session that would pass but reports fewer outcomes than it collected;
   - any `conftest.py` other than `tests/conftest.py` being registered;
   - on a whole run, a `test_*.py` under `tests/` that contributed no collected item.
-- In CI mode (`LF_POC_APPLY_CI_SKIPS=1`), `tests/conftest.py` refuses to run unless the
+- In CI mode (`FAP_POC_APPLY_CI_SKIPS=1`), `tests/conftest.py` refuses to run unless the
   invocation matches the workflow's Test step. That means the exact arguments `-q -rs` from
   the repo root, `pyproject.toml` as the ini file, no `-o` beyond what the pinned `addopts`
   sets, and no collect-only. `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` must be empty, only the

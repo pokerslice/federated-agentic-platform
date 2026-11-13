@@ -1,12 +1,12 @@
 // VNet + six subnets (R-EGRESS-GATEWAY, SAD §6; WI#24, firewall subnets and routes WI#16,
 // push host WI#27):
 //
-//   snet-aca-infra                 the gateway's ACA environment          nsg-lf-aca-infra          rt-lf-aca-infra
-//   snet-private-endpoints         the two registries' private endpoints  nsg-lf-private-endpoints  -
-//   snet-aca-sandbox               the sandbox jobs' ACA environment      nsg-lf-aca-sandbox        rt-lf-aca-sandbox
-//   AzureFirewallSubnet            the firewall's data plane              -                         -
-//   AzureFirewallManagementSubnet  the firewall's management (Basic SKU)  -                         -
-//   snet-build                     the push host VM (WI#27)               nsg-lf-build              rt-lf-build
+//   snet-aca-infra                 the gateway's ACA environment          nsg-fap-aca-infra          rt-fap-aca-infra
+//   snet-private-endpoints         the two registries' private endpoints  nsg-fap-private-endpoints  -
+//   snet-aca-sandbox               the sandbox jobs' ACA environment      nsg-fap-aca-sandbox        rt-fap-aca-sandbox
+//   AzureFirewallSubnet            the firewall's data plane              -                          -
+//   AzureFirewallManagementSubnet  the firewall's management (Basic SKU)  -                          -
+//   snet-build                     the push host VM (WI#27)               nsg-fap-build              rt-fap-build
 //
 // One NSG per non-firewall subnet: every rule is written against subnet prefixes or /32s,
 // and no subnet may inherit another's allowances. DenyAllOutbound / DenyAllInbound @4096
@@ -49,7 +49,7 @@
 // NSG, a reviewed follow-up to WI#16's baseline probe observation (docs/poc-design.md,
 // residual risks). The wireserver (168.63.129.16:80/32526) stays reachable either way.
 // KMS (AzurePlatformLKM, TCP 1688): Microsoft's NSG overview says the platform's KMS rule is
-// disabled under a 0.0.0.0/0 default route (rt-lf-aca-sandbox sets one); then no NSG rule here
+// disabled under a 0.0.0.0/0 default route (rt-fap-aca-sandbox sets one); then no NSG rule here
 // allows it and the firewall has no rule for it. Unproven on ACA nodes until the first deploy.
 //
 // Gateway NSG. Unchanged egress: intra-subnet, the gateway registry's private endpoint,

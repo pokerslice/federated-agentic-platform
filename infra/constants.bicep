@@ -12,12 +12,12 @@ var globalLocation = 'global'
 
 @export()
 @description('The one resource group that holds every PoC resource.')
-var resourceGroupName = 'rg-lf-agent-poc'
+var resourceGroupName = 'rg-fap-agent-poc'
 
 @export()
 @description('Tags applied to every PoC resource.')
 var tags = {
-  project: 'lf-federated-agentic-ai-poc'
+  project: 'federated-agentic-platform-poc'
   workItem: 'WI-12'
   managedBy: 'bicep'
 }

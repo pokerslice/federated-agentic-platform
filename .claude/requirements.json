@@ -1,6 +1,6 @@
 {
   "//": "Requirement ids this PoC commits to verify (board REQ-N <-> design-doc R-* name). Tests name them with '# @verifies REQ-N R-NAME' directly above the test function. Checked by verify-requirement-adoption.sh (REQ-636).",
-  "component": "lf-federated-agentic-ai-poc",
+  "component": "federated-agentic-platform-poc",
   "test_roots": ["tests"],
   "requirements": [
     { "id": "REQ-1", "title": "R-SANDBOX-EPHEMERAL" },

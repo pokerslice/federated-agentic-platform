@@ -1,6 +1,6 @@
 #cloud-config
 # Push host first-boot configuration (WI#27, fix rounds 1 and 2). infra/modules/pushHost.bicep
-# passes this file to vm-lf-push as customData (loadFileAsBase64), and the tree contract in
+# passes this file to vm-fap-push as customData (loadFileAsBase64), and the tree contract in
 # tests/test_infra.py pins its exact bytes (sha256) and its load-bearing lines.
 #
 # customData is NOT secret: anyone who can read the VM model can read it. Never put a key,
@@ -34,7 +34,7 @@
 # runbook's gate fails. The host itself still reaches the metadata service: the push step
 # (docs/poc-design.md, push runbook) fetches the token on the host, outside any container.
 write_files:
-  - path: /usr/local/share/lf-push/daemon.json
+  - path: /usr/local/share/fap-push/daemon.json
     permissions: "0644"
     content: |
       {
@@ -46,7 +46,7 @@ write_files:
           }
         }
       }
-  - path: /usr/local/sbin/lf-docker-user-rules
+  - path: /usr/local/sbin/fap-docker-user-rules
     permissions: "0755"
     content: |
       #!/bin/sh
@@ -58,16 +58,16 @@ write_files:
       add -d 169.254.169.254/32 -j DROP
       add -d 168.63.129.16/32 -p tcp --dport 80 -j DROP
       add -d 168.63.129.16/32 -p tcp --dport 32526 -j DROP
-  - path: /etc/systemd/system/docker.service.d/10-lf-metadata-block.conf
+  - path: /etc/systemd/system/docker.service.d/10-fap-metadata-block.conf
     permissions: "0644"
     content: |
       [Service]
-      ExecStartPost=/usr/local/sbin/lf-docker-user-rules
+      ExecStartPost=/usr/local/sbin/fap-docker-user-rules
 runcmd:
   - set -eu
   - [tdnf, -y, update]
   - [tdnf, -y, install, moby-engine, moby-cli, moby-buildx, jq]
-  - [install, -D, -m, "0644", /usr/local/share/lf-push/daemon.json, /etc/docker/daemon.json]
+  - [install, -D, -m, "0644", /usr/local/share/fap-push/daemon.json, /etc/docker/daemon.json]
   - [systemctl, daemon-reload]
   - [systemctl, enable, docker.service]
   - [systemctl, restart, docker.service]

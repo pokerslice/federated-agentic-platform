@@ -1,6 +1,6 @@
 {
   "catalogue_version": "1.0.0",
-  "description": "Approved MCP catalogue for the LF Federated Agentic AI PoC. This file is the allowlist: the gateway proxies only the servers and tools registered here and serves tool metadata from here, never from the servers themselves (SAD section 7). Changes are tracked work and need security review.",
+  "description": "Approved MCP catalogue for the Federated Agentic Platform PoC. This file is the allowlist: the gateway proxies only the servers and tools registered here and serves tool metadata from here, never from the servers themselves (SAD section 7). Changes are tracked work and need security review.",
   "servers": [
     {
       "id": "demo-echo",

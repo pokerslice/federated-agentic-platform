@@ -4,7 +4,7 @@
 // (flowLogs.bicep). Region and RG names come from constants.bicep only.
 //
 // The operator deploys it with infra/deploy.sh and tears it down with
-// `az group delete -n rg-lf-agent-poc` plus the flow log (see deploy.sh).
+// `az group delete -n rg-fap-agent-poc` plus the flow log (see deploy.sh).
 //
 // No credential appears anywhere: no secure params, no keys or connection strings in outputs
 // or env wiring; identities are user-assigned managed identities. The one key-shaped value
@@ -36,7 +36,7 @@ param firewallManagementSubnetPrefix string = '10.40.3.64/26'
 @description('Push host subnet (WI#27): the build VM\'s NIC only. A /28 (11 usable addresses after the five Azure reserves).')
 param buildSubnetPrefix string = '10.40.4.0/28'
 
-@description('The push host admin user\'s SSH public key (WI#27), OpenSSH one-line form. No default and not a secret: the VM accepts key login only and no inbound rule reaches it, so the key is only Azure\'s required Linux credential. infra/deploy.sh passes LF_POC_PUSH_HOST_SSH_PUBLIC_KEY.')
+@description('The push host admin user\'s SSH public key (WI#27), OpenSSH one-line form. No default and not a secret: the VM accepts key login only and no inbound rule reaches it, so the key is only Azure\'s required Linux credential. infra/deploy.sh passes FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY.')
 param pushHostSshPublicKey string
 
 @description('Second deployment pass (WI#24): the gateway environment\'s static IP, from the first pass\'s containerAppsEnvironmentStaticIp output; must lie inside infraSubnetPrefix (the deployment fails otherwise). Empty until then: sandbox-to-gateway rules target the whole gateway subnet.')
@@ -88,10 +88,10 @@ resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
 var suffix = uniqueString(subscription().id, resourceGroupName)
 
 module logs 'modules/logAnalytics.bicep' = {
-  name: 'lf-poc-logs'
+  name: 'fap-poc-logs'
   scope: rg
   params: {
-    name: 'log-lf-agent-poc'
+    name: 'log-fap-agent-poc'
   }
 }
 
@@ -99,44 +99,44 @@ module logs 'modules/logAnalytics.bicep' = {
 // capped workspace. Task code can still fill it with blocked attempts, but each of those is
 // itself recorded until the cap trips.
 module egressLogs 'modules/logAnalytics.bicep' = {
-  name: 'lf-poc-egress-logs'
+  name: 'fap-poc-egress-logs'
   scope: rg
   params: {
-    name: 'log-lf-sandbox-egress'
+    name: 'log-fap-sandbox-egress'
   }
 }
 
 // The sandbox environment's console and system logs (WI#16 fix round): task code controls its
 // stdout, so it gets a third capped workspace and cannot exhaust the evidence workspace's cap.
 module sandboxLogs 'modules/logAnalytics.bicep' = {
-  name: 'lf-poc-sandbox-logs'
+  name: 'fap-poc-sandbox-logs'
   scope: rg
   params: {
-    name: 'log-lf-sandbox-console'
+    name: 'log-fap-sandbox-console'
   }
 }
 
 module network 'modules/network.bicep' = {
-  name: 'lf-poc-network'
+  name: 'fap-poc-network'
   scope: rg
   params: {
-    vnetName: 'vnet-lf-agent-poc'
+    vnetName: 'vnet-fap-agent-poc'
     vnetAddressPrefix: vnetAddressPrefix
     subnetName: 'snet-aca-infra'
     infraSubnetPrefix: infraSubnetPrefix
-    nsgName: 'nsg-lf-aca-infra'
+    nsgName: 'nsg-fap-aca-infra'
     privateEndpointSubnetName: 'snet-private-endpoints'
     privateEndpointSubnetPrefix: privateEndpointSubnetPrefix
-    privateEndpointNsgName: 'nsg-lf-private-endpoints'
+    privateEndpointNsgName: 'nsg-fap-private-endpoints'
     sandboxSubnetName: 'snet-aca-sandbox'
     sandboxSubnetPrefix: sandboxSubnetPrefix
-    sandboxNsgName: 'nsg-lf-aca-sandbox'
-    routeTableName: 'rt-lf-aca-infra'
-    sandboxRouteTableName: 'rt-lf-aca-sandbox'
+    sandboxNsgName: 'nsg-fap-aca-sandbox'
+    routeTableName: 'rt-fap-aca-infra'
+    sandboxRouteTableName: 'rt-fap-aca-sandbox'
     buildSubnetName: 'snet-build'
     buildSubnetPrefix: buildSubnetPrefix
-    buildNsgName: 'nsg-lf-build'
-    buildRouteTableName: 'rt-lf-build'
+    buildNsgName: 'nsg-fap-build'
+    buildRouteTableName: 'rt-fap-build'
     firewallSubnetPrefix: firewallSubnetPrefix
     firewallManagementSubnetPrefix: firewallManagementSubnetPrefix
     firewallPrivateIp: firewallPrivateIp
@@ -148,13 +148,13 @@ module network 'modules/network.bicep' = {
   }
 }
 
-var sandboxPullIdentityName = 'id-lf-sandbox-pull'
-var gatewayIdentityName = 'id-lf-gateway'
+var sandboxPullIdentityName = 'id-fap-sandbox-pull'
+var gatewayIdentityName = 'id-fap-gateway'
 // AcrPush on both registries, attached to the push host only (WI#27).
-var pushIdentityName = 'id-lf-push'
+var pushIdentityName = 'id-fap-push'
 
 module identities 'modules/identities.bicep' = {
-  name: 'lf-poc-identities'
+  name: 'fap-poc-identities'
   scope: rg
   params: {
     sandboxPullIdentityName: sandboxPullIdentityName
@@ -164,11 +164,11 @@ module identities 'modules/identities.bicep' = {
 }
 
 module acr 'modules/acr.bicep' = {
-  name: 'lf-poc-acr'
+  name: 'fap-poc-acr'
   scope: rg
   params: {
-    name: 'acrlfagentpoc${suffix}'
-    sandboxName: 'acrlfsandbox${suffix}'
+    name: 'acrfapagentpoc${suffix}'
+    sandboxName: 'acrfapsandbox${suffix}'
     pullIdentityNames: [
       sandboxPullIdentityName
       gatewayIdentityName
@@ -189,11 +189,11 @@ module acr 'modules/acr.bicep' = {
 
 // The second egress layer (WI#16): both ACA subnets route 0.0.0.0/0 here.
 module firewall 'modules/firewall.bicep' = {
-  name: 'lf-poc-firewall'
+  name: 'fap-poc-firewall'
   scope: rg
   params: {
-    name: 'afw-lf-agent-poc'
-    policyName: 'afwp-lf-agent-poc'
+    name: 'afw-fap-agent-poc'
+    policyName: 'afwp-fap-agent-poc'
     firewallSubnetId: network.outputs.firewallSubnetId
     firewallManagementSubnetId: network.outputs.firewallManagementSubnetId
     infraSubnetPrefix: infraSubnetPrefix
@@ -208,13 +208,13 @@ module firewall 'modules/firewall.bicep' = {
 // registries' module: its privatelink zone links the same VNet, and concurrent VNet-link
 // operations on one VNet can conflict.
 module dnsPolicy 'modules/dnsPolicy.bicep' = {
-  name: 'lf-poc-dns-policy'
+  name: 'fap-poc-dns-policy'
   scope: rg
   params: {
-    name: 'dnspol-lf-agent-poc'
+    name: 'dnspol-fap-agent-poc'
     vnetId: network.outputs.vnetId
-    gatewayRegistryName: 'acrlfagentpoc${suffix}'
-    sandboxRegistryName: 'acrlfsandbox${suffix}'
+    gatewayRegistryName: 'acrfapagentpoc${suffix}'
+    sandboxRegistryName: 'acrfapsandbox${suffix}'
     logAnalyticsWorkspaceId: egressLogs.outputs.id
   }
   dependsOn: [
@@ -224,10 +224,10 @@ module dnsPolicy 'modules/dnsPolicy.bicep' = {
 
 // Raw VNet flow logs (WI#16), not subject to a workspace cap.
 module flowLogStorage 'modules/flowLogStorage.bicep' = {
-  name: 'lf-poc-flow-log-storage'
+  name: 'fap-poc-flow-log-storage'
   scope: rg
   params: {
-    name: 'stlfflow${suffix}'
+    name: 'stfapflow${suffix}'
   }
 }
 
@@ -238,10 +238,10 @@ module flowLogStorage 'modules/flowLogStorage.bicep' = {
 // gateway environment, and is not ordered against the flow log (unpinned; the first deploy
 // shows whether the two conflict).
 module flowLogs 'modules/flowLogs.bicep' = {
-  name: 'lf-poc-flow-logs'
+  name: 'fap-poc-flow-logs'
   scope: resourceGroup(networkWatcherResourceGroupName)
   params: {
-    name: 'fl-lf-aca-sandbox'
+    name: 'fl-fap-aca-sandbox'
     targetSubnetId: network.outputs.sandboxSubnetId
     storageAccountId: flowLogStorage.outputs.id
   }
@@ -254,10 +254,10 @@ module flowLogs 'modules/flowLogs.bicep' = {
 // The gateway's environment: it will host the gateway app (WI#13). The tree contract allows
 // at most one app with ingress, and only here (WI#13 tightens it to exactly one).
 module environment 'modules/containerAppsEnv.bicep' = {
-  name: 'lf-poc-aca-env'
+  name: 'fap-poc-aca-env'
   scope: rg
   params: {
-    name: 'cae-lf-agent-poc'
+    name: 'cae-fap-agent-poc'
     infraSubnetId: network.outputs.infraSubnetId
     logAnalyticsWorkspaceId: logs.outputs.id
     infrastructureResourceGroupName: '${resourceGroupName}-aca-infra'
@@ -272,10 +272,10 @@ module environment 'modules/containerAppsEnv.bicep' = {
 // The sandbox jobs' environment (WI#24): its own subnet, NSG and source range. Its logs go
 // to their own capped workspace (WI#16): task code controls its console output.
 module sandboxEnvironment 'modules/containerAppsEnv.bicep' = {
-  name: 'lf-poc-aca-sandbox-env'
+  name: 'fap-poc-aca-sandbox-env'
   scope: rg
   params: {
-    name: 'cae-lf-sandbox'
+    name: 'cae-fap-sandbox'
     infraSubnetId: network.outputs.sandboxSubnetId
     logAnalyticsWorkspaceId: sandboxLogs.outputs.id
     infrastructureResourceGroupName: '${resourceGroupName}-aca-sandbox-infra'
@@ -291,7 +291,7 @@ module sandboxEnvironment 'modules/containerAppsEnv.bicep' = {
 // default domain, wildcard A record to its static IP), which the DNS resolver policy
 // allows through the module's `allow-gateway` rule (WI#16).
 module gatewayDns 'modules/gatewayDns.bicep' = {
-  name: 'lf-poc-gateway-dns'
+  name: 'fap-poc-gateway-dns'
   scope: rg
   params: {
     zoneName: environment.outputs.defaultDomain
@@ -310,10 +310,10 @@ module gatewayDns 'modules/gatewayDns.bicep' = {
 // The egress probe job (WI#16, operator exception 2026-10-10): the only job definition, in
 // the sandbox environment, created once every DNS rule is in place.
 module probeJob 'modules/probeJob.bicep' = {
-  name: 'lf-poc-probe-job'
+  name: 'fap-poc-probe-job'
   scope: rg
   params: {
-    name: 'job-lf-egress-probe'
+    name: 'job-fap-egress-probe'
     environmentId: sandboxEnvironment.outputs.id
   }
   dependsOn: [
@@ -326,13 +326,13 @@ module probeJob 'modules/probeJob.bicep' = {
 // log (fix round 1, R10): its NIC joins snet-build, a VNet operation, so like the flow log it
 // does not race the other VNet operations.
 module pushHost 'modules/pushHost.bicep' = {
-  name: 'lf-poc-push-host'
+  name: 'fap-poc-push-host'
   scope: rg
   params: {
-    name: 'vm-lf-push'
+    name: 'vm-fap-push'
     subnetId: network.outputs.buildSubnetId
     identityName: pushIdentityName
-    adminUsername: 'lfpush'
+    adminUsername: 'fappush'
     sshPublicKey: pushHostSshPublicKey
   }
   dependsOn: [
