@@ -1,7 +1,7 @@
 // Internal, VNet-injected Container Apps environment (workload profiles,
 // Consumption profile only, no zone redundancy). main.bicep deploys it twice
-// (WI#24): `cae-lf-agent-poc` on snet-aca-infra will host the gateway app (the tree
-// contract allows at most one app with ingress, only there); `cae-lf-sandbox` on
+// (WI#24): `cae-fap-agent-poc` on snet-aca-infra will host the gateway app (the tree
+// contract allows at most one app with ingress, only there); `cae-fap-sandbox` on
 // snet-aca-sandbox hosts only the per-task sandbox jobs (WI#13) and, until then, the
 // WI#16 egress probe job. There is no public endpoint: `internal: true` puts ingress on
 // an internal load balancer inside the environment's own subnet.
@@ -9,7 +9,7 @@
 // Logs go to Log Analytics through a diagnostic setting (destination
 // 'azure-monitor'), not through the 'log-analytics' destination, which needs
 // the workspace shared key. No key is ever read, passed or stored. main.bicep sends
-// the sandbox environment's logs to their own capped workspace, log-lf-sandbox-console,
+// the sandbox environment's logs to their own capped workspace, log-fap-sandbox-console,
 // apart from the gateway's and the egress evidence workspaces (WI#16).
 
 import { location, tags } from '../constants.bicep'

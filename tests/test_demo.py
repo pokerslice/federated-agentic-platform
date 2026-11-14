@@ -2803,8 +2803,8 @@ import signal
 import subprocess
 import sys
 
-point = os.environ["LF_POC_INJECT_POINT"]
-marker = os.environ["LF_POC_INJECT_MARKER"]
+point = os.environ["FAP_POC_INJECT_POINT"]
+marker = os.environ["FAP_POC_INJECT_MARKER"]
 fired = []
 
 ENTRY = {
@@ -2834,7 +2834,7 @@ def fire(where):
 if point in ENTRY:
     wanted = ENTRY[point]
     tool = sys.monitoring.PROFILER_ID + 1
-    sys.monitoring.use_tool_id(tool, "lf-poc-inject")
+    sys.monitoring.use_tool_id(tool, "fap-poc-inject")
 
     def on_start(code, offset):
         path = code.co_filename.replace(os.sep, "/")
@@ -2875,7 +2875,7 @@ def _inject_into(env: dict[str, str], tmp_path: Path, point: str) -> Path:
     (inject_dir / "sitecustomize.py").write_text(_INJECTOR)
     marker = tmp_path / "fired"
     env.update(
-        PYTHONPATH=str(inject_dir), LF_POC_INJECT_POINT=point, LF_POC_INJECT_MARKER=str(marker)
+        PYTHONPATH=str(inject_dir), FAP_POC_INJECT_POINT=point, FAP_POC_INJECT_MARKER=str(marker)
     )
     return marker
 
@@ -2961,11 +2961,11 @@ def _wait_until_the_sandbox_is_gone(proc: subprocess.Popen[str], before: dict[st
 # varying moment after the sandbox appears (admission, run), and the moment the
 # sandbox has been removed (the gateway's close, the report). The suite runs 4
 # iterations; for a long soak run, from the repo root:
-#   LF_POC_SIGTERM_STRESS=50 pytest -q tests/test_demo.py::test_wi42_sigterm_exit_status_holds_under_parallel_load
+#   FAP_POC_SIGTERM_STRESS=50 pytest -q tests/test_demo.py::test_wi42_sigterm_exit_status_holds_under_parallel_load
 # @verifies REQ-1 R-SANDBOX-EPHEMERAL
 @pytest.mark.docker
 def test_wi42_sigterm_exit_status_holds_under_parallel_load(images, tmp_path):
-    iterations = int(os.environ.get("LF_POC_SIGTERM_STRESS", "4"))
+    iterations = int(os.environ.get("FAP_POC_SIGTERM_STRESS", "4"))
     assert iterations >= 1
     env = {**os.environ, "PYTHON": sys.executable, "PYTHONDONTWRITEBYTECODE": "1"}
     results: list[tuple[int, str, int, bool]] = []

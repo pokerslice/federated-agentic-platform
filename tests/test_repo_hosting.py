@@ -47,8 +47,8 @@ QUALITY_STEPS = Path(__file__).with_name("ci_quality_steps.json")
 
 REQUIRED_CHECK = "quality"
 GITHUB_ACTIONS_APP_ID = 15368  # the GitHub Actions app: only a job of a workflow can satisfy the check
-APPLY_ENV = "LF_POC_APPLY_CI_SKIPS"
-SENTINEL_ENV = "LF_POC_CI_SENTINEL"
+APPLY_ENV = "FAP_POC_APPLY_CI_SKIPS"
+SENTINEL_ENV = "FAP_POC_CI_SENTINEL"
 ACTION_REF = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}")
 VERSION_COMMENT = re.compile(r"#\s*v\d+(?:\.\d+){0,2}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -516,9 +516,9 @@ _QUALITY_ESCAPES = {
     "job timeout": ("    timeout-minutes: 90\n", "    timeout-minutes: 1\n", "job timeout-minutes is '1'"),
     "an edited Test script": ("          python -m pytest -q -rs\n", "          python -m pytest -q -rs || true\n",
                               "step 8 is"),
-    "an extra Test env": ('          LF_POC_APPLY_CI_SKIPS: "1"\n',
-                          '          LF_POC_APPLY_CI_SKIPS: "1"\n          PYTEST_ADDOPTS: "--co"\n', "step 8 is"),
-    "a dropped sentinel check": ('          python tests/conftest.py --check-sentinel "$LF_POC_CI_SENTINEL"\n', "",
+    "an extra Test env": ('          FAP_POC_APPLY_CI_SKIPS: "1"\n',
+                          '          FAP_POC_APPLY_CI_SKIPS: "1"\n          PYTEST_ADDOPTS: "--co"\n', "step 8 is"),
+    "a dropped sentinel check": ('          python tests/conftest.py --check-sentinel "$FAP_POC_CI_SENTINEL"\n', "",
                                  "step 8 is"),
     "a whole-line # secret in a run block": (_DOCKER_RUN, "          # ${{ secrets.GITHUB_TOKEN }}\n" + _DOCKER_RUN,
                                              "names 'secrets'"),
@@ -617,7 +617,7 @@ def test_the_whole_bar_runs_lint_then_every_suite_with_the_ci_invocation(workflo
         "python -m pytest " + " ".join(gate.CI_ARGS),
         f'python tests/conftest.py --check-sentinel "${SENTINEL_ENV}"',
     ]
-    assert steps[test]["env"] == {APPLY_ENV: "1", SENTINEL_ENV: "/tmp/lf-poc-ci-sentinel.json"}
+    assert steps[test]["env"] == {APPLY_ENV: "1", SENTINEL_ENV: "/tmp/fap-poc-ci-sentinel.json"}
     assert (gate.APPLY_ENV, gate.SENTINEL_ENV) == (APPLY_ENV, SENTINEL_ENV)
     # No workflow- or job-level env (a PYTEST_ADDOPTS there would narrow the run).
     assert "env" not in workflow
@@ -666,7 +666,7 @@ def test_tests_conftest_is_the_only_conftest_in_the_repo():
 
 
 def _skip_conftest():
-    spec = importlib.util.spec_from_file_location("lf_skip_conftest", CONFTEST)
+    spec = importlib.util.spec_from_file_location("fap_skip_conftest", CONFTEST)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -674,7 +674,7 @@ def _skip_conftest():
 
 def test_the_bar_gate_is_live_in_this_session(pytestconfig):
     """``--noconftest`` stops the gate from loading at all; this test is what fails such a session."""
-    gate = pytestconfig.pluginmanager.get_plugin("lf-skip-gate")
+    gate = pytestconfig.pluginmanager.get_plugin("fap-skip-gate")
     assert gate is not None and type(gate).__name__ == "SkipGate", "the bar gate in tests/conftest.py is not loaded"
 
 
@@ -828,7 +828,7 @@ _LATE_ESCAPES = {
         {"tests": "import pytest\n\npytest.skip('whole module', allow_module_level=True)\n\n\ndef test_a():\n    pass\n"},
         "skipped, not in ci_skip_allowlist.json: tests/test_scratch.py"),
     "importorskip": (
-        {"tests": "import pytest\n\npytest.importorskip('no_such_module_lf')\n\n\ndef test_a():\n    pass\n"},
+        {"tests": "import pytest\n\npytest.importorskip('no_such_module_fap')\n\n\ndef test_a():\n    pass\n"},
         "skipped, not in ci_skip_allowlist.json: tests/test_scratch.py"),
     "fixture skip": (
         {"tests": "import pytest\n\n\n@pytest.fixture\ndef dep():\n    pytest.skip('no dep')\n\n\n"
@@ -1038,15 +1038,15 @@ def test_the_sentinel_check_fails_on_anything_but_a_whole_clean_session(tmp_path
 
 @pytest.mark.parametrize("apply", [False, True], ids=["local", "ci"])
 def test_disabling_the_gate_plugin_is_refused(tmp_path, apply):
-    proc = _scratch_pytest(tmp_path, [], apply=apply, tests=_PASSING_TESTS, args=("-p", "no:lf-skip-gate"))
+    proc = _scratch_pytest(tmp_path, [], apply=apply, tests=_PASSING_TESTS, args=("-p", "no:fap-skip-gate"))
     assert proc.returncode == pytest.ExitCode.USAGE_ERROR, proc.stdout + proc.stderr
-    assert "the bar gate 'lf-skip-gate' is blocked" in proc.stderr, proc.stderr
+    assert "the bar gate 'fap-skip-gate' is blocked" in proc.stderr, proc.stderr
 
 
 @pytest.mark.parametrize("apply", [False, True], ids=["local", "ci"])
 def test_unregistering_the_gate_fails_the_session(tmp_path, apply):
     proc = _scratch_pytest(tmp_path, [], apply=apply, tests=_SCRATCH_TESTS, root_conftest=(
-        "def pytest_sessionstart(session):\n    session.config.pluginmanager.unregister(name='lf-skip-gate')\n"))
+        "def pytest_sessionstart(session):\n    session.config.pluginmanager.unregister(name='fap-skip-gate')\n"))
     assert proc.returncode == pytest.ExitCode.TESTS_FAILED, proc.stdout + proc.stderr
     assert "was unregistered during the session" in proc.stderr, proc.stderr
     assert not _scratch_sentinel(tmp_path).exists()

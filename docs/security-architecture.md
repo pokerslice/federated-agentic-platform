@@ -1,4 +1,4 @@
-<!-- Reference extraction (text-only; tables flattened) of ../LF_Federated_Agentic_AI_Security_Architecture_Document.docx, SAD v0.1, 2026-09-28. The .docx remains authoritative. -->
+> **Provenance:** This is a de-branded adaptation (text only; tables flattened) of the source Security Architecture Document (SAD v0.1, 2026-09-28); the source .docx is kept outside the repository and remains authoritative for content. Organisation names were replaced with neutral terms or, in one place (the common agent client in section 11), dropped where the qualifier was redundant. Mapping: the organisation → "the organisation"; its platform organisation → "the platform team" where the text names the accountable party, and "the platform" (or "platform" as a modifier) where it names the system; a separately named operating party, distinct from Security and from the platform team, whose acronym the source does not expand → "runtime operations". Sections and section numbering follow the source.
 
 # Federated Agentic AI Platform Security Architecture Document
 
@@ -22,19 +22,19 @@ Date
 
 Document owner
 
-DSOP and LFDP
+Runtime operations and the platform team
 
 Audience
 
 Architecture, Security, Risk, Legal, DPO, Data and AI, platform and domain teams
 
-This document defines a federated agentic AI platform in which domains own agent products and outcomes while LFDP provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
+This document defines a federated agentic AI platform in which domains own agent products and outcomes while the platform provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
 
-Technology names describe target choices, not completed procurement or production approval. Preview capabilities, regulatory mappings, licences and operational readiness require validation through the normal LF architecture and assurance processes.
+Technology names describe target choices, not completed procurement or production approval. Preview capabilities, regulatory mappings, licences and operational readiness require validation through the organisation's normal architecture and assurance processes.
 
 ## Document Purpose and Decision
 
-The document is intended to support an architecture decision on how LF should build, operate and govern enterprise agents. It consolidates the platform topology, security boundaries, ownership model, policy toolchain, developer-channel strategy and assurance evidence expected before agents can operate in production.
+The document is intended to support an architecture decision on how the organisation should build, operate and govern enterprise agents. It consolidates the platform topology, security boundaries, ownership model, policy toolchain, developer-channel strategy and assurance evidence expected before agents can operate in production.
 
 ### Decision Requested
 
@@ -42,13 +42,13 @@ Approve the target direction with the following architectural commitments:
 
 Domain and value-stream teams own each agent as a product, including purpose, outcome, acceptance criteria, lifecycle and operational response.
 
-All production agent invocations use registered LFDP ingress. Agents do not call model providers, production tools, arbitrary MCP servers, databases or action APIs directly.
+All production agent invocations use registered platform ingress. Agents do not call model providers, production tools, arbitrary MCP servers, databases or action APIs directly.
 
 Production execution runs in registered central sandboxes with short-lived identities, constrained network routes and enforceable resource limits.
 
 Policy is defined centrally as versioned code and control metadata, while evaluation and enforcement are distributed close to gateways, runtimes, data sources and domain APIs.
 
-LF supports several IDEs through thin certified plugins and one common agent client rather than implementing independent agents in each IDE.
+The organisation supports several IDEs through thin certified plugins and one common agent client rather than implementing independent agents in each IDE.
 
 Every material decision and effect is reconstructable through correlated evidence linking actor, agent, policy, model, data, tool, approval, transaction and outcome.
 
@@ -80,7 +80,7 @@ Implementation roadmap, acceptance criteria, open decisions and authoritative re
 
 ## 1 Executive Summary
 
-The recommended architecture is federated in ownership and centralised in control contracts. Domains decide what their agents do and remain accountable for business outcomes. LFDP operates the paved road that provides identity, registry, sandbox execution, gateways, policy distribution and telemetry. System and information owners remain authoritative for data and action permissions. Security, Risk, Legal and DPO define criteria and perform independent challenge.
+The recommended architecture is federated in ownership and centralised in control contracts. Domains decide what their agents do and remain accountable for business outcomes. The platform team operates the paved road that provides identity, registry, sandbox execution, gateways, policy distribution and telemetry. System and information owners remain authoritative for data and action permissions. Security, Risk, Legal and DPO define criteria and perform independent challenge.
 
 The control is logically mandatory but physically distributed. Model calls, tool calls, retrieval and write operations pass through controlled gateways or domain APIs. Policy decisions are evaluated at each relevant transition. This avoids a single synchronous governance service becoming a bottleneck or single point of failure while still preventing bypass.
 
@@ -150,9 +150,9 @@ Existing APIs called by non-agent applications under their established security 
 
 Azure DevOps is the authoritative code and policy version-control platform.
 
-LFDP provides the internal developer platform and production paved road.
+The platform team provides the internal developer platform and production paved road.
 
-ARO and Azure Container Apps are candidate execution environments delivered through LFDP.
+ARO and Azure Container Apps are candidate execution environments delivered through the platform.
 
 APIM, Entra ID, Key Vault, ServiceNow, Purview, Splunk and Dynatrace are available or plausible enterprise integration points.
 
@@ -214,7 +214,7 @@ The architecture separates experience channels, domain-owned agent products, sha
 
 #### Mandatory Traffic Rule
 
-All traffic generated as part of an agent invocation must use the platform for model inference, retrieval, tool calls, approvals, write actions and evidence. Ordinary application traffic does not need to traverse the agent platform. This distinction keeps the control boundary enforceable without turning LFDP into a universal enterprise proxy.
+All traffic generated as part of an agent invocation must use the platform for model inference, retrieval, tool calls, approvals, write actions and evidence. Ordinary application traffic does not need to traverse the agent platform. This distinction keeps the control boundary enforceable without turning the platform into a universal enterprise proxy.
 
 #### Anti Bypass Model
 
@@ -248,7 +248,7 @@ Agent ingress
 
 Validate actor and agent, normalise requests, enrich from registry, create correlation and execution IDs
 
-APIM plus Entra ID and LFDP registry
+APIM plus Entra ID and the platform registry
 
 Policy decision
 
@@ -260,7 +260,7 @@ Execution admission
 
 Issue short-lived identities and immutable policy-bound context
 
-LFDP control plane and sandbox scheduler
+Platform control plane and sandbox scheduler
 
 Onward routes
 
@@ -268,7 +268,7 @@ Re-authorise model, tool, knowledge and write operations independently
 
 Model, MCP, retrieval and audit gateways
 
-### Traffic that must use LFDP
+### Traffic that must use the platform
 
 Agent invocation and execution.
 
@@ -328,9 +328,9 @@ Layer 2 Federated Agent Products and Ownership
 
 Figure 3  Agent product lifecycle, artifacts and federated responsibilities
 
-## 6 Layer 3 Shared Agent Platform and LFDP Paved Road
+## 6 Layer 3 Shared Agent Platform and the Platform Paved Road
 
-LFDP provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
+The platform provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
 
 Capability group
 
@@ -366,7 +366,7 @@ No long-lived provider or system credentials in the agent container.
 
 Controlled rollout, rollback, kill switch and emergency restriction.
 
-Layer 3 Shared Agent Platform and LFDP Paved Road
+Layer 3 Shared Agent Platform and the Platform Paved Road
 
 Figure 4  Platform deployment, sandbox execution, shared gateways and operations
 
@@ -446,7 +446,7 @@ Fail closed or route only to a policy-equivalent approved model
 
 ### Model Hosting Position
 
-The architecture does not assume that LF will train a frontier model. Managed model supply should remain the default where contracts, residency and risk allow. Private open-weight inference is an additional catalogue tier for restricted or specialised workloads, not a parallel unmanaged platform. Model quality must be measured by task outcomes rather than parameter count or headline benchmark alone.
+The architecture does not assume that the organisation will train a frontier model. Managed model supply should remain the default where contracts, residency and risk allow. Private open-weight inference is an additional catalogue tier for restricted or specialised workloads, not a parallel unmanaged platform. Model quality must be measured by task outcomes rather than parameter count or headline benchmark alone.
 
 ### Cost Control
 
@@ -492,7 +492,7 @@ Independent challenge, red teaming, audit findings, remediation, restriction or 
 
 ### Lines of Responsibility
 
-First line: domain teams own agent risk and outcomes; LFDP owns shared platform controls; system owners authorise data and actions.
+First line: domain teams own agent risk and outcomes; the platform team owns shared platform controls; system owners authorise data and actions.
 
 Second line: Security, Risk, Legal and DPO set criteria, challenge classifications and approve or reject exceptions.
 
@@ -558,7 +558,7 @@ Adopt
 
 Policy distribution
 
-Signed OPA bundles through LFDP
+Signed OPA bundles through the platform
 
 Central desired state with local verified evaluation
 
@@ -692,7 +692,7 @@ OPA should normally run close to the enforcement point and consume centrally sig
 
 ## 11 Developer Channels and IDE Integration
 
-LF should not standardise on a single IDE solely to support agentic AI. The platform should normalise the invocation contract, identity, policy, telemetry, approval semantics and patch provenance. A small set of certified IDE plugins provides native user experience while sharing one common LF agent client or local broker.
+The organisation should not standardise on a single IDE solely to support agentic AI. The platform should normalise the invocation contract, identity, policy, telemetry, approval semantics and patch provenance. A small set of certified IDE plugins provides native user experience while sharing one common agent client or local broker.
 
 ### Recommended Channel Architecture
 
@@ -714,7 +714,7 @@ Entra sign-in, context envelope, size limits, local secret checks, streaming, ca
 
 Business authorization logic or provider-specific credentials
 
-LFDP ingress
+Platform ingress
 
 Registry lookup, identity validation, policy enrichment, quota and execution admission
 
@@ -754,13 +754,13 @@ Niche or personal extensions
 
 ### Built In Vendor AI
 
-IDE-native AI products are separate governed channels. LF may approve bounded coding assistance under enterprise tenancy, model and telemetry controls. Personal keys, arbitrary extensions and unapproved MCP endpoints should be blocked. Access to LF enterprise knowledge, internal tools or autonomous production actions requires registered LFDP ingress even when the user interface is supplied by an IDE vendor.
+IDE-native AI products are separate governed channels. The organisation may approve bounded coding assistance under enterprise tenancy, model and telemetry controls. Personal keys, arbitrary extensions and unapproved MCP endpoints should be blocked. Access to the organisation's enterprise knowledge, internal tools or autonomous production actions requires registered platform ingress even when the user interface is supplied by an IDE vendor.
 
 ## 12 Local and Central Execution Boundary
 
 Runs on developer computer
 
-Runs in LFDP controlled environment
+Runs in platform controlled environment
 
 IDE interface and approved plugin
 
@@ -964,15 +964,15 @@ Domain or value stream
 
 Domain leadership
 
-LFDP, Architecture, Risk
+The platform team, Architecture, Risk
 
 System owner and users
 
 Agent runtime, registry and gateways
 
-DSOP and LFDP
+Runtime operations and the platform team
 
-DSOP service owner
+Runtime operations service owner
 
 Security, Architecture, domains
 
@@ -980,7 +980,7 @@ Risk and operations
 
 Model catalogue and routing standards
 
-Data and AI with LFDP
+Data and AI with the platform team
 
 Designated model service owner
 
@@ -996,7 +996,7 @@ System or information owner
 
 Domain, Security, DPO
 
-LFDP and Risk
+The platform team and Risk
 
 Risk criteria and independent challenge
 
@@ -1004,13 +1004,13 @@ Security, Risk, Legal and DPO
 
 Relevant control owner
 
-Domain, LFDP, Architecture
+Domain, the platform team, Architecture
 
 Internal Audit
 
 Policy code implementation
 
-LFDP and control owners
+The platform team and control owners
 
 Named policy owner
 
@@ -1020,7 +1020,7 @@ Architecture and Internal Audit
 
 Incidents and remediation
 
-Domain for agent; LFDP for platform
+Domain for agent incidents; the platform team for platform incidents
 
 Corresponding service owner
 
@@ -1148,19 +1148,19 @@ Runtime topology
 
 When to use ARO versus ACA; isolation unit; regional and active-active pattern
 
-DSOP, Security and Architecture
+Runtime operations, Security and Architecture
 
 OPA operating model
 
 Embedded, sidecar or service pattern; bundle distribution; cache and expiry behaviour
 
-LFDP and Security
+The platform team and Security
 
 Governance system integration
 
-ServiceNow record model and synchronization with LFDP registry and Azure DevOps
+ServiceNow record model and synchronization with the platform registry and Azure DevOps
 
-Risk, DSOP and ServiceNow owners
+Risk, runtime operations and ServiceNow owners
 
 Agent identity
 
@@ -1172,7 +1172,7 @@ MCP control plane
 
 APIM core versus AI Gateway capabilities; catalogue ownership and server onboarding
 
-LFDP, API platform and Security
+The platform team, API platform and Security
 
 IDE Tier 1 scope
 
@@ -1204,11 +1204,11 @@ Model supply
 
 Approved catalogue, private inference criteria, provider contracts and fallback equivalence
 
-Data and AI, Procurement, Security and LFDP
+Data and AI, Procurement, Security and the platform team
 
 ## Authoritative References
 
-The target design should be maintained against applicable LF policies and regulatory interpretation. The following external sources support the technology and control assumptions in this document. Accessed 28 September 2026.
+The target design should be maintained against the organisation's applicable policies and regulatory interpretation. The following external sources support the technology and control assumptions in this document. Accessed 28 September 2026.
 
 1. NIST AI Risk Management Framework  https://www.nist.gov/itl/ai-risk-management-framework
 
@@ -1251,3 +1251,4 @@ The target design should be maintained against applicable LF policies and regula
 ### Document Maintenance
 
 The document owner should update this SAD when the mandatory ingress contract, supported runtimes, model catalogue, tool gateway, identity pattern, autonomy tiers, regulatory interpretation or evidence requirements materially change. Individual agent designs should reference this SAD and document only their deviations and use-case-specific risk controls.
+<!-- DEFERRED: AB#63 — de-branded wording polish (party names, platform/platform-team split, provenance header) deferred from the AB#60 round-3 review. -->

@@ -27,7 +27,7 @@
 //
 // Logs: the firewall's diagnostic setting sends the resource-specific (Dedicated) tables
 // AZFWApplicationRule, AZFWNetworkRule and AZFWThreatIntel to the capped egress evidence
-// workspace (log-lf-sandbox-egress).
+// workspace (log-fap-sandbox-egress).
 
 import { location, tags } from '../constants.bicep'
 

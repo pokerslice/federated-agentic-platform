@@ -5,7 +5,7 @@
 // declares nothing but the flow log (tests/test_infra.py::_check_placement). The flow log
 // writes to the PoC's own storage account (flowLogStorage.bicep) in the PoC region.
 //
-// `az group delete -n rg-lf-agent-poc` does NOT remove it: teardown deletes it explicitly
+// `az group delete -n rg-fap-agent-poc` does NOT remove it: teardown deletes it explicitly
 // (docs/poc-design.md, "Azure runtime"; infra/deploy.sh).
 //
 // Caveat (docs/poc-design.md): Microsoft lists Azure Container Apps among the services that

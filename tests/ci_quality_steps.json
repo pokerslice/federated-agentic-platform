@@ -72,13 +72,13 @@
   {
     "name": "Test",
     "env": {
-      "LF_POC_APPLY_CI_SKIPS": "1",
-      "LF_POC_CI_SENTINEL": "/tmp/lf-poc-ci-sentinel.json"
+      "FAP_POC_APPLY_CI_SKIPS": "1",
+      "FAP_POC_CI_SENTINEL": "/tmp/fap-poc-ci-sentinel.json"
     },
     "run": [
-      "rm -f \"$LF_POC_CI_SENTINEL\"",
+      "rm -f \"$FAP_POC_CI_SENTINEL\"",
       "python -m pytest -q -rs",
-      "python tests/conftest.py --check-sentinel \"$LF_POC_CI_SENTINEL\""
+      "python tests/conftest.py --check-sentinel \"$FAP_POC_CI_SENTINEL\""
     ]
   }
 ]

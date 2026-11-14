@@ -1,5 +1,5 @@
 {
-  "//": "The only tests the quality workflow may skip (WI#38), pinned to exactly these two in tests/test_repo_hosting.py (CI_SKIPS). Applied only when LF_POC_APPLY_CI_SKIPS=1 (set by .github/workflows/quality.yml); any other skip fails the session (tests/conftest.py). Each entry needs what the GitHub runner never holds: an Azure credential (an azure-marked test) or the operator's harness (a test taking the forge_harness fixture). Each entry is reviewed: add one only under tracked work, with the reason it cannot run in CI.",
+  "//": "The only tests the quality workflow may skip (WI#38), pinned to exactly these two in tests/test_repo_hosting.py (CI_SKIPS). Applied only when FAP_POC_APPLY_CI_SKIPS=1 (set by .github/workflows/quality.yml); any other skip fails the session (tests/conftest.py). Each entry needs what the GitHub runner never holds: an Azure credential (an azure-marked test) or the operator's harness (a test taking the forge_harness fixture). Each entry is reviewed: add one only under tracked work, with the reason it cannot run in CI.",
   "skips": [
     {
       "nodeid": "tests/test_infra.py::test_subscription_what_if_validates_without_creating_anything",

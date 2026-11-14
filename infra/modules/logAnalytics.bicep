@@ -1,7 +1,7 @@
 // Log Analytics workspace, with an alert on its daily cap. main.bicep deploys it three times
-// (WI#16): `log-lf-agent-poc` for the gateway environment, `log-lf-sandbox-egress` for the
+// (WI#16): `log-fap-agent-poc` for the gateway environment, `log-fap-sandbox-egress` for the
 // bypass evidence (the firewall log and the DNS resolver policy log), and
-// `log-lf-sandbox-console` for the sandbox environment's console and system logs. Task code
+// `log-fap-sandbox-console` for the sandbox environment's console and system logs. Task code
 // controls its stdout, so its logs get their own cap and cannot blind the other two.
 //
 // Shared-key (local) auth is disabled: logs arrive through diagnostic settings
