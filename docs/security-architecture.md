@@ -1,4 +1,4 @@
-<!-- Reference extraction (text-only; tables flattened) of the source Security Architecture Document (.docx, kept outside the repository), SAD v0.1, 2026-09-28. The .docx remains authoritative. -->
+<!-- De-branded adaptation (text-only; tables flattened) of the source Security Architecture Document, SAD v0.1, 2026-09-28. The source is a .docx kept outside the repository and remains authoritative for content. Organisation-specific names were replaced with neutral terms: the source organisation became "the organisation"; its platform became "the platform" where the text means the platform itself, and "the platform team" where it names the accountable party; its operations team, a party distinct from Security, became "platform operations". Sections and their § numbering follow the source. -->
 
 # Federated Agentic AI Platform Security Architecture Document
 
@@ -22,13 +22,13 @@ Date
 
 Document owner
 
-Security operations and the platform
+Platform operations and the platform team
 
 Audience
 
 Architecture, Security, Risk, Legal, DPO, Data and AI, platform and domain teams
 
-This document defines a federated agentic AI platform in which domains own agent products and outcomes while the platform provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
+This document defines a federated agentic AI platform in which domains own agent products and outcomes while the platform team provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
 
 Technology names describe target choices, not completed procurement or production approval. Preview capabilities, regulatory mappings, licences and operational readiness require validation through the organisation's normal architecture and assurance processes.
 
@@ -80,7 +80,7 @@ Implementation roadmap, acceptance criteria, open decisions and authoritative re
 
 ## 1 Executive Summary
 
-The recommended architecture is federated in ownership and centralised in control contracts. Domains decide what their agents do and remain accountable for business outcomes. The platform operates the paved road that provides identity, registry, sandbox execution, gateways, policy distribution and telemetry. System and information owners remain authoritative for data and action permissions. Security, Risk, Legal and DPO define criteria and perform independent challenge.
+The recommended architecture is federated in ownership and centralised in control contracts. Domains decide what their agents do and remain accountable for business outcomes. The platform team operates the paved road that provides identity, registry, sandbox execution, gateways, policy distribution and telemetry. System and information owners remain authoritative for data and action permissions. Security, Risk, Legal and DPO define criteria and perform independent challenge.
 
 The control is logically mandatory but physically distributed. Model calls, tool calls, retrieval and write operations pass through controlled gateways or domain APIs. Policy decisions are evaluated at each relevant transition. This avoids a single synchronous governance service becoming a bottleneck or single point of failure while still preventing bypass.
 
@@ -150,7 +150,7 @@ Existing APIs called by non-agent applications under their established security 
 
 Azure DevOps is the authoritative code and policy version-control platform.
 
-The platform provides the internal developer platform and production paved road.
+The platform team provides the internal developer platform and production paved road.
 
 ARO and Azure Container Apps are candidate execution environments delivered through the platform.
 
@@ -330,7 +330,7 @@ Figure 3  Agent product lifecycle, artifacts and federated responsibilities
 
 ## 6 Layer 3 Shared Agent Platform and the Platform Paved Road
 
-The platform provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
+The platform team provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
 
 Capability group
 
@@ -492,7 +492,7 @@ Independent challenge, red teaming, audit findings, remediation, restriction or 
 
 ### Lines of Responsibility
 
-First line: domain teams own agent risk and outcomes; the platform owns shared platform controls; system owners authorise data and actions.
+First line: domain teams own agent risk and outcomes; the platform team owns shared platform controls; system owners authorise data and actions.
 
 Second line: Security, Risk, Legal and DPO set criteria, challenge classifications and approve or reject exceptions.
 
@@ -964,15 +964,15 @@ Domain or value stream
 
 Domain leadership
 
-The platform, Architecture, Risk
+The platform team, Architecture, Risk
 
 System owner and users
 
 Agent runtime, registry and gateways
 
-Security operations and the platform
+Platform operations and the platform team
 
-Security operations service owner
+Platform operations service owner
 
 Security, Architecture, domains
 
@@ -980,7 +980,7 @@ Risk and operations
 
 Model catalogue and routing standards
 
-Data and AI with the platform
+Data and AI with the platform team
 
 Designated model service owner
 
@@ -996,7 +996,7 @@ System or information owner
 
 Domain, Security, DPO
 
-The platform and Risk
+The platform team and Risk
 
 Risk criteria and independent challenge
 
@@ -1004,13 +1004,13 @@ Security, Risk, Legal and DPO
 
 Relevant control owner
 
-Domain, the platform, Architecture
+Domain, the platform team, Architecture
 
 Internal Audit
 
 Policy code implementation
 
-The platform and control owners
+The platform team and control owners
 
 Named policy owner
 
@@ -1020,7 +1020,7 @@ Architecture and Internal Audit
 
 Incidents and remediation
 
-Domain for agent; the platform for platform
+Domain for agent; the platform team for platform
 
 Corresponding service owner
 
@@ -1148,19 +1148,19 @@ Runtime topology
 
 When to use ARO versus ACA; isolation unit; regional and active-active pattern
 
-Security operations, Security and Architecture
+Platform operations, Security and Architecture
 
 OPA operating model
 
 Embedded, sidecar or service pattern; bundle distribution; cache and expiry behaviour
 
-The platform and Security
+The platform team and Security
 
 Governance system integration
 
 ServiceNow record model and synchronization with the platform registry and Azure DevOps
 
-Risk, security operations and ServiceNow owners
+Risk, platform operations and ServiceNow owners
 
 Agent identity
 
@@ -1172,7 +1172,7 @@ MCP control plane
 
 APIM core versus AI Gateway capabilities; catalogue ownership and server onboarding
 
-The platform, API platform and Security
+The platform team, API platform and Security
 
 IDE Tier 1 scope
 
@@ -1204,7 +1204,7 @@ Model supply
 
 Approved catalogue, private inference criteria, provider contracts and fallback equivalence
 
-Data and AI, Procurement, Security and the platform
+Data and AI, Procurement, Security and the platform team
 
 ## Authoritative References
 
