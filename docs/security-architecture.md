@@ -1251,3 +1251,4 @@ The target design should be maintained against the organisation's applicable pol
 ### Document Maintenance
 
 The document owner should update this SAD when the mandatory ingress contract, supported runtimes, model catalogue, tool gateway, identity pattern, autonomy tiers, regulatory interpretation or evidence requirements materially change. Individual agent designs should reference this SAD and document only their deviations and use-case-specific risk controls.
+<!-- DEFERRED: AB#63 — de-branded wording polish (party names, platform/platform-team split, provenance header) deferred from the AB#60 round-3 review. -->
