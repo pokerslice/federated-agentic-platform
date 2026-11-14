@@ -1,4 +1,4 @@
-<!-- De-branded adaptation (text-only; tables flattened) of the source Security Architecture Document, SAD v0.1, 2026-09-28. The source is a .docx kept outside the repository and remains authoritative for content. Organisation-specific names were replaced with neutral terms: the source organisation became "the organisation"; its platform became "the platform" where the text means the platform itself, and "the platform team" where it names the accountable party; its operations team, a party distinct from Security, became "platform operations". Sections and their § numbering follow the source. -->
+> **Provenance:** This is a de-branded adaptation (text only; tables flattened) of the source Security Architecture Document (SAD v0.1, 2026-09-28); the source .docx is kept outside the repository and remains authoritative for content. Organisation names were replaced with neutral terms or, in one place (the common agent client in section 11), dropped where the qualifier was redundant. Mapping: the organisation → "the organisation"; its platform organisation → "the platform team" where the text names the accountable party, and "the platform" (or "platform" as a modifier) where it names the system; a separately named operating party, distinct from Security and from the platform team, whose acronym the source does not expand → "runtime operations". Sections and section numbering follow the source.
 
 # Federated Agentic AI Platform Security Architecture Document
 
@@ -22,13 +22,13 @@ Date
 
 Document owner
 
-Platform operations and the platform team
+Runtime operations and the platform team
 
 Audience
 
 Architecture, Security, Risk, Legal, DPO, Data and AI, platform and domain teams
 
-This document defines a federated agentic AI platform in which domains own agent products and outcomes while the platform team provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
+This document defines a federated agentic AI platform in which domains own agent products and outcomes while the platform provides common execution, identity, policy, gateway and evidence controls. The design keeps developer interaction local, moves privileged execution into centrally governed ephemeral sandboxes, and makes model, tool, data and action access traceable and policy-bound.
 
 Technology names describe target choices, not completed procurement or production approval. Preview capabilities, regulatory mappings, licences and operational readiness require validation through the organisation's normal architecture and assurance processes.
 
@@ -330,7 +330,7 @@ Figure 3  Agent product lifecycle, artifacts and federated responsibilities
 
 ## 6 Layer 3 Shared Agent Platform and the Platform Paved Road
 
-The platform team provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
+The platform provides a centrally operated control plane and supported delivery path. Domain teams release immutable agent packages rather than constructing independent production runtimes. The platform resolves desired state, identity, policy bundles, model and tool bindings, capacity, rollout and rollback. Runtime and gateway data planes may be physically distributed while sharing the same signed contracts.
 
 Capability group
 
@@ -970,9 +970,9 @@ System owner and users
 
 Agent runtime, registry and gateways
 
-Platform operations and the platform team
+Runtime operations and the platform team
 
-Platform operations service owner
+Runtime operations service owner
 
 Security, Architecture, domains
 
@@ -1020,7 +1020,7 @@ Architecture and Internal Audit
 
 Incidents and remediation
 
-Domain for agent; the platform team for platform
+Domain for agent incidents; the platform team for platform incidents
 
 Corresponding service owner
 
@@ -1148,7 +1148,7 @@ Runtime topology
 
 When to use ARO versus ACA; isolation unit; regional and active-active pattern
 
-Platform operations, Security and Architecture
+Runtime operations, Security and Architecture
 
 OPA operating model
 
@@ -1160,7 +1160,7 @@ Governance system integration
 
 ServiceNow record model and synchronization with the platform registry and Azure DevOps
 
-Risk, platform operations and ServiceNow owners
+Risk, runtime operations and ServiceNow owners
 
 Agent identity
 
