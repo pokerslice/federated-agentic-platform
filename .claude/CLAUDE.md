@@ -139,3 +139,4 @@ subject to residuals (a) and (b) below.**
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
   configuration, regardless of diff size.
+<!-- DEFERRED: AB#64 (CR1, R3) — prose-reflow -->
