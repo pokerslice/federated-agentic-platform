@@ -1,4 +1,4 @@
-# Project: LF Federated Agentic AI — PoC
+# Project: Federated Agentic Platform — PoC
 
 PoC for the *Federated Agentic AI Platform Security Architecture Document* (SAD v0.1,
 kept as `docs/security-architecture.md`). First slice: **sandboxed agent execution +
@@ -19,8 +19,9 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 
 ## Repo Hosting & Git
 - **In force since 2026-10-30 (WI#38).** Host: GitHub, private,
-  `pokerslice/LF_Federated_Agentic_AI`, with an `origin` remote and the `protect-main`
-  ruleset applied (GitHub ruleset id 26195543). `forge.env` names the **github adapter**
+  `pokerslice/federated-agentic-platform` (renamed 2026-12-01), with an `origin` remote
+  and the `protect-main` ruleset applied (GitHub ruleset id 26195543). `forge.env` names
+  the **github adapter**
   (`FORGE_PLATFORM=github`, `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only).
 - The ruleset is kept as code in `.github/rulesets/protect-main.json`: a PR is required,
   with 0 required approving reviews; the `quality` check is required, with the strict
@@ -44,7 +45,7 @@ subject to residuals (a) and (b) below.**
   - a session that would pass but reports fewer outcomes than it collected;
   - any `conftest.py` other than `tests/conftest.py` being registered;
   - on a whole run, a `test_*.py` under `tests/` that contributed no collected item.
-- In CI mode (`LF_POC_APPLY_CI_SKIPS=1`), `tests/conftest.py` refuses to run unless the
+- In CI mode (`FAP_POC_APPLY_CI_SKIPS=1`), `tests/conftest.py` refuses to run unless the
   invocation matches the workflow's Test step. That means the exact arguments `-q -rs` from
   the repo root, `pyproject.toml` as the ini file, no `-o` beyond what the pinned `addopts`
   sets, and no collect-only. `PYTEST_ADDOPTS` and `PYTEST_PLUGINS` must be empty, only the
@@ -163,3 +164,4 @@ subject to residuals (a) and (b) below.**
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
   configuration, regardless of diff size.
+<!-- DEFERRED: AB#64 (CR1, R3) — prose-reflow -->

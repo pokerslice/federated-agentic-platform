@@ -4,12 +4,12 @@
 // endpoints with the push identity (AcrPush, acr.bicep), the only identity attached to it.
 //
 //   - No public IP: the NIC has one private IP configuration in snet-build and nothing else.
-//     There is no inbound rule on nsg-lf-build at all; the operator drives the VM with
+//     There is no inbound rule on nsg-fap-build at all; the operator drives the VM with
 //     `az vm run-command invoke`, which reaches it through the VM agent (an operator-gated ARM
 //     call, like a deployment), never through an inbound port. No SSH ingress, no Bastion.
 //   - No password: password authentication is disabled. Azure requires one credential on a
 //     Linux VM, so it gets an SSH public key passed at deploy time (`sshPublicKey`, from the
-//     operator's LF_POC_PUSH_HOST_SSH_PUBLIC_KEY via infra/deploy.sh); no key material is in
+//     operator's FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY via infra/deploy.sh); no key material is in
 //     the repository, and with no inbound path the key cannot be used from anywhere.
 //   - Size Standard_D2als_v6 (2 vCPU, 4 GiB, x64, NVMe disk controller only). The B-series
 //     sizes the story priced (B1s/B2s) are restricted for this subscription in the region

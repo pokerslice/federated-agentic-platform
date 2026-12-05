@@ -1,5 +1,5 @@
 [project]
-name = "lf-federated-agentic-ai-poc"
+name = "federated-agentic-platform-poc"
 version = "0.1.0"
 description = "PoC for the Federated Agentic AI Platform SAD: sandboxed agent execution + approved-MCP-only integration"
 requires-python = ">=3.12"

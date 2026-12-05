@@ -12,7 +12,7 @@ at the end with exit status 1, on any of these:
   any plugin that reports what it drops);
 - a non-empty ``-m``, ``-k``, ``--deselect``, ``--ignore`` or ``--ignore-glob`` option, from the
   command line, ``addopts`` or ``PYTEST_ADDOPTS``;
-- this gate not registered (``-p no:lf-skip-gate``) or unregistered before the session ends;
+- this gate not registered (``-p no:fap-skip-gate``) or unregistered before the session ends;
 - a session that would otherwise pass but reported fewer test outcomes than it collected items, the
   truncation a ``pytest.exit()`` inside a test leaves behind;
 - any ``conftest.py`` other than this one registered during the session (``collect_ignore``, a silent
@@ -21,13 +21,13 @@ at the end with exit status 1, on any of these:
   in the checkout that contributed no collected item (``__test__ = False``, ``collect_ignore``, an
   ini ``python_files`` or ``norecursedirs`` that leaves it out).
 
-CI mode, ``LF_POC_APPLY_CI_SKIPS=1`` (set only by the quality workflow), skips the listed tests with
+CI mode, ``FAP_POC_APPLY_CI_SKIPS=1`` (set only by the quality workflow), skips the listed tests with
 their recorded reason, and every listed test must be collected, so a stale entry fails the run too. It
 refuses to run (a usage error) unless the invocation matches the workflow's: ``python -m pytest -q
 -rs`` from the repo root, ``pyproject.toml`` as the ini file, rootdir the repo, no ``-o`` beyond what
 the pinned ``addopts`` sets, not collect-only, ``PYTEST_ADDOPTS`` and ``PYTEST_PLUGINS`` empty, no
 programmatic plugins, exactly the expected entry-point plugins, and a sentinel path in
-``LF_POC_CI_SENTINEL`` that does not exist yet.
+``FAP_POC_CI_SENTINEL`` that does not exist yet.
 At a clean end of the session it writes the sentinel; the workflow's Test step then runs this file as
 a script (``python tests/conftest.py --check-sentinel PATH``), which fails unless the sentinel exists
 and records every collected test as passed or as an allowlisted skip. A process that leaves early
@@ -56,8 +56,8 @@ HERE = Path(__file__).resolve()
 REPO = HERE.parent.parent
 PYPROJECT = REPO / "pyproject.toml"
 ALLOWLIST = HERE.with_name("ci_skip_allowlist.json")
-APPLY_ENV = "LF_POC_APPLY_CI_SKIPS"
-SENTINEL_ENV = "LF_POC_CI_SENTINEL"
+APPLY_ENV = "FAP_POC_APPLY_CI_SKIPS"
+SENTINEL_ENV = "FAP_POC_CI_SENTINEL"
 # The quality workflow's exact invocation, `python -m pytest -q -rs` (pinned there by test_repo_hosting.py).
 CI_ARGS = ("-q", "-rs")
 # What the pinned addopts (`--strict-markers`) put in override_ini under the locked pytest 9: exactly
@@ -66,7 +66,7 @@ CI_OVERRIDE_INI = ["strict_markers=true"]
 # Distributions whose pytest11 entry point loads in the locked environment (requirements-lock.txt).
 CI_ENTRY_POINT_PLUGINS = frozenset({"anyio"})
 SKIP_PREFIX = "CI skip allowlist: "
-GATE_NAME = "lf-skip-gate"
+GATE_NAME = "fap-skip-gate"
 # Options that narrow the bar, by their pytest dest. An empty string, None or [] is the default.
 NARROWING_OPTIONS = {
     "markexpr": "-m",

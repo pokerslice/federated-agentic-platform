@@ -9,7 +9,7 @@
 #                              read-only `az deployment sub list` to report whether
 #                              the deployment was recorded (a declined prompt is not).
 #
-#   LF_POC_GATEWAY_STATIC_IP=<ip>  second deployment pass (WI#24): the gateway
+#   FAP_POC_GATEWAY_STATIC_IP=<ip>  second deployment pass (WI#24): the gateway
 #                              environment's static IP (the containerAppsEnvironmentStaticIp
 #                              output). Pins the sandbox-to-gateway NSG rules to <ip>/32.
 #                              Must be a plain IPv4 address inside the gateway subnet and,
@@ -17,7 +17,7 @@
 #                              With the environment deployed and the variable unset,
 #                              --apply refuses (it would widen the rules back to the whole
 #                              gateway subnet) and a dry run warns.
-#   LF_POC_PUSH_HOST_SSH_PUBLIC_KEY=<key>  required (WI#27): the push host admin user's SSH
+#   FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY=<key>  required (WI#27): the push host admin user's SSH
 #                              public key, OpenSSH one-line form (ssh-ed25519 or ssh-rsa).
 #                              Not a secret and never used: password login is off and nothing
 #                              reaches the VM's SSH port (run-command only). Keep the same value
@@ -25,7 +25,7 @@
 #                              Once the VM exists, the script compares the value with the
 #                              deployed key (read-only, never printed): --apply refuses a
 #                              different key, a dry run warns.
-#   LF_POC_SUBSCRIPTION=<name>     target subscription (default development-platfrom-st).
+#   FAP_POC_SUBSCRIPTION=<name>     target subscription (default development-platfrom-st).
 # ----
 # Only a human operator runs this. Agents and CI never run it (docs/poc-design.md,
 # "Azure runtime"). It needs an active `az login` session with rights to create a
@@ -34,7 +34,7 @@
 # `az account set`: every call passes --subscription, so your CLI default is not
 # changed.
 #
-# Second deployment pass (WI#24): after the first --apply, set LF_POC_GATEWAY_STATIC_IP
+# Second deployment pass (WI#24): after the first --apply, set FAP_POC_GATEWAY_STATIC_IP
 # to the containerAppsEnvironmentStaticIp output and deploy again; keep it set for every
 # later run. Before any deployment call the script checks the value (strict IPv4, inside
 # the gateway subnet read from main.bicep's infraSubnetPrefix default) and reads the
@@ -47,26 +47,26 @@
 # Push host (WI#27). One-time prerequisites, both operator-run: the subscription feature
 # Microsoft.Compute/EncryptionAtHost must be Registered (the VM sets encryption at host;
 # --apply checks it read-only with `az feature show` and stops otherwise, a dry run warns),
-# and a public key for LF_POC_PUSH_HOST_SSH_PUBLIC_KEY. To make one whose private half nobody
+# and a public key for FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY. To make one whose private half nobody
 # keeps (docs/poc-design.md, push runbook):
-#   d="$(mktemp -d)" && ssh-keygen -q -t ed25519 -N '' -C lf-push-placeholder -f "$d/k" \
+#   d="$(mktemp -d)" && ssh-keygen -q -t ed25519 -N '' -C fap-push-placeholder -f "$d/k" \
 #     && cat "$d/k.pub" && rm -rf "$d"
 #
 # Push host cloud-init (WI#27, fix round 2): Azure does not change customData on an existing
 # VM, and this script cannot read it back to compare. After an edit to
 # infra/push-host/cloud-init.yaml, delete the VM first (its OS disk and NIC go with it), then
 # deploy; a reimage would rerun the old cloud-init:
-#   az vm delete -g rg-lf-agent-poc -n vm-lf-push --subscription development-platfrom-st
+#   az vm delete -g rg-fap-agent-poc -n vm-fap-push --subscription development-platfrom-st
 #
 # Teardown (deletes everything, including both ACA-managed infrastructure RGs). The VNet
 # flow log (WI#16) lives under the subscription's Network Watcher in NetworkWatcherRG, so
 # the group delete does not remove it; delete it explicitly:
-#   az group delete -n rg-lf-agent-poc --subscription development-platfrom-st
-#   az network watcher flow-log delete --location swedencentral --name fl-lf-aca-sandbox \
+#   az group delete -n rg-fap-agent-poc --subscription development-platfrom-st
+#   az network watcher flow-log delete --location swedencentral --name fl-fap-aca-sandbox \
 #     --subscription development-platfrom-st
 set -euo pipefail
 
-SUBSCRIPTION="${LF_POC_SUBSCRIPTION:-development-platfrom-st}"
+SUBSCRIPTION="${FAP_POC_SUBSCRIPTION:-development-platfrom-st}"
 INFRA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEMPLATE="$INFRA_DIR/main.bicep"
 CONSTANTS="$INFRA_DIR/constants.bicep"
@@ -126,22 +126,22 @@ in_prefix() {
 }
 
 # Second-pass value: checked before any az call.
-STATIC_IP="${LF_POC_GATEWAY_STATIC_IP:-}"
+STATIC_IP="${FAP_POC_GATEWAY_STATIC_IP:-}"
 if [[ -n "$STATIC_IP" ]]; then
   ipv4_int "$STATIC_IP" >/dev/null \
-    || die "LF_POC_GATEWAY_STATIC_IP is not an IPv4 address (four octets 0-255, no leading zeros): $STATIC_IP"
+    || die "FAP_POC_GATEWAY_STATIC_IP is not an IPv4 address (four octets 0-255, no leading zeros): $STATIC_IP"
   in_prefix "$STATIC_IP" "$GATEWAY_PREFIX" \
-    || die "LF_POC_GATEWAY_STATIC_IP $STATIC_IP is outside the gateway subnet $GATEWAY_PREFIX"
+    || die "FAP_POC_GATEWAY_STATIC_IP $STATIC_IP is outside the gateway subnet $GATEWAY_PREFIX"
 fi
 
 # The push host's SSH public key (WI#27): checked before any az call. One line, an OpenSSH
 # public key type and base64 body, an optional comment; never anything private.
-PUSH_KEY="${LF_POC_PUSH_HOST_SSH_PUBLIC_KEY:-}"
-[[ -n "$PUSH_KEY" ]] || die "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY is not set: the push host needs an SSH public key" \
+PUSH_KEY="${FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY:-}"
+[[ -n "$PUSH_KEY" ]] || die "FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY is not set: the push host needs an SSH public key" \
   "(see the header of this script for a one-line way to make one)"
 key_re='^(ssh-ed25519|ssh-rsa) [A-Za-z0-9+/]+={0,2}( [^[:space:]]+)?$'
 [[ "$PUSH_KEY" =~ $key_re && "$PUSH_KEY" != *PRIVATE* ]] \
-  || die "LF_POC_PUSH_HOST_SSH_PUBLIC_KEY is not a one-line OpenSSH public key (ssh-ed25519 or ssh-rsa)"
+  || die "FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY is not a one-line OpenSSH public key (ssh-ed25519 or ssh-rsa)"
 
 # Fail fast: an active session that can see the target subscription.
 ACCOUNT="$(az account show --subscription "$SUBSCRIPTION" --query '{name:name, user:user.name}' -o tsv 2>/dev/null)" \
@@ -216,7 +216,7 @@ if [[ "$VM_COUNT" == 1 ]]; then
   [[ "${deployed_type:-}" =~ ^(ssh-ed25519|ssh-rsa)$ && "${deployed_body:-}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] \
     || die "push host $PUSH_VM exists but reports no usable SSH public key"
   if [[ "$deployed_type $deployed_body" != "$push_type $push_body" ]]; then
-    key_msg="LF_POC_PUSH_HOST_SSH_PUBLIC_KEY differs from the key deployed on $PUSH_VM, and Azure does not"
+    key_msg="FAP_POC_PUSH_HOST_SSH_PUBLIC_KEY differs from the key deployed on $PUSH_VM, and Azure does not"
     key_msg="$key_msg change a VM's SSH keys in place (the deployment would fail part-way). Pass the deployed"
     key_msg="$key_msg key (az vm show -g $RESOURCE_GROUP -n $PUSH_VM --subscription $SUBSCRIPTION --query"
     key_msg="$key_msg osProfile.linuxConfiguration.ssh.publicKeys[0].keyData -o tsv) or delete the VM first"
@@ -229,28 +229,28 @@ fi
 # public key always, gatewayStaticIp on the second pass.
 PARAMS=(--parameters "pushHostSshPublicKey=$PUSH_KEY")
 if [[ -z "$DEPLOYED_IP" ]]; then
-  [[ -z "$STATIC_IP" ]] || die "LF_POC_GATEWAY_STATIC_IP is set but gateway environment $GATEWAY_ENV" \
+  [[ -z "$STATIC_IP" ]] || die "FAP_POC_GATEWAY_STATIC_IP is set but gateway environment $GATEWAY_ENV" \
     "does not exist yet; its static IP is only known after the first pass (unset it)"
   echo "gateway:      whole gateway subnet (first pass; $GATEWAY_ENV not deployed yet)"
 elif [[ -n "$STATIC_IP" ]]; then
   [[ "$STATIC_IP" == "$DEPLOYED_IP" ]] \
-    || die "LF_POC_GATEWAY_STATIC_IP $STATIC_IP does not match $GATEWAY_ENV's deployed static IP $DEPLOYED_IP"
+    || die "FAP_POC_GATEWAY_STATIC_IP $STATIC_IP does not match $GATEWAY_ENV's deployed static IP $DEPLOYED_IP"
   PARAMS+=("gatewayStaticIp=$STATIC_IP")
   echo "gateway:      $STATIC_IP/32 (second pass; matches the deployed static IP)"
 elif [[ "$APPLY" -eq 1 ]]; then
-  die "$GATEWAY_ENV is deployed (static IP $DEPLOYED_IP): set LF_POC_GATEWAY_STATIC_IP=$DEPLOYED_IP;" \
+  die "$GATEWAY_ENV is deployed (static IP $DEPLOYED_IP): set FAP_POC_GATEWAY_STATIC_IP=$DEPLOYED_IP;" \
     "without it the sandbox-to-gateway rules widen back to the whole gateway subnet"
 else
   echo "deploy.sh: WARNING: $GATEWAY_ENV is deployed (static IP $DEPLOYED_IP) but" \
-    "LF_POC_GATEWAY_STATIC_IP is unset; this what-if previews the rules widened back to the" \
+    "FAP_POC_GATEWAY_STATIC_IP is unset; this what-if previews the rules widened back to the" \
     "whole gateway subnet, and --apply would refuse" >&2
-  echo "gateway:      whole gateway subnet (dry run only; --apply needs LF_POC_GATEWAY_STATIC_IP=$DEPLOYED_IP)"
+  echo "gateway:      whole gateway subnet (dry run only; --apply needs FAP_POC_GATEWAY_STATIC_IP=$DEPLOYED_IP)"
 fi
 
 echo "== bicep build"
 az bicep build --file "$TEMPLATE" --stdout >/dev/null
 
-DEPLOYMENT_NAME="lf-agent-poc-$(date -u +%Y%m%d%H%M%S)"
+DEPLOYMENT_NAME="fap-agent-poc-$(date -u +%Y%m%d%H%M%S)"
 
 echo "== what-if (read-only)"
 az deployment sub what-if \
@@ -267,7 +267,7 @@ fi
 
 teardown_hint() {
   echo "Teardown: az group delete -n $RESOURCE_GROUP --subscription $SUBSCRIPTION"
-  echo "     and: az network watcher flow-log delete --location $LOCATION --name fl-lf-aca-sandbox --subscription $SUBSCRIPTION"
+  echo "     and: az network watcher flow-log delete --location $LOCATION --name fl-fap-aca-sandbox --subscription $SUBSCRIPTION"
 }
 
 echo "== deploy (confirm the what-if above to proceed)"

@@ -2,9 +2,9 @@
 // to the VNet"). A VNet takes one policy, and it applies to every resource in the VNet, so
 // both ACA environments (and the firewall's own lookups) share it.
 //
-//   priority 100    Allow  allow-platform  dnsdl-lf-allow      the names below
-//   priority 110    Allow  allow-gateway   dnsdl-lf-gateway    the gateway environment's default domain (gatewayDns.bicep)
-//   priority 65000  Block  block-all       dnsdl-lf-block-all  `.` (everything else)
+//   priority 100    Allow  allow-platform  dnsdl-fap-allow      the names below
+//   priority 110    Allow  allow-gateway   dnsdl-fap-gateway    the gateway environment's default domain (gatewayDns.bicep)
+//   priority 65000  Block  block-all       dnsdl-fap-block-all  `.` (everything else)
 //
 // `.` is Block from the first deployment and never Alert: Alert permits the query, so an
 // Alert window would leave DNS open to whatever runs during it. main.bicep links this
@@ -36,7 +36,7 @@
 // each is reviewed individually before it is added.
 //
 // Logs: the DnsResponse category goes to the capped egress evidence workspace
-// (log-lf-sandbox-egress). Its only documented table is the resource-specific
+// (log-fap-sandbox-egress). Its only documented table is the resource-specific
 // DNSQueryLogs, so the setting asks for it (Dedicated).
 
 import { location, tags } from '../constants.bicep'
@@ -67,7 +67,7 @@ resource policy 'Microsoft.Network/dnsResolverPolicies@2025-05-01' = {
 }
 
 resource allowList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
-  name: 'dnsdl-lf-allow'
+  name: 'dnsdl-fap-allow'
   location: location
   tags: tags
   properties: {
@@ -95,7 +95,7 @@ resource allowList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
 }
 
 resource blockList 'Microsoft.Network/dnsResolverDomainLists@2025-05-01' = {
-  name: 'dnsdl-lf-block-all'
+  name: 'dnsdl-fap-block-all'
   location: location
   tags: tags
   properties: {

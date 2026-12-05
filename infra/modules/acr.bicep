@@ -9,7 +9,7 @@
 //    every image in it: only images every task may read go here, never gateway or
 //    MCP-server images. It carries no AcrPull assignment (pulls are anonymous).
 //
-// Push (WI#27): the push identity (id-lf-push) holds AcrPush on exactly these two
+// Push (WI#27): the push identity (id-fap-push) holds AcrPush on exactly these two
 // registries and nothing else holds a push-capable role anywhere in the tree. It is attached
 // to the push host VM only (pushHost.bicep), never to anything in either ACA environment. The
 // VM reaches both registries through these same private endpoints (snet-build is admitted on
