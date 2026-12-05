@@ -19,6 +19,7 @@ No test here needs Docker.
 from __future__ import annotations
 
 import base64
+import codecs
 import hashlib
 import importlib.metadata
 import inspect
@@ -42,6 +43,7 @@ import mcp_types as types
 import pytest
 from mcp import Client, MCPError, StdioServerParameters
 from packaging.requirements import Requirement
+from packaging.version import InvalidVersion, Version
 
 from poc.evidence import (
     DECISION_ALLOW,
@@ -1831,6 +1833,9 @@ def test_req4_gateway_cli_serves_the_pinned_catalogue_and_denies_nan_on_the_wire
 LOCKFILE = REPO_ROOT / "requirements-lock.txt"
 IMAGE_LOCKFILE = REPO_ROOT / "poc" / "agent" / "requirements.txt"
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9A-Za-z.+!-]+)")
+# PEP 508's name rule: letters, digits, '.', '_' and '-', starting and ending with a letter or
+# digit. pip refuses a pin whose name breaks it (`ruff.==1.0`), so none may parse here.
+_PEP508_NAME = re.compile(r"[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
 _HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})")
 
 
@@ -1838,25 +1843,82 @@ def _canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _is_public_version(text: str) -> bool:
+    """A PEP 440 version with no local part, written in its canonical form. pip reads a
+    requirement whose text ends like an archive (``ruff==1.0+x.zip``, a valid local version)
+    as a local file path and builds it, so a pin must be nothing but a public version."""
+    try:
+        version = Version(text)
+    except InvalidVersion:
+        return False
+    return version.local is None and str(version) == text
+
+
+_BOMS = (codecs.BOM_UTF8, codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)
+# pip decodes a requirements file by a BOM, else by a PEP 263 declaration on either of its
+# first two lines (pip/_internal/req/req_file.py _decode_req_file, same pattern), else UTF-8.
+_CODING = re.compile(rb"coding[:=]\s*([-\w.]+)")
+
+
 def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
-    """name -> (version, hashes). Every requirement must be an exact pin with hashes."""
+    """name -> (version, hashes). Every requirement must be an exact pin with hashes.
+
+    The file must be plain ASCII with no BOM and no coding declaration, so pip and this
+    parser decode the same bytes to the same text, and its lines must join and lose their
+    comments the same way under pip's rules as under this parser's (WI#37). These checks
+    apply to every lockfile read here: requirements-lock.txt, poc/agent/requirements.txt
+    and requirements-lint.txt."""
+    data = path.read_bytes()
+    assert not data.startswith(_BOMS), f"{path.name}: starts with a byte-order mark"
+    assert data.isascii(), f"{path.name}: holds a non-ASCII byte"
+    assert not any(_CODING.search(line) for line in data.split(b"\n")[:2]), (
+        f"{path.name}: a coding declaration in the first two lines")
     pins: dict[str, tuple[str, set[str]]] = {}
     current: str | None = None
-    for raw in path.read_text().splitlines():
-        line = raw.split("#", 1)[0].strip() if not raw.lstrip().startswith("--hash") else raw.strip()
+    # pip (req_file.py join_lines, then ignore_comments) joins a line ending in a backslash
+    # to the next one, dropping that one backslash and keeping any other, then strips a
+    # comment only from a '#' at line start or after whitespace. So the only join accepted
+    # here is a pin or hash line, ending in a space and one backslash and holding no other
+    # backslash and no '#', onto a hash line; every hash line must be such a join; and the
+    # first '#' on any line must start a comment as pip reads it. pip then splits the joined
+    # line into options on ' ' only, so no other whitespace may appear. A pin's name must be
+    # a valid PEP 508 name, as pip requires.
+    continued = False
+    for raw in data.decode("ascii").splitlines():
+        assert not re.search(r"[^\S ]", raw), f"{path.name}: whitespace other than a space: {raw!r}"
+        is_hash = raw.lstrip().startswith("--hash")
+        assert is_hash == continued, (
+            f"{path.name}: a hash line must follow, and only a hash line may follow, a line ending in ' \\': {raw!r}")
+        first = raw.find("#")
+        assert first <= 0 or raw[first - 1].isspace(), f"{path.name}: a '#' pip does not read as a comment: {raw!r}"
+        continued = raw.endswith("\\")
+        if continued:
+            # pip never joins a comment line, and on a joined line a comment would swallow
+            # the hash that follows
+            assert "#" not in raw, f"{path.name}: a '#' on a line ending in a backslash: {raw!r}"
+            # without the space pip glues this line's last token to the next line's first
+            assert raw.endswith(" \\"), f"{path.name}: no space before the trailing backslash: {raw!r}"
+            # pip drops the last backslash only and keeps any other in the line's text
+            assert raw.count("\\") == 1, f"{path.name}: more than one backslash on a continued line: {raw!r}"
+        line = raw.split("#", 1)[0].strip() if not is_hash else raw.strip()
         if not line:
             continue
         if line.startswith("--hash"):
             assert current is not None, f"{path.name}: hash before any requirement: {raw!r}"
             hashes = _HASH.findall(line)
-            assert hashes and line.rstrip(" \\") == f"--hash=sha256:{hashes[0]}", f"{path.name}: {raw!r}"
+            assert hashes and line.removesuffix("\\").rstrip() == f"--hash=sha256:{hashes[0]}", f"{path.name}: {raw!r}"
             pins[current][1].update(hashes)
             continue
-        match = _PIN.fullmatch(line.rstrip(" \\").strip())
+        match = _PIN.fullmatch(line.removesuffix("\\").rstrip())
         assert match, f"{path.name}: not an exact pin: {raw!r}"
+        assert _PEP508_NAME.fullmatch(match.group(1)), f"{path.name}: not a valid PEP 508 name: {raw!r}"
         current = _canonical(match.group(1))
         assert current not in pins, f"{path.name}: {current} pinned twice"
+        assert _is_public_version(match.group(2)), (
+            f"{path.name}: not a public PEP 440 version in canonical form (pip reads one like 1.0+x.zip as an "
+            f"archive path): {raw!r}")
         pins[current] = (match.group(2), set())
+    assert not continued, f"{path.name}: the last line ends in a backslash"
     assert all(hashes for _, hashes in pins.values()), f"{path.name}: a pin without hashes"
     return pins
 
@@ -1879,6 +1941,126 @@ def test_the_host_lockfile_and_the_image_lockfile_pin_the_same_runtime_set():
         assert hashes <= lock[name][1], f"{name}: an image wheel hash is not in requirements-lock.txt"
     # The host lock adds the test group's dependency closure and nothing else.
     assert set(lock) - set(image) == _test_group_closure() - set(image)
+
+
+LINT_LOCKFILE = REPO_ROOT / "requirements-lint.txt"
+
+
+def test_the_lint_lockfile_pins_with_hashes_only():
+    # _read_lock fails on a file pip would decode differently (a BOM, a non-ASCII byte, a
+    # coding declaration) or would join, split and strip of comments differently (a
+    # backslash continuation onto anything but a hash line, a comment or a second backslash
+    # on a continued line, a '#' pip keeps, whitespace other than a space), on any line that
+    # is not an exact pin to a public version under a valid PEP 508 name or a sha256 hash (an
+    # --index-url, a -e, a bare name, a version pip reads as an archive path) and on a pin
+    # without hashes. Installed with --require-hashes, pip then takes nothing but these
+    # pins, each only from a file whose sha256 is listed here (WI#37).
+    assert _read_lock(LINT_LOCKFILE), "requirements-lint.txt pins nothing"
+
+
+@pytest.mark.parametrize(("content", "message"), [
+    (codecs.BOM_UTF8 + b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "byte-order mark"),
+    (codecs.BOM_UTF16_LE + "ruff==1.0\n".encode("utf-16-le"), "byte-order mark"),
+    (b"# \xc3\xa9\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "non-ASCII byte"),
+    (b"# -*- coding: latin-1 -*-\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "coding declaration"),
+    (b"# lock\n# vim: set fileencoding=ascii :\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n",
+     "coding declaration"),
+    # pip joins the commented line to the hash line, then the comment swallows the hash
+    (b"ruff==1.0 # c \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "a '#' on a line ending in a backslash"),
+    # pip keeps a '#' with no whitespace before it: it reads 'ruff==1.0#c' as the pin
+    (b"ruff==1.0#c \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "does not read as a comment"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"#c\n", "does not read as a comment"),
+    # a comment or a blank line ends pip's join, so the hash after it belongs to no pin
+    (b"ruff==1.0 \\\n# c\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    (b"ruff==1.0 \\\n\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    # no continuation (no backslash, or a space after it): pip does not join at all
+    (b"ruff==1.0\n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    (b"ruff==1.0 \\ \n    --hash=sha256:" + b"0" * 64 + b"\n", "only a hash line may follow"),
+    # no space before the backslash: pip glues the two hashes into one token
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\\\n--hash=sha256:" + b"1" * 64 + b"\n",
+     "no space before the trailing backslash"),
+    # pip never joins a comment line, even one ending in a backslash
+    (b"# c \\\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "a '#' on a line ending in a backslash"),
+    # pip splits a joined line into options on ' ' only, so a tab or another whitespace
+    # character before '--hash' leaves it inside the requirement text
+    (b"ruff==1.0 \\\n\t--hash=sha256:" + b"0" * 64 + b"\n", "whitespace other than a space"),
+    (b"ruff==1.0 \\\n\x1f--hash=sha256:" + b"0" * 64 + b"\n", "whitespace other than a space"),
+    (b"ruff==1.0\t\\\n    --hash=sha256:" + b"0" * 64 + b"\n", "whitespace other than a space"),
+    # pip reads a requirement ending like an archive as a local path, and builds it;
+    # 1.0+x.zip is a valid PEP 440 local version, 1.0.tar.gz no version at all
+    (b"ruff==1.0+x.zip \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a public PEP 440 version"),
+    (b"ruff==1.0.tar.gz \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a public PEP 440 version"),
+    (b"ruff==1.0+local \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a public PEP 440 version"),
+    # not canonical: pip would compare 1.0.post1, which this file never names
+    (b"ruff==1.0-1 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a public PEP 440 version"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b" \\\n", "last line ends in a backslash"),
+    # pip drops only the last backslash of a continued line and keeps any other in the text
+    (b"ruff==1.0 \\ \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "more than one backslash on a continued line"),
+    (b"ruff==1.0\\ \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "more than one backslash on a continued line"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b" \\ \\\n    --hash=sha256:" + b"1" * 64 + b"\n",
+     "more than one backslash on a continued line"),
+    # a name PEP 508 refuses: it must end, as it starts, with a letter or digit
+    (b"ruff.==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
+    (b"ruff-==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
+    (b"ruff_==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
+])
+def test_read_lock_refuses_a_file_pip_could_read_differently(tmp_path, content, message):
+    path = tmp_path / "requirements-x.txt"
+    path.write_bytes(content)
+    with pytest.raises(AssertionError, match=message):
+        _read_lock(path)
+    # The same pin, plain ASCII and joined as pip joins it, parses: the refusal is the case
+    # above, nothing else.
+    path.write_bytes(b"# lock\nruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n")
+    assert _read_lock(path) == {"ruff": ("1.0", {"0" * 64})}
+
+
+def _lint_group_pin(raw: str) -> tuple[str, str]:
+    """(canonical name, version) of a pyproject lint-group entry, which must be exactly one
+    '==' specifier on a public version: no URL, no marker, no extras, no wildcard, no range."""
+    requirement = Requirement(raw)
+    assert requirement.url is None and not requirement.marker and not requirement.extras, (
+        f"lint group entry carries a URL, a marker or extras: {raw!r}")
+    specs = list(requirement.specifier)
+    assert len(specs) == 1 and specs[0].operator == "==", (
+        f"lint group entry is not exactly one '==' specifier: {raw!r}")
+    assert _is_public_version(specs[0].version), (
+        f"lint group entry does not pin a public PEP 440 version in canonical form: {raw!r}")
+    return _canonical(requirement.name), specs[0].version
+
+
+@pytest.mark.parametrize(("raw", "message"), [
+    ("ruff @ https://example.invalid/ruff-0.16.10.whl", "a URL, a marker or extras"),
+    ("ruff==0.16.10; python_version >= '3'", "a URL, a marker or extras"),
+    ("ruff[x]==0.16.10", "a URL, a marker or extras"),
+    ("ruff", "not exactly one '==' specifier"),
+    ("ruff>=0.16", "not exactly one '==' specifier"),
+    ("ruff===0.16.10", "not exactly one '==' specifier"),
+    ("ruff==0.16.10,!=0.16.9", "not exactly one '==' specifier"),
+    ("ruff==0.16.*", "public PEP 440 version"),
+    ("ruff==0.16.10+x.zip", "public PEP 440 version"),
+    ("ruff==0.16.10.0-1", "public PEP 440 version"),
+])
+def test_lint_group_pin_refuses_anything_but_one_exact_public_pin(raw, message):
+    with pytest.raises(AssertionError, match=re.escape(message)):
+        _lint_group_pin(raw)
+    assert _lint_group_pin("Ruff==0.16.10") == ("ruff", "0.16.10")
+
+
+def test_the_lint_group_and_the_lint_lockfile_pin_the_same_set():
+    # One hash-pinned set, as for the host lock above: the pyproject lint group and
+    # requirements-lint.txt name the same distributions at the same exact versions (ruff
+    # has no dependencies, so the group is the whole closure) (WI#37).
+    lint = _read_lock(LINT_LOCKFILE)
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    group = dict(_lint_group_pin(raw) for raw in project["dependency-groups"]["lint"])
+    assert group == {name: version for name, (version, _) in lint.items()}, (
+        "pyproject.toml's lint group and requirements-lint.txt disagree: move both together")
+    # The lint pins stay out of the host lock, which covers `dependencies` and `test` only.
+    # Not implied by the host-lock closure test above: that one passes when ruff is also
+    # declared in `dependencies` (and the image lock) or in the `test` group, and a second
+    # ruff pin there is what this refuses.
+    assert not set(group) & set(_read_lock(LOCKFILE)), "a lint pin is also in requirements-lock.txt"
 
 
 def _test_group_closure() -> set[str]:

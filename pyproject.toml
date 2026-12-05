@@ -23,7 +23,9 @@ test = [
     "packaging>=24",  # tests/test_gateway.py parses the lockfile and pyproject requirements with it
 ]
 # Exact pin, outside requirements-lock.txt: that lock covers `dependencies` and the
-# `test` group only (tests/test_gateway.py holds it to exactly that set).
+# `test` group only (tests/test_gateway.py holds it to exactly that set). The
+# hash-pinned install for this group is requirements-lint.txt; tests/test_gateway.py holds
+# the two to the same pin.
 lint = [
     "ruff==0.16.10",
 ]
@@ -31,11 +33,37 @@ lint = [
 [tool.ruff]
 # The code's existing width; only the import sorter's wrapping uses it (E501 is not selected).
 line-length = 120
+# Set here, not inferred: without it ruff takes the target from [project].requires-python,
+# outside this table, and a higher floor there stops it reporting syntax 3.12 rejects
+# (`except A, B:` passes with ">=3.14"). CI runs 3.12 (WI#37).
+target-version = "py312"
+# Lint every file under the given paths whatever an ignore file says. By default ruff
+# skips files named in a .ignore or .gitignore, in .git/info/exclude or the global git
+# excludes, including ignore files in directories ABOVE the repo root (a
+# .claude/worktrees/.ignore above a drain worktree), where the edit gate cannot reach.
+# A skipped file is not reported, and no files at all still passes (WI#37).
+respect-gitignore = false
+# Drop ruff's built-in directory excludes as well: 0.16.10 skips any directory named, among
+# others, dist, _build, venv, .venv, site-packages or node_modules, so a poc/x/dist/f.py
+# would never be linted. poc/ and tests/ hold no virtualenv or build output (WI#37).
+exclude = []
 
 [tool.ruff.lint]
 # ruff's long-standing default set (E4, E7, E9, F) plus import sorting, spelled out:
-# the pinned ruff's implicit default is several hundred rules wider.
-select = ["E4", "E7", "E9", "F", "I"]
+# the pinned ruff's implicit default is several hundred rules wider. PGH004 rejects a
+# blanket noqa (`# noqa`, `# ruff: noqa`, `# flake8: noqa` without codes), which would
+# otherwise silence every rule on a line or in a whole file (WI#37). A file-level noqa
+# naming PGH004 itself, even joined to another code (E501PGH004), would turn that check
+# off, so tests/test_lint_tooling.py fails on any occurrence of PGH004 in a linted file,
+# and on any .ipynb under poc/ or tests/. What remains is left to the edit gate, which
+# protects every *.py (**/*.py in gate.json) and all of poc/ and tests/: an in-file
+# suppression comment naming specific codes (`# noqa: X`, `# ruff: noqa: X`,
+# `# ruff: ignore[X]`, `# ruff: disable[X]` ranges) silences the rules it names, and an
+# isort action comment, which names no code and which PGH004 does not flag, switches off
+# or narrows import sorting (I001): `# isort: skip_file` for the file, `# isort: off` up
+# to `# isort: on`, `# isort: skip` for one statement, `# isort: split` between blocks,
+# and each in its `# ruff: isort:` form.
+select = ["E4", "E7", "E9", "F", "I", "PGH004"]
 
 [tool.ruff.lint.isort]
 # Keep `NAME as ALIAS` inside its parenthesised `from` import instead of splitting it out.

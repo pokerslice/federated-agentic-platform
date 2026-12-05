@@ -17,7 +17,9 @@
     "setup.cfg",
     "pytest.toml",
     ".pytest.toml",
-    ".ignore",
+    "**/.ignore",
+    "**/.rgignore",
+    "**/.fdignore",
     "**/ruff.toml",
     "**/.ruff.toml",
     "**/conftest.py",
@@ -68,6 +70,6 @@
   "verify_allowlist": [
     "pytest",
     "pytest -q",
-    "ruff check poc tests"
+    "ruff check --no-cache poc tests"
   ]
 }
