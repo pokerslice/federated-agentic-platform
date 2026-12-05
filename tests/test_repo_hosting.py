@@ -1110,7 +1110,7 @@ def test_the_ruleset_requires_a_pr_the_strict_quality_check_and_no_rewrite(rules
 GITHUB_COORDINATES = {
     "FORGE_PLATFORM": "github",
     "FORGE_GITHUB_OWNER": "pokerslice",
-    "FORGE_GITHUB_REPO": "LF_Federated_Agentic_AI",
+    "FORGE_GITHUB_REPO": "federated-agentic-platform",
 }
 CREDENTIAL_KEY = re.compile(r"TOKEN|(?:^|_)PAT(?:_|$)|SECRET|PASSW|CREDENTIAL|KEY|AUTH", re.I)
 CREDENTIAL_VALUE = re.compile(r"gh[pousr]_|github_pat_|-----BEGIN")
@@ -1161,7 +1161,7 @@ def test_the_harness_loader_resolves_the_github_repo(forge_harness):
     proc = subprocess.run(["bash", "-c", script, "load", str(forge_harness)], cwd=REPO_ROOT, env=env,
                           capture_output=True, text=True, timeout=60)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == "github pokerslice/LF_Federated_Agentic_AI\n"
+    assert proc.stdout == "github pokerslice/federated-agentic-platform\n"
     port = forge_harness.with_name("port.sh")
     proc = subprocess.run(["bash", str(port), "get_required_authority"], cwd=REPO_ROOT, env=env,
                           capture_output=True, text=True, timeout=60)

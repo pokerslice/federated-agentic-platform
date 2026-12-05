@@ -19,8 +19,9 @@ Everything runs locally — Docker for sandboxes, a mock model/tool plane, no Az
 
 ## Repo Hosting & Git
 - **In force since 2026-10-30 (WI#38).** Host: GitHub, private,
-  `pokerslice/LF_Federated_Agentic_AI`, with an `origin` remote and the `protect-main`
-  ruleset applied (GitHub ruleset id 26195543). `forge.env` names the **github adapter**
+  `pokerslice/federated-agentic-platform` (renamed 2026-12-01), with an `origin` remote
+  and the `protect-main` ruleset applied (GitHub ruleset id 26195543). `forge.env` names
+  the **github adapter**
   (`FORGE_PLATFORM=github`, `FORGE_GITHUB_OWNER`, `FORGE_GITHUB_REPO`; coordinates only).
 - The ruleset is kept as code in `.github/rulesets/protect-main.json`: a PR is required,
   with 0 required approving reviews; the `quality` check is required, with the strict
@@ -138,3 +139,4 @@ subject to residuals (a) and (b) below.**
 ## Agent Overrides
 - Run security-reviewer on any change touching `catalogue/**` or sandbox egress
   configuration, regardless of diff size.
+<!-- DEFERRED: AB#64 (CR1, R3) — prose-reflow -->
