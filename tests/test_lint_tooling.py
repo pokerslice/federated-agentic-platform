@@ -1,15 +1,16 @@
 """Pins the controls on the lint step: its config and its binary (WI#37).
 
 Developer tooling, not a product requirement, so nothing here carries a requirement
-annotation. ``ruff check poc tests`` is part of the verification bar, so what decides
-its verdict sits under the same controls as pytest's: the edit gate protects every file
-ruff reads its configuration from; the root ``[tool.ruff]`` table is pinned whole, and
-it tells ruff to lint every file under the given paths whatever an ignore file or its
-built-in excludes say; no other ruff config file, tracked, untracked or git-ignored, may
-sit at the repo root or under poc/ or tests/; no file ruff lints there holds the
-blanket-noqa rule's code at all, and no notebook sits there; and the tool itself installs
-only from sha256 hashes (``requirements-lint.txt``; tests/test_gateway.py holds it to the
-pyproject ``lint`` group).
+annotation. ``ruff check poc tests`` (``ruff check --no-cache poc tests`` locally) is part
+of the verification bar, so what decides its verdict sits under the same controls as
+pytest's: the edit gate protects every file ruff reads its configuration from; the root
+``[tool.ruff]`` table is pinned whole, and it tells ruff to lint every file under the
+given paths whatever an ignore file or its built-in excludes say; no other ruff config
+file, tracked, untracked or git-ignored, may sit at the repo root or under poc/ or
+tests/; no file ruff lints there holds the blanket-noqa rule's code at all, and no
+notebook sits there; and the tool itself installs only from sha256 hashes
+(``requirements-lint.txt``; tests/test_gateway.py holds it to the pyproject ``lint``
+group).
 """
 
 from __future__ import annotations
@@ -51,9 +52,15 @@ LINT_PROTECTED = {
     "**/requirements*.txt",
 }
 
-# The whole root [tool.ruff] table. Anything that narrows what ruff checks (a shorter
+# The whole root [tool.ruff] table. Any config that narrows what ruff checks (a shorter
 # select, an ignore or per-file-ignores, an exclude or extend-exclude, an `extend` that
-# pulls in another config file, respect-gitignore back on) changes this dict.
+# pulls in another config file, respect-gitignore back on, a later target-version) changes
+# this dict: target-version is set here because ruff otherwise takes it from
+# [project].requires-python, outside the table. What still decides the verdict from
+# outside it: the command line (verify_allowlist in gate.json, the workflow's Lint step),
+# the ruff binary on PATH (requirements-lint.txt pins what to install), another ruff
+# config file (the test below), and in-file suppression and isort action comments (the
+# residual named in pyproject.toml).
 #
 # What respect-gitignore = false and exclude = [] do was checked by hand with the pinned
 # ruff 0.16.10 when they were set (WI#37), on a scratch tree holding a seeded F401:
@@ -71,6 +78,7 @@ LINT_PROTECTED = {
 # .rgignore, .ruffignore or .fdignore hid a file from ruff.
 EXPECTED_RUFF_TABLE = {
     "line-length": 120,
+    "target-version": "py312",
     "respect-gitignore": False,
     "exclude": [],
     "lint": {

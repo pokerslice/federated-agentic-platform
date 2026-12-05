@@ -67,11 +67,13 @@ subject to residuals (a) and (b) below.**
   - (a) **S2: the required check is defined by the PR it judges.** A PR can change what
     `quality` runs, and its own run then judges it. It can do so through the workflow,
     `tests/conftest.py`, the allowlist, a new `conftest.py`, the pyproject pytest settings,
-    a second workflow, or code the tests import. Code running inside the pytest session
-    (tests and anything they import) can also rewrite reports or the gate in process, and
-    the gate cannot detect that. The ruleset requires 0 approving reviews, so independent
-    review is a step in the harness process, not a rule GitHub enforces at merge. Deferred
-    to WI#40.
+    a second workflow, or code the tests import. The lint step's controls move the same
+    way: a PR can change `[tool.ruff]` together with `EXPECTED_RUFF_TABLE` in
+    `tests/test_lint_tooling.py`, or `requirements-lint.txt` together with the pyproject
+    `lint` group. Code running inside the pytest session (tests and anything they import)
+    can also rewrite reports or the gate in process, and the gate cannot detect that. The
+    ruleset requires 0 approving reviews, so independent review is a step in the harness
+    process, not a rule GitHub enforces at merge. Deferred to WI#40.
   - (b) **S1: forge authority.** Drain and forge operations run with the operator's own
     admin-scoped `gh` session, not a least-authority token. That session can edit or
     delete the `protect-main` ruleset. Deferred to dotfiles AB#810.
@@ -97,10 +99,13 @@ subject to residuals (a) and (b) below.**
 - `pytest` (from repo root; suites live under `tests/`)
 
 ## Lint Command
-- `ruff check poc tests` (from repo root; config in `pyproject.toml` `[tool.ruff]`,
-  ruff pinned exactly in its `lint` dependency group). The explicit paths are part of
-  the command: with `exclude = []` a bare `ruff check` walks the whole tree, `.venv` and
-  `.claude/worktrees/` included, and is not supported.
+- `ruff check --no-cache poc tests` (from repo root; config in `pyproject.toml`
+  `[tool.ruff]`, ruff pinned exactly in its `lint` dependency group). The explicit paths
+  are part of the command: with `exclude = []` a bare `ruff check` walks the whole tree,
+  `.venv` and `.claude/worktrees/` included, and is not supported. `--no-cache` because
+  ruff's cache keys on a file's mtime: a file rewritten with its old mtime restored is
+  passed from the ungated `.ruff_cache/` unread. CI lints a fresh checkout, so its Lint
+  step keeps `ruff check poc tests`.
 - Install the linter from hashes only (WI#37):
   `pip install --require-hashes --only-binary=:all: -r requirements-lint.txt`.
   `requirements-lint.txt` pins the same ruff as the `lint` group, with the sha256 of
@@ -108,19 +113,26 @@ subject to residuals (a) and (b) below.**
   Only those wheels are hashed, so the install fails on musllinux (Alpine), Windows and
   `linux_armv6l`: no wheel ruff publishes for those platforms has a listed hash.
   CI still installs ruff by version only until WI#41 switches it.
+  <!-- DEFERRED: AB#65 (S3, M1) — CI hash-pin owner -->
 - `[tool.ruff]` sets `respect-gitignore = false` and `exclude = []`, so ruff checks every
   `*.py` under `poc/` and `tests/`. No ignore file (`.ignore`, `.gitignore`, git's exclude
   files, including one above the repo root such as `.claude/worktrees/.ignore`, which the
   gate cannot protect) and no built-in exclude (`dist`, `venv`, `.venv`, ...) drops one.
+  It also sets `target-version = "py312"`, so the syntax ruff accepts does not follow
+  `requires-python`, which sits outside the table.
   `tests/test_lint_tooling.py` pins the whole `[tool.ruff]` table and fails on any other
   ruff config at the repo root or under `poc/` or `tests/`, tracked, untracked or
   git-ignored (a `ruff.toml`, a `.ruff.toml`, a nested `pyproject.toml` with
   `[tool.ruff]`), which would replace it. PGH004 rejects a blanket `noqa`. The same test
   fails on any occurrence of `PGH004` (any case) in a file ruff lints there, since a
   `noqa` naming it, even joined to another code (`E501PGH004`), switches that off, and on
-  any `.ipynb` there. The residual is an in-file suppression comment naming specific
-  codes (`# noqa: X`, `# ruff: noqa: X`, `# ruff: ignore[X]`, `# ruff: disable[X]`
-  ranges), which still silences those rules; it is left to the edit gate on `**/*.py`.
+  any `.ipynb` there. Two in-file residuals are left to the edit gate on `**/*.py`: a
+  suppression comment naming specific codes (`# noqa: X`, `# ruff: noqa: X`,
+  `# ruff: ignore[X]`, `# ruff: disable[X]` ranges) still silences those rules, and an
+  isort action comment, which names no code and which PGH004 does not flag, switches off
+  or narrows import sorting (I001): `# isort: skip_file` for the file, `# isort: off` up
+  to `# isort: on`, `# isort: skip` for one statement, `# isort: split` between blocks,
+  and each in its `# ruff: isort:` form.
 
 ## Local Dev Setup
 - Requires: Docker Desktop running, python3, jq

@@ -33,6 +33,10 @@ lint = [
 [tool.ruff]
 # The code's existing width; only the import sorter's wrapping uses it (E501 is not selected).
 line-length = 120
+# Set here, not inferred: without it ruff takes the target from [project].requires-python,
+# outside this table, and a higher floor there stops it reporting syntax 3.12 rejects
+# (`except A, B:` passes with ">=3.14"). CI runs 3.12 (WI#37).
+target-version = "py312"
 # Lint every file under the given paths whatever an ignore file says. By default ruff
 # skips files named in a .ignore or .gitignore, in .git/info/exclude or the global git
 # excludes, including ignore files in directories ABOVE the repo root (a
@@ -51,10 +55,14 @@ exclude = []
 # otherwise silence every rule on a line or in a whole file (WI#37). A file-level noqa
 # naming PGH004 itself, even joined to another code (E501PGH004), would turn that check
 # off, so tests/test_lint_tooling.py fails on any occurrence of PGH004 in a linted file,
-# and on any .ipynb under poc/ or tests/. What remains, an in-file suppression comment
-# naming specific codes (`# noqa: X`, `# ruff: noqa: X`, `# ruff: ignore[X]`,
-# `# ruff: disable[X]` ranges) silencing the rules it names, is left to the edit gate,
-# which protects every *.py (**/*.py in gate.json) and all of poc/ and tests/.
+# and on any .ipynb under poc/ or tests/. What remains is left to the edit gate, which
+# protects every *.py (**/*.py in gate.json) and all of poc/ and tests/: an in-file
+# suppression comment naming specific codes (`# noqa: X`, `# ruff: noqa: X`,
+# `# ruff: ignore[X]`, `# ruff: disable[X]` ranges) silences the rules it names, and an
+# isort action comment, which names no code and which PGH004 does not flag, switches off
+# or narrows import sorting (I001): `# isort: skip_file` for the file, `# isort: off` up
+# to `# isort: on`, `# isort: skip` for one statement, `# isort: split` between blocks,
+# and each in its `# ruff: isort:` form.
 select = ["E4", "E7", "E9", "F", "I", "PGH004"]
 
 [tool.ruff.lint.isort]

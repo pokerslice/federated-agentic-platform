@@ -1833,6 +1833,9 @@ def test_req4_gateway_cli_serves_the_pinned_catalogue_and_denies_nan_on_the_wire
 LOCKFILE = REPO_ROOT / "requirements-lock.txt"
 IMAGE_LOCKFILE = REPO_ROOT / "poc" / "agent" / "requirements.txt"
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9A-Za-z.+!-]+)")
+# PEP 508's name rule: letters, digits, '.', '_' and '-', starting and ending with a letter or
+# digit. pip refuses a pin whose name breaks it (`ruff.==1.0`), so none may parse here.
+_PEP508_NAME = re.compile(r"[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
 _HASH = re.compile(r"--hash=sha256:([0-9a-f]{64})")
 
 
@@ -1873,11 +1876,13 @@ def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
     pins: dict[str, tuple[str, set[str]]] = {}
     current: str | None = None
     # pip (req_file.py join_lines, then ignore_comments) joins a line ending in a backslash
-    # to the next one, then strips a comment only from a '#' at line start or after
-    # whitespace. So the only join accepted here is a pin or hash line, ending in a space
-    # and one backslash and holding no '#', onto a hash line; every hash line must be such
-    # a join; and the first '#' on any line must start a comment as pip reads it. pip then
-    # splits the joined line into options on ' ' only, so no other whitespace may appear.
+    # to the next one, dropping that one backslash and keeping any other, then strips a
+    # comment only from a '#' at line start or after whitespace. So the only join accepted
+    # here is a pin or hash line, ending in a space and one backslash and holding no other
+    # backslash and no '#', onto a hash line; every hash line must be such a join; and the
+    # first '#' on any line must start a comment as pip reads it. pip then splits the joined
+    # line into options on ' ' only, so no other whitespace may appear. A pin's name must be
+    # a valid PEP 508 name, as pip requires.
     continued = False
     for raw in data.decode("ascii").splitlines():
         assert not re.search(r"[^\S ]", raw), f"{path.name}: whitespace other than a space: {raw!r}"
@@ -1893,17 +1898,20 @@ def _read_lock(path: Path) -> dict[str, tuple[str, set[str]]]:
             assert "#" not in raw, f"{path.name}: a '#' on a line ending in a backslash: {raw!r}"
             # without the space pip glues this line's last token to the next line's first
             assert raw.endswith(" \\"), f"{path.name}: no space before the trailing backslash: {raw!r}"
+            # pip drops the last backslash only and keeps any other in the line's text
+            assert raw.count("\\") == 1, f"{path.name}: more than one backslash on a continued line: {raw!r}"
         line = raw.split("#", 1)[0].strip() if not is_hash else raw.strip()
         if not line:
             continue
         if line.startswith("--hash"):
             assert current is not None, f"{path.name}: hash before any requirement: {raw!r}"
             hashes = _HASH.findall(line)
-            assert hashes and line.rstrip(" \\") == f"--hash=sha256:{hashes[0]}", f"{path.name}: {raw!r}"
+            assert hashes and line.removesuffix("\\").rstrip() == f"--hash=sha256:{hashes[0]}", f"{path.name}: {raw!r}"
             pins[current][1].update(hashes)
             continue
-        match = _PIN.fullmatch(line.rstrip(" \\").strip())
+        match = _PIN.fullmatch(line.removesuffix("\\").rstrip())
         assert match, f"{path.name}: not an exact pin: {raw!r}"
+        assert _PEP508_NAME.fullmatch(match.group(1)), f"{path.name}: not a valid PEP 508 name: {raw!r}"
         current = _canonical(match.group(1))
         assert current not in pins, f"{path.name}: {current} pinned twice"
         assert _is_public_version(match.group(2)), (
@@ -1941,12 +1949,12 @@ LINT_LOCKFILE = REPO_ROOT / "requirements-lint.txt"
 def test_the_lint_lockfile_pins_with_hashes_only():
     # _read_lock fails on a file pip would decode differently (a BOM, a non-ASCII byte, a
     # coding declaration) or would join, split and strip of comments differently (a
-    # backslash continuation onto anything but a hash line, a comment on a continued line,
-    # a '#' pip keeps, whitespace other than a space), on any line that is not an exact pin
-    # to a public version or a sha256 hash (an --index-url, a -e, a bare name, a version
-    # pip reads as an archive path) and on a pin without hashes. Installed with
-    # --require-hashes, pip then takes nothing but these pins, each only from a file
-    # whose sha256 is listed here (WI#37).
+    # backslash continuation onto anything but a hash line, a comment or a second backslash
+    # on a continued line, a '#' pip keeps, whitespace other than a space), on any line that
+    # is not an exact pin to a public version under a valid PEP 508 name or a sha256 hash (an
+    # --index-url, a -e, a bare name, a version pip reads as an archive path) and on a pin
+    # without hashes. Installed with --require-hashes, pip then takes nothing but these
+    # pins, each only from a file whose sha256 is listed here (WI#37).
     assert _read_lock(LINT_LOCKFILE), "requirements-lint.txt pins nothing"
 
 
@@ -1986,6 +1994,15 @@ def test_the_lint_lockfile_pins_with_hashes_only():
     # not canonical: pip would compare 1.0.post1, which this file never names
     (b"ruff==1.0-1 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a public PEP 440 version"),
     (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b" \\\n", "last line ends in a backslash"),
+    # pip drops only the last backslash of a continued line and keeps any other in the text
+    (b"ruff==1.0 \\ \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "more than one backslash on a continued line"),
+    (b"ruff==1.0\\ \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "more than one backslash on a continued line"),
+    (b"ruff==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b" \\ \\\n    --hash=sha256:" + b"1" * 64 + b"\n",
+     "more than one backslash on a continued line"),
+    # a name PEP 508 refuses: it must end, as it starts, with a letter or digit
+    (b"ruff.==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
+    (b"ruff-==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
+    (b"ruff_==1.0 \\\n    --hash=sha256:" + b"0" * 64 + b"\n", "not a valid PEP 508 name"),
 ])
 def test_read_lock_refuses_a_file_pip_could_read_differently(tmp_path, content, message):
     path = tmp_path / "requirements-x.txt"

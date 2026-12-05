@@ -70,6 +70,6 @@
   "verify_allowlist": [
     "pytest",
     "pytest -q",
-    "ruff check poc tests"
+    "ruff check --no-cache poc tests"
   ]
 }
