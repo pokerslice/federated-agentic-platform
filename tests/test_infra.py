@@ -3204,6 +3204,34 @@ def test_no_unlisted_image_literal_in_any_bicep_source():
     _check_source_images(MAIN)
 
 
+# AB#36 spec pass: what an `image` key may hold outside Microsoft.App. The tree check reads only
+# strings under an `image` key there (_image_ref_values), so a tag one level down, or a value that
+# is no string at all, is never seen. Inside Microsoft.App the same shapes fail (rule 4: "every
+# value under a key that case-folds to `image` ... is a literal"); the contract's own stance is
+# that anything it cannot read fails closed.
+_REQ28_UNLISTED_TAG = "mcr.microsoft.com/k8se/quickstart:latest"
+_REQ28_STRUCTURED_IMAGE_VALUES = {
+    "object-holding-a-tag": {"reference": _REQ28_UNLISTED_TAG},
+    "list-of-objects-holding-a-tag": [{"name": _REQ28_UNLISTED_TAG}],
+    "number": 5,
+    "null": None,
+}
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+@pytest.mark.parametrize("rtype", ["Microsoft.Compute/virtualMachines", "Microsoft.Network/virtualNetworks"])
+@pytest.mark.parametrize("case", sorted(_REQ28_STRUCTURED_IMAGE_VALUES))
+def test_req28_enforcement_does_not_depend_on_the_shape_of_an_image_value(case, rtype):
+    """REQ-28: Enforcement does not depend on the registry or the caller - an `image` value outside
+    Microsoft.App that is not a plain string (an object or a list holding a tag, a number, a null)
+    cannot carry an unlisted image past the deployed-tree check; it fails closed like a tag does."""
+    tpl = copy.deepcopy(_build(MAIN)[0])
+    resource = next(r for r, _, _ in _tree(tpl) if r.get("type") == rtype and not r.get("existing"))
+    resource["properties"]["image"] = copy.deepcopy(_REQ28_STRUCTURED_IMAGE_VALUES[case])
+    with pytest.raises(AssertionError, match=r"image"):
+        _check_image_allowlist(tpl)
+
+
 # Fix round 3: positions in a Microsoft.App resource that stay literal JSON (round 1's rule, kept
 # as a pin on the allowlist): no allowlisted expression path may be one of them or lie above one.
 ACA_LITERAL_POSITIONS = ("properties", "properties.template", "properties.template.containers",
