@@ -3206,6 +3206,113 @@ def test_arm_eval_fails_closed_on_a_format_it_cannot_evaluate(expr):
     assert _arm_eval("[format('{0}/{1}-{0}', 'a', parameters('n'))]", {}, {"n": "b"}) == "a/b-a"
 
 
+
+# AB#36 binding pass: edge cases of the helpers the hardening added, as fast unit tests.
+@pytest.mark.parametrize("key, ok", [
+    ("image", True), ("_x9", True), ("Image", True),
+    ("", False),                          # an empty key
+    ("image ", False), (" image", False), ("\timage", False), ("image\0", False),
+    ("image\n", False),                   # `$` would let a trailing newline through; fullmatch does not
+    ("9image", False), ("im-age", False), ("im.age", False), ("im age", False),
+    ("ımage", False), ("ｉmage", False), ("imagе", False),   # dotless i, fullwidth i, Cyrillic e
+])
+def test_aca_key_is_a_full_match_identifier(key, ok):
+    """AB#36 (S-LOW-1): ACA_KEY must match the whole key, ASCII letters only, so a lookalike or a
+    padded `image` is not an identifier."""
+    assert bool(ACA_KEY.fullmatch(key)) is ok
+
+
+@pytest.mark.parametrize("text", [
+    '{"a": {"b": 1, "b": 2}}',                        # nested
+    '{"a": [{"b": 1, "b": 2}]}',                      # inside an array of objects
+    '{"a": [[{"image": "x", "image": "y"}]]}',        # two arrays deep
+    '[{"k": 1, "k": 1}]',                             # equal values still count
+    '{"a": [NaN]}', '{"a": {"b": Infinity}}',         # constants nested
+])
+def test_compiled_json_refuses_nested_duplicates_and_constants(text):
+    """AB#36: the strictness holds at every depth, not only at the top level."""
+    with pytest.raises(AssertionError, match=r"not plain JSON"):
+        _load_compiled_json(text)
+
+
+def test_compiled_json_keys_that_differ_only_in_case_are_not_duplicates_here():
+    """The loader refuses exact duplicates only; case-folded clashes are the contract's rule 1."""
+    assert _load_compiled_json('{"image": 1, "Image": 2}') == {"image": 1, "Image": 2}
+
+
+_DIGEST = "r.io/a@sha256:" + "0" * 64
+
+
+@pytest.mark.parametrize("node, expected", [
+    ({"image": {"a": "b"}}, [{"a": "b"}]),
+    ({"IMAGE": 5}, [5]),                                         # key matched case-insensitively
+    ({"x": {"Image": None}}, [None]),
+    ({"x": [{"image": ["t"]}]}, [["t"]]),
+    ({"x": [_DIGEST]}, [_DIGEST]),                               # a digest string in a list
+    ({"x": [_DIGEST.upper()]}, [_DIGEST.upper()]),
+    ({"x": [5, None, {"y": "plain"}]}, []),                      # a non-string under a non-image key is no image
+])
+def test_image_ref_values_yields_every_image_shape(node, expected):
+    assert list(_image_ref_values(node)) == expected
+
+
+@pytest.mark.parametrize("ref", [None, 5, True, ["mcr.microsoft.com/a@sha256:" + "0" * 64], {"r": "x"}, b"x"])
+def test_check_image_ref_refuses_a_non_string(ref):
+    allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
+    with pytest.raises(AssertionError, match=r"image reference is not a string"):
+        _check_image_ref(ref, allowlist)
+
+
+@pytest.mark.parametrize("rtype", ["Microsoft.ContainerInstance/containerGroups", "MICROSOFT.CONTAINERINSTANCE/containerGroups",
+                                   "microsoft.web/Sites", "Microsoft.Web/sites/slots", "Microsoft.App/sessionPools",
+                                   "Microsoft.Resources/deploymentScripts", "Microsoft.ContainerRegistry/registries/Tasks",
+                                   "Microsoft.Batch/batchAccounts", "Microsoft.MachineLearningServices/workspaces"])
+def test_image_bearing_types_are_refused_whatever_their_case(rtype):
+    """AB#36 (S-LOW-5): the tripwire matches case-insensitively, as ARM does."""
+    tpl = copy.deepcopy(_build(MAIN)[0])
+    assert isinstance(tpl["resources"], dict)
+    tpl["resources"]["tripwire"] = {"type": rtype, "name": "x", "properties": {}}
+    with pytest.raises(AssertionError, match=r"image-bearing type"):
+        _check_image_allowlist(tpl)
+
+
+def _tpl(**sections) -> dict:
+    return {"parameters": {}, "variables": {}, "outputs": {}, "resources": [], **sections}
+
+
+@pytest.mark.parametrize("section, entries", [
+    ("parameters", {"Straße": {}, "STRASSE": {}}),       # ss/SS: casefold folds it, lower() does not
+    ("parameters", {"Name": {}, "name": {}}),
+    ("variables", {"a": 1, "A": 2}),
+    ("outputs", {"Out": {}, "out": {}}),
+    ("resources", {"vm": {"type": "T/x", "name": "a"}, "VM": {"type": "T/x", "name": "b"}}),
+])
+def test_case_folded_names_refuses_two_symbols_equal_after_casefold(section, entries):
+    with pytest.raises(AssertionError, match=r"equal after case-folding"):
+        _check_case_folded_names(_tpl(**{section: entries}))
+
+
+def test_case_folded_names_refuses_a_clash_in_a_nested_template_and_in_passed_parameters():
+    def module(passed, inner=None):
+        return {"type": "Microsoft.Resources/deployments", "name": "m", "properties": {
+            "parameters": passed, "template": inner if inner is not None else _tpl()}}
+    with pytest.raises(AssertionError, match=r"equal after case-folding in the parameters of m"):
+        _check_case_folded_names(_tpl(resources=[module({"p": {"value": 1}}, _tpl(parameters={"p": {}, "P": {}}))]))
+    with pytest.raises(AssertionError, match=r"equal after case-folding in the parameters m is passed"):
+        _check_case_folded_names(_tpl(resources=[module({"Straße": {"value": 1}, "STRASSE": {"value": 2}})]))
+
+
+def test_case_folded_names_refuses_one_resource_declared_under_two_spellings():
+    a = {"type": "Microsoft.Network/virtualNetworks", "name": "vnet"}
+    b = {"type": "microsoft.network/VirtualNetworks", "name": "VNET"}
+    with pytest.raises(AssertionError, match=r"the resources main declares"):
+        _check_case_folded_names(_tpl(resources=[a, b]))
+    # an `existing` reference is not a declaration, and a different type is a different resource
+    _check_case_folded_names(_tpl(resources=[a, {**b, "existing": True}]))
+    _check_case_folded_names(_tpl(resources=[a, {"type": "Microsoft.Network/subnets", "name": "vnet"}]))
+    _check_case_folded_names(_tpl(parameters={"a": {}, "b": {}}, variables={"c": 1}))
+
+
 # --------------------------------------------------------------------------- placement
 
 
