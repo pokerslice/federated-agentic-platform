@@ -720,14 +720,19 @@ IMAGE_KEYS = frozenset({"image"})
 #
 # Fix round 3: in every resource whose type case-folds to `microsoft.app/`, the contract is an
 # ALLOWLIST BY CONSTRUCTION over the whole compiled resource (every key, `properties` included):
-#   1. Keys: every object key is ASCII, is not an ARM expression, and no object holds two keys
+#   1. Keys: every object key is ASCII, is not an ARM expression, is an identifier (ACA_KEY;
+#      AB#36, S-LOW-1: `image `, `image\0` or `\timage` is ASCII but is not `image` to this check,
+#      whatever a reader that trims or stops at a NUL makes of it), and no object holds two keys
 #      that are equal after case-folding (ARM matches property names case-insensitively).
 #   2. Expressions: every ARM expression string (`[`, not the `[[` escape) sits at a path pinned
 #      in ACA_EXPRESSION_ALLOWLIST, keyed by the case-folded type and the case-folded JSON path
 #      with array items wildcarded (`[*]`). Anything else fails with its path. The allowlist is
 #      exactly what the tree uses today (test_aca_expression_allowlist_is_exactly_what_the_tree_uses)
-#      and holds only scalar leaves, so no container list, container, `template` or `properties`
-#      can ever be an expression (round 1's literal-JSON rule, kept as a pin in that test).
+#      and holds no position at or above a container list, a container, `template` or
+#      `properties`, so none of those can ever be an expression (round 1's literal-JSON rule, kept
+#      as a pin in that test). Its paths are leaves of the resource's structure, but not all
+#      scalars (AB#36, R-LOW-3): `tags` resolves to an object, which is followed and checked like
+#      any followed value (rules 1, 4 and 5).
 #   3. Following: an allowed expression may call only parameters(), variables() and json() of a
 #      number (namespaced functions such as `__bicep.variables` are not plain: _ARM_FUNCTION_CALL
 #      reads dotted names). Each variables()/parameters() call must name a literal identifier
@@ -749,10 +754,46 @@ IMAGE_KEYS = frozenset({"image"})
 # The resolved what-if payloads get rules 1, 4 and 5, and no expression at all (an unresolved
 # `reference()` in a Microsoft.App payload fails). Other image-bearing types (Container Instances,
 # sessionPools' customContainerTemplate, deploymentScripts, Web/sites linuxFxVersion) are kept
-# out by the resource inventory; adding one needs an image-path rule here first.
+# out by the resource inventory; adding one needs an image-path rule here first. AB#36 (S-LOW-5,
+# fix round 2 S3): IMAGE_REVIEWED_TYPES is an allowlist for that, so widening the inventory alone
+# is not enough.
 IMAGE_SHAPED = re.compile(r"(?<![\w./-])(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?/[a-z0-9._/-]+", re.I)
 _ARM_STRING_LITERAL = re.compile(r"'((?:[^']|'')*)'")
 ACA_EXPRESSION_FUNCTIONS = frozenset({"parameters", "variables", "json"})
+# Rule 1 (AB#36, S-LOW-1): the shape every key in a Microsoft.App resource (and in a value an
+# expression there resolves to) must have. Every key in today's tree has it.
+ACA_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# AB#36 (S-LOW-5; fix round 2, S3: an allowlist, not a list of known image-bearing types, which can
+# never be complete): the resource types _check_image_allowlist has been reviewed for, case-folded
+# and matched exactly. Every other type fails the check, whatever the resource inventory admits,
+# because a type can run or carry a container image somewhere no rule here reads (App Service's
+# `DOCKER|<ref>`, a Spring app's customContainer, a VM run command, an ACR build task, ...).
+# Microsoft.App/jobs and managedEnvironments are read by rules 1-5; every other type here carries
+# no container image in a field the check does not scan (`image` keys and `@sha256:` strings).
+# The VM is reviewed through its whole property set, pinned exactly by _check_push_host (the
+# cloud-init customData byte for byte, and no userData, applicationProfile or any other property
+# beyond the pinned ones), which _check_image_allowlist runs (fix round 3, S11); VM extensions and
+# run commands are separate types and are not on this list.
+# Exactly the types today's tree declares (test_image_reviewed_types_are_exactly_what_the_tree_declares).
+# Admitting a type means reviewing where it can carry an image, writing that rule into the check
+# and adding the type here, in the same reviewed change.
+IMAGE_REVIEWED_TYPES = frozenset(t.casefold() for t in (
+    "Microsoft.App/jobs", "Microsoft.App/managedEnvironments",
+    "Microsoft.Authorization/roleAssignments", "Microsoft.Compute/virtualMachines",
+    "Microsoft.ContainerRegistry/registries", "Microsoft.Insights/diagnosticSettings",
+    "Microsoft.Insights/scheduledQueryRules", "Microsoft.ManagedIdentity/userAssignedIdentities",
+    "Microsoft.Network/azureFirewalls", "Microsoft.Network/dnsResolverDomainLists",
+    "Microsoft.Network/dnsResolverPolicies", "Microsoft.Network/dnsResolverPolicies/dnsSecurityRules",
+    "Microsoft.Network/dnsResolverPolicies/virtualNetworkLinks", "Microsoft.Network/firewallPolicies",
+    "Microsoft.Network/firewallPolicies/ruleCollectionGroups", "Microsoft.Network/networkInterfaces",
+    "Microsoft.Network/networkSecurityGroups", "Microsoft.Network/networkWatchers",
+    "Microsoft.Network/networkWatchers/flowLogs", "Microsoft.Network/privateDnsZones",
+    "Microsoft.Network/privateDnsZones/A", "Microsoft.Network/privateDnsZones/virtualNetworkLinks",
+    "Microsoft.Network/privateEndpoints", "Microsoft.Network/privateEndpoints/privateDnsZoneGroups",
+    "Microsoft.Network/publicIPAddresses", "Microsoft.Network/routeTables", "Microsoft.Network/virtualNetworks",
+    "Microsoft.OperationalInsights/workspaces", "Microsoft.Resources/deployments",
+    "Microsoft.Resources/resourceGroups", "Microsoft.Storage/storageAccounts",
+))
 # Dotted names on purpose (fix round 3, M5): a user-defined Bicep function compiles to
 # `__bicep.<name>()`, which must not read as the plain `<name>()`.
 _ARM_FUNCTION_CALL = re.compile(r"([A-Za-z_][\w.]*)\s*\(")
@@ -821,6 +862,22 @@ def _aca_expression_path_prefix_match(rtype: str, path: tuple) -> bool:
     containing object holds an allowlisted path (a prefix match). It shows that the exact matcher
     is load-bearing: wi27-r3-expression-at-a-non-allowlisted-path slips through this one."""
     return any(t == rtype.casefold() and p[:len(path) - 1] == path[:-1] for t, p in ACA_EXPRESSION_PATHS)
+
+
+def _aca_expression_path_any_type_match(rtype: str, path: tuple) -> bool:
+    """DELIBERATELY WRONG matcher, for the mutation test only (AB#36, S-LOW-2): admits a path the
+    allowlist holds for any Microsoft.App type. ab36-expression-at-a-path-of-the-other-aca-type
+    slips through it."""
+    return any(p == path for _, p in ACA_EXPRESSION_PATHS)
+
+
+def _aca_expression_path_item_blind_match(rtype: str, path: tuple) -> bool:
+    """DELIBERATELY WRONG matcher, for the mutation test only (AB#36, R-LOW-1): compares paths with
+    their array items dropped, so `a[*].b` and `a.b[*]` are one path to it.
+    ab36-expression-in-a-list-at-an-allowlisted-path slips through it."""
+    def blind(p: tuple) -> tuple:
+        return tuple(k for k in p if k is not _ITEM)
+    return any(t == rtype.casefold() and blind(p) == blind(path) for t, p in ACA_EXPRESSION_PATHS)
 
 
 # The workspaces, by the names main passes: the gateway environment's, and (WI#16) two capped
@@ -998,6 +1055,27 @@ def _compile(template: Path) -> tuple[str, str]:
     return proc.stdout, diagnostics
 
 
+def _no_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict:
+    """AB#36: json.loads keeps the last of two equal keys; a reader that keeps the first would
+    see another template. Refuse the shape instead, as poc/sandbox/images.py does for duplicate
+    keys (it does not refuse the NaN/Infinity constants; _load_compiled_json does)."""
+    out: dict = {}
+    for key, value in pairs:
+        assert key not in out, f"compiled template is not plain JSON: duplicate key {key!r}"
+        out[key] = value
+    return out
+
+
+def _no_json_constant(name: str):
+    raise AssertionError(f"compiled template is not plain JSON: {name}")
+
+
+def _load_compiled_json(text: str) -> dict:
+    """The compiled template text, parsed without last-wins on a duplicate key and without the
+    NaN/Infinity extensions (each an AssertionError)."""
+    return json.loads(text, object_pairs_hook=_no_duplicate_json_keys, parse_constant=_no_json_constant)
+
+
 @cache
 def _build(main: Path) -> tuple[dict, str]:
     """Compile a main.bicep; return (its whole compiled tree, diagnostics text).
@@ -1008,7 +1086,7 @@ def _build(main: Path) -> tuple[dict, str]:
     if main.name != "main.bicep":
         raise ValueError(f"_build compiles main.bicep trees only, not {main}")
     text, diagnostics = _compile(main)
-    tpl = json.loads(text)
+    tpl = _load_compiled_json(text)
     if "subscriptionDeploymentTemplate" not in tpl.get("$schema", ""):
         raise ValueError(f"{main} is not a subscription-scope main template: {tpl.get('$schema')}")
     return tpl, diagnostics
@@ -1048,12 +1126,15 @@ def _nested(resource: dict) -> dict | None:
     """The inline template of a deployment (module) resource, else None.
 
     Every deployment must carry its template inline: a ``templateLink`` (or a missing
-    template) would deploy content these tests never see."""
+    template) would deploy content these tests never see. AB#36 fix round 3 (S13): likewise a
+    ``parametersLink``, whose values ARM binds while the contract reads the passed ``parameters``
+    (or the defaults). Both keys are matched after case-folding, as ARM matches property names."""
     if resource.get("type", "").lower() != "microsoft.resources/deployments":
         return None
     props = resource.get("properties", {})
-    assert "templateLink" not in props, (
-        f"deployment {resource.get('name')} uses templateLink: its content is not in the compiled tree")
+    for key in props:
+        assert str(key).casefold() not in ("templatelink", "parameterslink"), (
+            f"deployment {resource.get('name')} uses {key}: its content is not in the compiled tree")
     assert isinstance(props.get("template"), dict), (
         f"deployment {resource.get('name')} has no inline template")
     return props["template"]
@@ -1772,8 +1853,13 @@ def _check_identities(main: dict) -> None:
     one module that declares nothing else (no federated credential), carrying no properties.
     No resource carries an `identity` block (system-assigned or attached) except (WI#27) the push
     host VM, which carries exactly the push identity; and no ACA resource (environment, app, job)
-    references a user-assigned identity anywhere (a registry `identity`, an identity block), so
-    the push identity is attachable in neither ACA environment."""
+    references a user-assigned identity inline, i.e. in its own compiled JSON (a registry
+    `identity`, an identity block), so the push identity is attachable in neither ACA environment.
+    AB#36 (R-LOW-4): the text scan sees only what the resource spells out; an identity reached
+    through an expression (a parameter, a variable, a module output) is kept out of a Microsoft.App
+    resource by the image check's expression-path allowlist (no identity path is pinned), not by
+    this check. WI#13, which replaces the ACA part with the precise identity rule, must re-derive
+    this claim for the expressions it pins."""
     for r, _, deployment in _tree(main):
         if "identity" not in r:
             continue
@@ -1886,11 +1972,96 @@ def _check_credentials(main: dict) -> None:
         for section in ("parameters", "variables", "outputs"):
             entries = t.get(section, {})
             if section == "parameters":
-                entries = {k: v for k, v in entries.items()
-                           if not (where is not None and SSH_KEY_PARAMS.get(k) == where
-                                   and v == {"type": "string", **({"metadata": v["metadata"]} if "metadata" in v else {})})}
+                exempt = {k for k, v in entries.items()
+                          if where is not None and SSH_KEY_PARAMS.get(k) == where
+                          and v == {"type": "string", **({"metadata": v["metadata"]} if "metadata" in v else {})}}
+                # AB#36 (S-LOW-3): an exempt parameter is not key-scanned, so its metadata may hold
+                # a description and nothing else.
+                for k in sorted(exempt):
+                    meta = entries[k].get("metadata", {})
+                    assert isinstance(meta, dict) and set(meta) <= {"description"} and isinstance(
+                        meta.get("description", ""), str), (
+                        f"SSH key parameter {k} carries metadata besides a description: "
+                        f"{sorted(set(meta) - {'description'}) if isinstance(meta, dict) else meta!r}")
+                entries = {k: v for k, v in entries.items() if k not in exempt}
             for key in _json_keys(entries):
                 assert not CREDENTIAL_KEY.search(key), f"credential-shaped {section[:-1]}: {key}"
+
+
+# DEFERRED: AB#66 (S9, R7, R8)
+def _check_case_folded_names(main: dict) -> None:
+    """AB#36 (R-LOW-2, S-LOW-4): ARM matches template symbols, parameter names and resource names
+    without regard to case, while this contract looks them up exactly (the image check follows
+    variables, parameter declarations and passed parameters; every check finds modules and
+    resources by their spelling). So, in every template of the tree, the parameter, variable,
+    output and resource symbol names are each unique after case-folding, and so are the
+    (type, name) pairs of the resources it declares (two spellings of one name are two entries to
+    this contract and one to ARM, which deploys only one of them) and the parameter names each of
+    its module deployments passes. Two entries equal after case-folding fail, rather than leave it
+    to a compiler diagnostic or to which one ARM keeps.
+
+    Fix round 2 (S1): every parameter name a module deployment passes is declared in its template
+    with exactly that spelling, so no passed value binds, for ARM, to a parameter the contract
+    reads as unpassed. Fix round 2 (S2): a deployment (module) name must be a literal (fails
+    closed otherwise), and any other resource name may not call toUpper() or toLower() directly
+    (fails closed). Fix round 3 (S10): the (type, name) pairs are unique after case-folding both
+    as written (round 1's comparison, kept, so `[parameters('NSGNAME')]` beside
+    `[parameters('nsgName')]`, one parameter to ARM, still fails) and as evaluated, where _arm_eval
+    resolves a name (variables, the literal parameters a module is passed or main's literal
+    defaults, format(), concat()).
+
+    Residual (AB#66: S9, R7): a name _arm_eval cannot resolve is compared only as written, so a
+    case clash it would show is not seen. That covers a name built through a user-defined function
+    (`__bicep.*`), trim() or any function outside _arm_eval's set (toUpper() or toLower() one
+    variable or one passed expression away included), a reference() output, guid() or copyIndex(),
+    and a parameter whose passed value is not a literal (a `[variables(...)]` or `[parameters(...)]`
+    in the passing template, which _literal_params drops). Names are compared within one template
+    at a time: two templates deploying one (type, name) to the same resource group are not
+    compared at all."""
+    labels = {id(main): "main"} | {id(_nested(r)): str(r.get("name")) for r, _, _ in _tree(main) if _nested(r) is not None}
+    holders = {id(_nested(r)): r for r, _, _ in _tree(main) if _nested(r) is not None}
+
+    def unique(names, where: str) -> None:
+        seen: dict = {}
+        for n in names:
+            key = tuple(str(x).casefold() for x in n) if isinstance(n, tuple) else str(n).casefold()
+            assert key not in seen, f"{seen[key]!r} and {n!r} are equal after case-folding in {where}"
+            seen[key] = n
+
+    def resource_name(r: dict, t: dict, params: dict, where: str):
+        name, body = r.get("name"), _arm_expression(r.get("name"))
+        if str(r.get("type", "")).casefold() == "microsoft.resources/deployments":
+            assert isinstance(name, str) and body is None, (
+                f"deployment name in {where} is not a literal (fails closed): {name!r}")
+            return name
+        if body is None:
+            return name
+        assert not {"toupper", "tolower"} & set(_arm_functions(body)), (
+            f"resource name in {where} changes case (fails closed): {name}")
+        try:
+            return _arm_eval(name, t.get("variables") or {}, params)
+        except AssertionError:
+            return name
+
+    for t in _walk_templates(main):
+        where = labels[id(t)]
+        for section in ("parameters", "variables", "outputs", "resources"):
+            entries = t.get(section) or {}
+            if isinstance(entries, dict):
+                unique(entries, f"the {section} of {where}")
+        params = _literal_params(t, holders.get(id(t)))
+        declared = [r for r in _resources(t) if not r.get("existing")]
+        evaluated = [(r.get("type"), resource_name(r, t, params, where)) for r in declared]
+        unique([(r.get("type"), r.get("name")) for r in declared], f"the resources {where} declares, as written")
+        unique(evaluated, f"the resources {where} declares, as evaluated")
+        for r in _resources(t):
+            nested = _nested(r)
+            if nested is not None:
+                passed = (r.get("properties") or {}).get("parameters") or {}
+                unique(passed, f"the parameters {r.get('name')} is passed")
+                undeclared = sorted(set(passed) - set(nested.get("parameters") or {}))
+                assert not undeclared, (
+                    f"{r.get('name')} is passed {undeclared}, not declared with that exact spelling in its template")
 
 
 def _check_placement(main: dict) -> None:
@@ -2066,7 +2237,25 @@ def _arm_eval(value, variables: dict, parameters: dict):
             assert len(args) == 1 and args[0] in source, f"unresolvable expression: {value}"
             return _arm_eval(source[args[0]], variables, parameters) if fn == "variables" else source[args[0]]
         if fn == "format":
-            return re.sub(r"\{(\d+)\}", lambda g: str(args[1 + int(g.group(1))]), args[0])
+            # AB#36 (R-LOW-5): only plain `{n}` placeholders naming a passed string or integer.
+            # An index past the arguments, a format item (`{0:N}`, `{0,5}`), a `{{` escape or a
+            # stray brace is an expression this evaluator would get wrong, so it fails closed.
+            # The index is ASCII digits only (fix round 2, S4): `\d` and int() also take `{٠}`
+            # or `{０}`, which .NET's composite formatting rejects.
+            assert args and isinstance(args[0], str), f"unresolvable expression: {value}"
+            out = []
+            for i, piece in enumerate(re.split(r"(\{[0-9]+\})", args[0])):
+                if i % 2 == 0:
+                    assert "{" not in piece and "}" not in piece, f"unresolvable expression: {value}"
+                    out.append(piece)
+                    continue
+                n = 1 + int(piece[1:-1])
+                assert n < len(args), f"unresolvable expression: {value}"
+                arg = args[n]
+                assert isinstance(arg, str) or (isinstance(arg, int) and not isinstance(arg, bool)), (
+                    f"unresolvable expression: {value}")
+                out.append(str(arg))
+            return "".join(out)
         if fn == "createArray":
             return args
         if all(isinstance(a, list) for a in args):
@@ -2571,15 +2760,21 @@ def _check_push_host(main: dict) -> None:
         assert main_symbols[id(dep)] in deployment.get("dependsOn", []), f"push host is not ordered after {what}"
 
 
+# DEFERRED: AB#66 (R2, CR1, R6)
 def _image_ref_values(node, key: str | None = None):
-    """Every string under an IMAGE_KEYS key, and every string naming a sha256 digest after `@`."""
-    if isinstance(node, dict):
+    """Every value under an IMAGE_KEYS key, whatever its shape, and every string naming a sha256
+    digest after `@`. AB#36: a value under an `image` key that is not a string (an object or a list
+    holding a tag, a number, a null) is yielded as it is, so the caller fails it closed instead of
+    reading only the strings inside it, or nothing."""
+    if (key or "").casefold() in IMAGE_KEYS:
+        yield node
+    elif isinstance(node, dict):
         for k, v in node.items():
             yield from _image_ref_values(v, k)
     elif isinstance(node, list):
         for v in node:
             yield from _image_ref_values(v, key)
-    elif isinstance(node, str) and ((key or "").lower() in IMAGE_KEYS or "@sha256:" in node.lower()):
+    elif isinstance(node, str) and "@sha256:" in node.lower():
         yield node
 
 
@@ -2719,6 +2914,7 @@ def _aca_image_refs(resource: dict, tpl: dict | None = None, deployment: dict | 
         for k in node:
             assert isinstance(k, str) and k.isascii(), f"non-ASCII key in {at(path)}: {k!r}"
             assert _arm_expression(k) is None, f"expression-valued key in {name}: {k}"
+            assert ACA_KEY.fullmatch(k), f"non-identifier key in {at(path)}: {k!r}"
             assert k.casefold() not in seen, (
                 f"duplicate key in {at(path)}: {seen[k.casefold()]!r} and {k!r} are equal after case-folding")
             seen[k.casefold()] = k
@@ -2777,7 +2973,13 @@ def _aca_image_refs(resource: dict, tpl: dict | None = None, deployment: dict | 
 
     def parameter(arg: str, path: tuple):
         """A parameter's value: passed as a literal or as an expression the passing template
-        resolves, else (unpassed) a literal default. Anything else fails closed."""
+        resolves, else (unpassed) a literal default. Anything else fails closed. Fix round 2 (S1):
+        ARM binds a passed name to the parameter case-insensitively, so a passed name equal to
+        `arg` after case-folding but spelled otherwise is not "unpassed": it fails closed rather
+        than fall through to the default."""
+        respelled = sorted(k for k in passed if k != arg and k.casefold() == arg.casefold())
+        assert not respelled, (
+            f"parameters('{arg}') of {at(path)} is passed as {respelled}, spelled otherwise (fails closed)")
         if arg in passed:
             assert "value" in passed[arg], f"parameters('{arg}') of {at(path)} is not passed a value: {passed[arg]}"
             value = passed[arg]["value"]
@@ -2821,7 +3023,9 @@ def _aca_image_refs(resource: dict, tpl: dict | None = None, deployment: dict | 
 
 def _check_image_ref(ref, allowlist) -> None:
     """One resolved container image reference: `<registry>/<path>@sha256:<digest>`, listed as a
-    registry entry on catalogue/images.json (matched like admission matches it)."""
+    registry entry on catalogue/images.json (matched like admission matches it). Anything that is
+    not a string fails closed (AB#36)."""
+    assert isinstance(ref, str), f"image reference is not a string: {ref!r}"
     try:
         parsed = image_allowlist.parse_image_ref(ref)
     except ValueError:
@@ -2838,16 +3042,25 @@ def _check_image_allowlist(main: dict, path_allowed=_aca_expression_path_allowed
     any `image` field and any string naming an @sha256 digest, resolved through the template's
     variables and the literals its deployment passes. In every Microsoft.App resource (fix round 3,
     replacing the round-1/2 scan): the allowlist by construction, rules 1-5 above
-    ACA_EXPRESSION_ALLOWLIST (ASCII keys, unique after case-folding; every expression at a pinned
+    ACA_EXPRESSION_ALLOWLIST (ASCII identifier keys, unique after case-folding; every expression at a pinned
     path, followed fail-closed; every `image` value a listed literal digest; image-shaped literals
     under any key). A tag, a bare or registry-less reference, an unlisted digest, an expression off
-    the allowlist or one the contract cannot follow fails. The tree must reference at least one
-    image (the probe job's). `path_allowed`: see _aca_image_refs."""
+    the allowlist or one the contract cannot follow fails, and so does (AB#36) a value under an
+    `image` key that is not a string, and (fix round 2, S3) any declaration or reference of a type
+    not on IMAGE_REVIEWED_TYPES. The tree must reference at least one image (the probe job's).
+    The check looks variables and parameters up by their exact spelling, so (fix round 2, S6) it
+    ends by running _check_case_folded_names, which makes that lookup the one ARM makes. The one
+    VM is on IMAGE_REVIEWED_TYPES only through its exact property set, so (fix round 3, S11) it
+    then runs _check_push_host, which pins that set (userData, a gallery application or a changed
+    cloud-init cannot run a container past this check). Both run last so that each rule above
+    still fails with its own message. `path_allowed`: see _aca_image_refs."""
     allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
     # Each deployment resource -> (the template it sits in, that template's own deployment).
     parents = {id(r): (tpl, deployment) for r, tpl, deployment in _tree(main) if _nested(r) is not None}
     found = []
     for r, tpl, deployment in _tree(main):
+        assert str(r.get("type", "")).casefold() in IMAGE_REVIEWED_TYPES, (
+            f"resource type not reviewed for container images: {r.get('type')} {r.get('name')}")
         if str(r.get("type", "")).casefold().startswith("microsoft.app/"):
             outer = None
             if deployment is not None:
@@ -2872,6 +3085,8 @@ def _check_image_allowlist(main: dict, path_allowed=_aca_expression_path_allowed
                 raise AssertionError(f"image reference is not a resolvable literal: {value}") from None
             _check_image_ref(ref, allowlist)
             found.append(ref)
+    _check_case_folded_names(main)
+    _check_push_host(main)
     assert found, "no container image reference found in the tree (the probe job references one)"
 
 
@@ -2900,6 +3115,8 @@ TREE_CHECKS = {
     # WI#27
     "push_host": _check_push_host,
     "image_allowlist": _check_image_allowlist,
+    # AB#36
+    "case_folded_names": _check_case_folded_names,
 }
 
 
@@ -3038,6 +3255,210 @@ def test_build_refuses_a_module_file(tmp_path):
     shutil.copyfile(scratch / "modules" / "acr.bicep", scratch / "modules" / "main.bicep")
     with pytest.raises(ValueError, match=r"is not a subscription-scope main template"):
         _build(scratch / "modules" / "main.bicep")
+
+
+@pytest.mark.parametrize("text, message", [
+    ('{"resources": {"job": {"image": "a"}, "job": {"image": "b"}}}', r"duplicate key 'job'"),
+    ('{"parameters": {}, "parameters": {"x": {}}}', r"duplicate key 'parameters'"),
+    ('{"cpu": NaN}', r"not plain JSON: NaN"),
+    ('{"cpu": -Infinity}', r"not plain JSON: -Infinity"),
+])
+def test_compiled_json_with_a_duplicate_key_or_a_constant_is_refused(text, message):
+    """AB#36: the compiled template is parsed without last-wins on a duplicate key (json.loads
+    keeps the last of two, another reader may keep the first) and without NaN/Infinity."""
+    with pytest.raises(AssertionError, match=message):
+        _load_compiled_json(text)
+    assert _load_compiled_json('{"a": {"b": 1}, "c": [{"b": 2}]}') == {"a": {"b": 1}, "c": [{"b": 2}]}
+
+
+_SUBSCRIPTION_SCHEMA = '"$schema": "https://schema.management.azure.com/schemas/2018-05-01/subscriptionDeploymentTemplate.json#"'
+
+
+@pytest.mark.parametrize("body, message", [
+    ('"a": 1, "a": 2', r"duplicate key 'a'"),
+    ('"resources": {"job": {"image": "x", "image": "y"}}', r"duplicate key 'image'"),
+    ('"cpu": NaN', r"not plain JSON: NaN"),
+])
+def test_build_parses_the_compiled_json_strictly(body, message, tmp_path, monkeypatch):
+    """AB#36 fix round 2 (R1): _build itself parses through _load_compiled_json, not only the
+    loader's unit tests. Bicep cannot emit a duplicate key, so the compiler's process is stubbed
+    (fix round 3, S12: `subprocess.run` is replaced for this test, so no stub CLI file is planted
+    and the test needs no template-access exemption) and prints one; a _build that parsed with
+    plain json.loads would return the last-wins tree instead of failing. The control shows the
+    stub is the compile _build ran, on the file it was given."""
+    out: dict[str, str] = {}
+    calls: list[list[str]] = []
+
+    def compiled(argv, **kwargs):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout=out["text"], stderr="")
+
+    monkeypatch.setattr(subprocess, "run", compiled)
+    for case in ("control", "strict"):
+        (tmp_path / case).mkdir()
+        (tmp_path / case / "main.bicep").write_text("")
+    out["text"] = "{" + _SUBSCRIPTION_SCHEMA + ', "a": [1]}'
+    tpl, diagnostics = _build(tmp_path / "control" / "main.bicep")
+    assert tpl == json.loads(out["text"]) and not diagnostics
+    assert len(calls) == 1 and calls[0][-2:] == [str(tmp_path / "control" / "main.bicep"), "--stdout"], calls
+    out["text"] = "{" + _SUBSCRIPTION_SCHEMA + ", " + body + "}"
+    with pytest.raises(AssertionError, match=message):
+        _build(tmp_path / "strict" / "main.bicep")
+    assert len(calls) == 2, calls
+
+
+@pytest.mark.parametrize("expr", [
+    "[format('{1}', 'a')]",                       # an index past the arguments (was an IndexError)
+    "[format('{0}-{2}', 'a', 'b')]",
+    "[format('{0:N}', 'a')]",                     # a .NET format item, left unformatted before
+    "[format('{0,5}', 'a')]",
+    "[format('{{0}}', 'a')]",                     # a `{{` escape, read as a placeholder before
+    "[format('{0}}', 'a')]",
+    "[format(createArray('a'), 'b')]",            # a format string that is not a string
+    "[format('{0}', createArray('a'))]",          # an argument that is neither string nor integer
+    "[format()]",
+    "[format('{٠}', 'a')]",                       # fix round 2 (S4): a non-ASCII digit index
+    "[format('{０}', 'a')]",                      # (Arabic-Indic, fullwidth), read as 0 before
+    "[format('a{١}', 'x', 'y')]",
+])
+def test_arm_eval_fails_closed_on_a_format_it_cannot_evaluate(expr):
+    """AB#36 (R-LOW-5): every format() _arm_eval cannot evaluate exactly is an AssertionError,
+    the error every caller turns into a fail-closed message, never an IndexError or a wrong value."""
+    with pytest.raises(AssertionError, match=r"unresolvable expression"):
+        _arm_eval(expr, {}, {})
+    assert _arm_eval("[format('{0}/{1}-{0}', 'a', parameters('n'))]", {}, {"n": "b"}) == "a/b-a"
+
+
+
+# AB#36 binding pass: edge cases of the helpers the hardening added, as fast unit tests.
+@pytest.mark.parametrize("key, ok", [
+    ("image", True), ("_x9", True), ("Image", True),
+    ("", False),                          # an empty key
+    ("image ", False), (" image", False), ("\timage", False), ("image\0", False),
+    ("image\n", False),                   # `$` would let a trailing newline through; fullmatch does not
+    ("9image", False), ("im-age", False), ("im.age", False), ("im age", False),
+    ("ımage", False), ("ｉmage", False), ("imagе", False),   # dotless i, fullwidth i, Cyrillic e
+])
+def test_aca_key_is_a_full_match_identifier(key, ok):
+    """AB#36 (S-LOW-1): ACA_KEY must match the whole key, ASCII letters only, so a lookalike or a
+    padded `image` is not an identifier."""
+    assert bool(ACA_KEY.fullmatch(key)) is ok
+
+
+@pytest.mark.parametrize("text", [
+    '{"a": {"b": 1, "b": 2}}',                        # nested
+    '{"a": [{"b": 1, "b": 2}]}',                      # inside an array of objects
+    '{"a": [[{"image": "x", "image": "y"}]]}',        # two arrays deep
+    '[{"k": 1, "k": 1}]',                             # equal values still count
+    '{"a": [NaN]}', '{"a": {"b": Infinity}}',         # constants nested
+])
+def test_compiled_json_refuses_nested_duplicates_and_constants(text):
+    """AB#36: the strictness holds at every depth, not only at the top level."""
+    with pytest.raises(AssertionError, match=r"not plain JSON"):
+        _load_compiled_json(text)
+
+
+def test_compiled_json_keys_that_differ_only_in_case_are_not_duplicates_here():
+    """The loader refuses exact duplicates only; case-folded clashes are the contract's rule 1."""
+    assert _load_compiled_json('{"image": 1, "Image": 2}') == {"image": 1, "Image": 2}
+
+
+_DIGEST = "r.io/a@sha256:" + "0" * 64
+
+
+@pytest.mark.parametrize("node, expected", [
+    ({"image": {"a": "b"}}, [{"a": "b"}]),
+    ({"IMAGE": 5}, [5]),                                         # key matched case-insensitively
+    ({"x": {"Image": None}}, [None]),
+    ({"x": [{"image": ["t"]}]}, [["t"]]),
+    ({"x": [_DIGEST]}, [_DIGEST]),                               # a digest string in a list
+    ({"x": [_DIGEST.upper()]}, [_DIGEST.upper()]),
+    ({"x": [5, None, {"y": "plain"}]}, []),                      # a non-string under a non-image key is no image
+])
+def test_image_ref_values_yields_every_image_shape(node, expected):
+    assert list(_image_ref_values(node)) == expected
+
+
+@pytest.mark.parametrize("ref", [None, 5, True, ["mcr.microsoft.com/a@sha256:" + "0" * 64], {"r": "x"}, b"x"])
+def test_check_image_ref_refuses_a_non_string(ref):
+    allowlist = image_allowlist.parse_image_allowlist(IMAGE_ALLOWLIST_FILE.read_text())
+    with pytest.raises(AssertionError, match=r"image reference is not a string"):
+        _check_image_ref(ref, allowlist)
+
+
+@pytest.mark.parametrize("rtype", ["Microsoft.ContainerInstance/containerGroups", "MICROSOFT.CONTAINERINSTANCE/containerGroups",
+                                   "microsoft.web/Sites", "Microsoft.Web/sites/slots", "Microsoft.App/sessionPools",
+                                   "Microsoft.Resources/deploymentScripts", "Microsoft.ContainerRegistry/registries/Tasks",
+                                   "Microsoft.Batch/batchAccounts", "Microsoft.MachineLearningServices/workspaces",
+                                   # fix round 2 (S3): types the round-1 list of image-bearing types missed
+                                   "Microsoft.AppPlatform/Spring/apps/deployments", "Microsoft.Compute/virtualMachines/runCommands",
+                                   "Microsoft.Compute/virtualMachines/extensions", "Microsoft.Compute/virtualMachineScaleSets",
+                                   "Microsoft.ContainerRegistry/registries/buildTasks", "Microsoft.RedHatOpenShift/openShiftClusters",
+                                   "Microsoft.ServiceFabric/managedClusters/applications", "Microsoft.ServiceFabricMesh/applications",
+                                   "Microsoft.KubernetesConfiguration/fluxConfigurations", "Microsoft.Kubernetes/connectedClusters",
+                                   "Microsoft.HybridContainerService/provisionedClusterInstances", "Microsoft.App/builders",
+                                   "Microsoft.App/containerApps", "Microsoft.App/containerApps/sourceControls",
+                                   "Microsoft.Web/containerApps", "Microsoft.App/jobs/detectors",
+                                   "Microsoft.Network/virtualNetworks/subnets"])
+def test_types_not_reviewed_for_images_are_refused_whatever_their_case(rtype):
+    """AB#36 (S-LOW-5; fix round 2, S3): the image check admits only IMAGE_REVIEWED_TYPES, matched
+    exactly after case-folding, as ARM matches types. A type that is not on it fails whether or
+    not anyone has thought of it as image-bearing (a child type of a reviewed type included)."""
+    tpl = copy.deepcopy(_build(MAIN)[0])
+    assert isinstance(tpl["resources"], dict)
+    tpl["resources"]["tripwire"] = {"type": rtype, "name": "x", "properties": {}}
+    with pytest.raises(AssertionError, match=r"resource type not reviewed for container images: "):
+        _check_image_allowlist(tpl)
+
+
+def test_image_reviewed_types_are_exactly_what_the_tree_declares():
+    """AB#36 fix round 2 (S3): IMAGE_REVIEWED_TYPES holds no type the tree does not use, so a type
+    is reviewed in the change that adds it, not ahead of it; and a reviewed type in another case is
+    the same type to the check, as it is to ARM."""
+    tpl = copy.deepcopy(_build(MAIN)[0])
+    used = {str(r.get("type")).casefold() for r, _, _ in _tree(tpl)}
+    assert used == IMAGE_REVIEWED_TYPES, (f"reviewed types drifted: unreviewed {sorted(used - IMAGE_REVIEWED_TYPES)}, "
+                                          f"unused {sorted(IMAGE_REVIEWED_TYPES - used)}")
+    assert isinstance(tpl["resources"], dict)
+    tpl["resources"]["recased"] = {"type": "MICROSOFT.NETWORK/virtualnetworks", "name": "vnet-x", "properties": {}}
+    _check_image_allowlist(tpl)
+
+
+def _tpl(**sections) -> dict:
+    return {"parameters": {}, "variables": {}, "outputs": {}, "resources": [], **sections}
+
+
+@pytest.mark.parametrize("section, entries", [
+    ("parameters", {"Straße": {}, "STRASSE": {}}),       # ss/SS: casefold folds it, lower() does not
+    ("parameters", {"Name": {}, "name": {}}),
+    ("variables", {"a": 1, "A": 2}),
+    ("outputs", {"Out": {}, "out": {}}),
+    ("resources", {"vm": {"type": "T/x", "name": "a"}, "VM": {"type": "T/x", "name": "b"}}),
+])
+def test_case_folded_names_refuses_two_symbols_equal_after_casefold(section, entries):
+    with pytest.raises(AssertionError, match=r"equal after case-folding"):
+        _check_case_folded_names(_tpl(**{section: entries}))
+
+
+def test_case_folded_names_refuses_a_clash_in_a_nested_template_and_in_passed_parameters():
+    def module(passed, inner=None):
+        return {"type": "Microsoft.Resources/deployments", "name": "m", "properties": {
+            "parameters": passed, "template": inner if inner is not None else _tpl()}}
+    with pytest.raises(AssertionError, match=r"equal after case-folding in the parameters of m"):
+        _check_case_folded_names(_tpl(resources=[module({"p": {"value": 1}}, _tpl(parameters={"p": {}, "P": {}}))]))
+    with pytest.raises(AssertionError, match=r"equal after case-folding in the parameters m is passed"):
+        _check_case_folded_names(_tpl(resources=[module({"Straße": {"value": 1}, "STRASSE": {"value": 2}})]))
+
+
+def test_case_folded_names_refuses_one_resource_declared_under_two_spellings():
+    a = {"type": "Microsoft.Network/virtualNetworks", "name": "vnet"}
+    b = {"type": "microsoft.network/VirtualNetworks", "name": "VNET"}
+    with pytest.raises(AssertionError, match=r"the resources main declares"):
+        _check_case_folded_names(_tpl(resources=[a, b]))
+    # an `existing` reference is not a declaration, and a different type is a different resource
+    _check_case_folded_names(_tpl(resources=[a, {**b, "existing": True}]))
+    _check_case_folded_names(_tpl(resources=[a, {"type": "Microsoft.Network/subnets", "name": "vnet"}]))
+    _check_case_folded_names(_tpl(parameters={"a": {}, "b": {}}, variables={"c": 1}))
 
 
 # --------------------------------------------------------------------------- placement
@@ -3204,6 +3625,34 @@ def test_no_unlisted_image_literal_in_any_bicep_source():
     _check_source_images(MAIN)
 
 
+# AB#36 spec pass: what an `image` key may hold outside Microsoft.App. The tree check reads only
+# strings under an `image` key there (_image_ref_values), so a tag one level down, or a value that
+# is no string at all, is never seen. Inside Microsoft.App the same shapes fail (rule 4: "every
+# value under a key that case-folds to `image` ... is a literal"); the contract's own stance is
+# that anything it cannot read fails closed.
+_REQ28_UNLISTED_TAG = "mcr.microsoft.com/k8se/quickstart:latest"
+_REQ28_STRUCTURED_IMAGE_VALUES = {
+    "object-holding-a-tag": {"reference": _REQ28_UNLISTED_TAG},
+    "list-of-objects-holding-a-tag": [{"name": _REQ28_UNLISTED_TAG}],
+    "number": 5,
+    "null": None,
+}
+
+
+# @verifies REQ-28 R-IMAGE-ALLOWLIST
+@pytest.mark.parametrize("rtype", ["Microsoft.Compute/virtualMachines", "Microsoft.Network/virtualNetworks"])
+@pytest.mark.parametrize("case", sorted(_REQ28_STRUCTURED_IMAGE_VALUES))
+def test_req28_enforcement_does_not_depend_on_the_shape_of_an_image_value(case, rtype):
+    """REQ-28: Enforcement does not depend on the registry or the caller - an `image` value outside
+    Microsoft.App that is not a plain string (an object or a list holding a tag, a number, a null)
+    cannot carry an unlisted image past the deployed-tree check; it fails closed like a tag does."""
+    tpl = copy.deepcopy(_build(MAIN)[0])
+    resource = next(r for r, _, _ in _tree(tpl) if r.get("type") == rtype and not r.get("existing"))
+    resource["properties"]["image"] = copy.deepcopy(_REQ28_STRUCTURED_IMAGE_VALUES[case])
+    with pytest.raises(AssertionError, match=r"image reference is not a string"):
+        _check_image_allowlist(tpl)
+
+
 # Fix round 3: positions in a Microsoft.App resource that stay literal JSON (round 1's rule, kept
 # as a pin on the allowlist): no allowlisted expression path may be one of them or lie above one.
 ACA_LITERAL_POSITIONS = ("properties", "properties.template", "properties.template.containers",
@@ -3236,9 +3685,28 @@ def test_aca_expression_allowlist_is_exactly_what_the_tree_uses():
     pinned = set(ACA_EXPRESSION_PATHS)
     assert used == pinned, (f"ACA expression allowlist drifted: unpinned {sorted(used - pinned, key=str)}, "
                             f"unused {sorted(pinned - used, key=str)}")
+    _check_aca_literal_positions(pinned)
+
+
+def _check_aca_literal_positions(pinned) -> None:
+    """No pinned (type, path) is an ACA_LITERAL_POSITIONS position or lies above one."""
     for rtype, path in pinned:
         for position in map(_aca_path, ACA_LITERAL_POSITIONS):
             assert position[:len(path)] != path, f"allowlisted path would admit an expression container: {rtype} {path}"
+
+
+@pytest.mark.parametrize("spec", [*ACA_LITERAL_POSITIONS, "properties.template.containers[*].env",
+                                  "properties.template.initContainers[*].command"])
+def test_aca_literal_positions_refuse_an_allowlist_entry_at_or_above_one(spec):
+    """AB#36 (R-LOW-5): the ACA_LITERAL_POSITIONS loop bites. An allowlist entry at a position that
+    must stay literal JSON, or above one, fails it; one below a container (a container's `env` or
+    `command`) is not its concern (the path rule and the exact-allowlist test keep those out)."""
+    entry = ("microsoft.app/jobs", _aca_path(spec))
+    if spec in ACA_LITERAL_POSITIONS:
+        with pytest.raises(AssertionError, match=r"allowlisted path would admit an expression container: microsoft\.app/jobs"):
+            _check_aca_literal_positions({*ACA_EXPRESSION_PATHS, entry})
+    else:
+        _check_aca_literal_positions({*ACA_EXPRESSION_PATHS, entry})
 
 
 # Mutations of a scratch copy of infra/ (never the workspace); see MUTATIONS below.
@@ -4824,6 +5292,84 @@ MUTATIONS = {
     "wi27-cloud-init-security-insecure-entitlement-on": (
         "push-host/cloud-init.yaml", '            "security-insecure": false\n', '            "security-insecure": true\n',
         "push_host", r"push host cloud-init drifted: missing '\"security-insecure\": false'"),
+    # ---- AB#36 (WI#27 round-4 review): each hardening finding as a compiled mutation. Each one
+    # passed the round-3 version of the check it now fails, except the two matcher slips (the exact
+    # matcher already caught them; they show it is load-bearing against two more wrong matchers)
+    # and the cloud-init line (already checked, but no mutation showed it).
+    # S-LOW-1: an ASCII key that is not an identifier, holding a registry-less tag no other rule
+    # reads (not image-shaped, no digest), whatever a reader that trims the key or stops at a NUL makes of it.
+    "ab36-image-under-a-key-with-a-trailing-space": (
+        "modules/probeJob.bicep", "    template: {\n      containers: [\n",
+        "    template: {\n      initContainers: [\n        any({\n          name: 'init'\n          'image ': 'alpine:3'\n"
+        "        })\n      ]\n      containers: [\n",
+        "image_allowlist", r"non-identifier key in \[parameters\('name'\)\] at properties\.template\.initcontainers\[\*\]: 'image '"),
+    "ab36-image-under-a-key-with-a-nul": (
+        "modules/probeJob.bicep", "    template: {\n      containers: [\n",
+        "    template: {\n      initContainers: [\n        any({\n          name: 'init'\n          'image\\u{0}': 'alpine:3'\n"
+        "        })\n      ]\n      containers: [\n",
+        "image_allowlist", r"non-identifier key in \[parameters\('name'\)\] at properties\.template\.initcontainers\[\*\]: "
+                           r"'image\\x00'"),
+    # S-LOW-2: an expression at a path the allowlist holds only for the other Microsoft.App type
+    # (the environment's infrastructureResourceGroup, on the job). It slips through a matcher that
+    # ignores the type (MATCHER_SLIPS).
+    "ab36-expression-at-a-path-of-the-other-aca-type": (
+        _Edits((("modules/probeJob.bicep", "var image = 'mcr.", "var probeRg = 'rg-fap-probe'\nvar image = 'mcr."),
+                ("modules/probeJob.bicep", "    workloadProfileName: 'Consumption'\n",
+                 "    workloadProfileName: 'Consumption'\n    infrastructureResourceGroup: probeRg\n"))), None, None,
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.infrastructureresourcegroup = \[variables\('probeRg'\)\]"),
+    # R-LOW-1: an expression as a list item under an allowlisted path (`cpu[*]`, not `cpu`). It
+    # slips through a matcher that drops array items from paths (MATCHER_SLIPS).
+    "ab36-expression-in-a-list-at-an-allowlisted-path": (
+        "modules/probeJob.bicep", "            cpu: json('0.25')\n",
+        "            cpu: any([\n              json('0.25')\n            ])\n",
+        "image_allowlist", r"expression at a non-allowlisted path in \[parameters\('name'\)\]: "
+                           r"properties\.template\.containers\[\*\]\.resources\.cpu\[\*\] = \[json\('0\.25'\)\]"),
+    # S-LOW-4: a module symbol, and a deployment name, renamed to equal another after case-folding.
+    # Nothing is added, so no count changes: before AB#36 each passed every tree check.
+    "ab36-module-symbols-equal-after-case-folding": (
+        _Edits((("main.bicep", "module gatewayDns 'modules/gatewayDns.bicep'", "module DNSPOLICY 'modules/gatewayDns.bicep'"),
+                ("main.bicep", "    gatewayDns\n  ]\n", "    DNSPOLICY\n  ]\n"))), None, None,
+        "case_folded_names", r"'dnsPolicy' and 'DNSPOLICY' are equal after case-folding in the resources of main"),
+    "ab36-module-names-equal-after-case-folding": (
+        "main.bicep", "  name: 'fap-poc-gateway-dns'\n", "  name: 'FAP-POC-DNS-POLICY'\n",
+        "case_folded_names", r"\('Microsoft\.Resources/deployments', 'fap-poc-dns-policy'\) and "
+                             r"\('Microsoft\.Resources/deployments', 'FAP-POC-DNS-POLICY'\) are equal after case-folding "
+                             r"in the resources main declares"),
+    # S-LOW-3: the SSH key parameter's metadata, never key-scanned, carrying a credential-shaped key.
+    "ab36-ssh-key-parameter-metadata-beyond-a-description": (
+        "modules/pushHost.bicep", "param sshPublicKey string\n",
+        "@metadata({\n  secretRef: 'kv-fap-push/ssh'\n})\nparam sshPublicKey string\n",
+        "credentials", r"SSH key parameter sshPublicKey carries metadata besides a description: \['secretRef'\]"),
+    # S-LOW-5: an image-bearing type the image check has no rule for, its tag where no rule reads it.
+    "ab36-image-bearing-type-without-an-image-path-rule": (
+        "modules/probeJob.bicep", _APPEND,
+        "\nresource site 'Microsoft.Web/sites@2023-12-01' = {\n  name: 'app-fap-decoy'\n  location: location\n"
+        "  properties: {\n    siteConfig: {\n      linuxFxVersion: 'DOCKER|mcr.microsoft.com/k8se/quickstart:latest'\n"
+        "    }\n  }\n}\n",
+        "image_allowlist", r"resource type not reviewed for container images: Microsoft\.Web/sites app-fap-decoy"),
+    # ---- AB#36 fix round 2 (S2): names compared as ARM evaluates them. A module name through
+    # toUpper() (the item's own module-name mutation, written as an expression), a resource name
+    # through toLower(), and two NSG names equal only once main's passed values are evaluated. Each
+    # passed fix round 1's case_folded_names, which compared the names as written.
+    "ab36r2-module-name-through-toupper": (
+        "main.bicep", "  name: 'fap-poc-gateway-dns'\n", "  name: toUpper('fap-poc-dns-policy')\n",
+        "case_folded_names", r"deployment name in main is not a literal \(fails closed\): "
+                             r"\"\[toUpper\('fap-poc-dns-policy'\)\]\""),
+    "ab36r2-resource-name-through-tolower": (
+        _Edits((("main.bicep", "    sandboxNsgName: 'nsg-fap-aca-sandbox'\n", "    sandboxNsgName: 'NSG-FAP-ACA-INFRA'\n"),
+                ("modules/network.bicep", "  name: sandboxNsgName\n", "  name: toLower(sandboxNsgName)\n"))), None, None,
+        "case_folded_names", r"resource name in fap-poc-network changes case \(fails closed\): "
+                             r"\[toLower\(parameters\('sandboxNsgName'\)\)\]"),
+    "ab36r2-resource-names-equal-after-evaluation": (
+        "main.bicep", "    sandboxNsgName: 'nsg-fap-aca-sandbox'\n", "    sandboxNsgName: 'NSG-FAP-ACA-INFRA'\n",
+        "case_folded_names", r"\('Microsoft\.Network/networkSecurityGroups', 'nsg-fap-aca-infra'\) and "
+                             r"\('Microsoft\.Network/networkSecurityGroups', 'NSG-FAP-ACA-INFRA'\) are equal after "
+                             r"case-folding in the resources fap-poc-network declares"),
+    # R-LOW-5: the one PUSH_HOST_CLOUD_INIT_REQUIRED line without a mutation (Docker manages iptables).
+    "ab36-cloud-init-docker-iptables-off": (
+        "push-host/cloud-init.yaml", '        "iptables": true,\n', '        "iptables": false,\n',
+        "push_host", r"push host cloud-init drifted: missing '\"iptables\": true'"),
 }
 
 # Warning codes a mutation is expected to produce (the mutated tree must otherwise compile
@@ -4850,12 +5396,17 @@ MUTATION_WARNINGS: dict[str, set[str]] = {
     "wi27-r3-registry-less-tag-passed-to-the-image": {"no-unused-vars"},  # the pinned image variable loses its consumer
     "wi27-r3-file-variable-at-the-image-path": {"no-unused-vars"},  # likewise
     "wi27-r3-user-function-at-the-image-path": {"no-unused-vars"},  # likewise
+    "ab36-expression-at-a-path-of-the-other-aca-type": {"BCP037"},  # a job has no infrastructureResourceGroup; the contract must not rely on that
 }
 
 # Fix round 3: mutations that a deliberately wrong expression-path matcher lets through, so the
 # exact matcher is shown to be load-bearing (test_tree_contract_rejects_mutation runs the check
-# with each, expects it to PASS, then expects the real matcher to fail it).
-MATCHER_SLIPS = {"wi27-r3-expression-at-a-non-allowlisted-path": _aca_expression_path_prefix_match}
+# with each, expects it to PASS, then expects the real matcher to fail it). AB#36 (S-LOW-2, R-LOW-1):
+# a prefix matcher is not the only way to get it wrong; one slip each for a matcher that ignores
+# the resource type and one that ignores where the array items sit.
+MATCHER_SLIPS = {"wi27-r3-expression-at-a-non-allowlisted-path": _aca_expression_path_prefix_match,
+                 "ab36-expression-at-a-path-of-the-other-aca-type": _aca_expression_path_any_type_match,
+                 "ab36-expression-in-a-list-at-an-allowlisted-path": _aca_expression_path_item_blind_match}
 
 
 def _edit(path: Path, old: str, new: str) -> None:
@@ -4997,6 +5548,52 @@ def _syn_complete_mode(tpl: dict) -> None:
     tpl["resources"]["network"]["properties"]["mode"] = "Complete"
 
 
+def _syn_probe_job(tpl: dict, section: str, key: str, value) -> None:
+    """Add `key` to a section of the probe job module: its template's `parameters`, `variables`
+    or `outputs`, its tags variable (`tags`), or the parameters main passes it (`passed`)."""
+    deployment = tpl["resources"]["probeJob"]
+    template = deployment["properties"]["template"]
+    target = {"passed": deployment["properties"]["parameters"], "tags": template["variables"]["tags"]}.get(section)
+    (template[section] if target is None else target)[key] = value
+
+
+def _syn_image_parameter_passed_respelled(tpl: dict) -> None:
+    """Fix round 2 (S1): the probe job's image from a parameter `img` whose default is the listed
+    digest, while main passes `IMG: alpine:3`. ARM binds `IMG` to `img`, so the job runs alpine:3;
+    an exact lookup sees `img` as unpassed and reads the default. Bicep refuses to compile this
+    (BCP089), so only a compiled-tree edit shows it."""
+    deployment = tpl["resources"]["probeJob"]
+    template = deployment["properties"]["template"]
+    template["parameters"]["img"] = {"type": "string", "defaultValue": template["variables"]["image"]}
+    template["resources"]["job"]["properties"]["template"]["containers"][0]["image"] = "[parameters('img')]"
+    deployment["properties"]["parameters"]["IMG"] = {"value": "alpine:3"}
+
+
+def _syn_link_parameters(tpl: dict, key: str = "parametersLink") -> None:
+    """Fix round 3 (S13): the network module's parameters from a link in place of inline values.
+    ARM binds the linked values; the contract would read the defaults. Bicep cannot emit it."""
+    dep = tpl["resources"]["network"]
+    del dep["properties"]["parameters"]
+    dep["properties"][key] = {"uri": "https://example.invalid/unreviewed.parameters.json"}
+
+
+def _push_host_vm(tpl: dict) -> tuple[dict, dict]:
+    """The push host VM and the template that declares it."""
+    return next((r, t) for r, t, _ in _tree(tpl) if r.get("type") == "Microsoft.Compute/virtualMachines")
+
+
+_DOCKER_RUN_CLOUD_INIT = base64.b64encode(b"#cloud-config\nruncmd:\n  - docker run alpine:3\n").decode()
+
+
+def _syn_push_host_cloud_init_runs_a_container(tpl: dict) -> None:
+    """Fix round 3 (S11): the push host's pinned cloud-init (the variable its customData resolves
+    to) with one more runcmd line, `docker run alpine:3`."""
+    vm, template = _push_host_vm(tpl)
+    name = re.fullmatch(r"\[variables\('([^']+)'\)\]", vm["properties"]["osProfile"]["customData"])[1]
+    text = base64.b64decode(template["variables"][name]).decode() + "  - docker run alpine:3\n"
+    template["variables"][name] = base64.b64encode(text.encode()).decode()
+
+
 # Edits of the compiled tree, for shapes Bicep cannot emit from local modules: it always inlines
 # a local module's template, evaluates it in the inner scope and deploys it incrementally (a
 # templateLink comes only from a template-spec or registry module, which needs a network restore).
@@ -5009,6 +5606,77 @@ SYNTHETIC_TREE_MUTATIONS = {
     "outer-scope": (_syn_outer_scope, "deployments_inline",
                     r"deployment fap-poc-network does not evaluate in the inner scope: \{'scope': 'outer'\}"),
     "complete-mode": (_syn_complete_mode, "deployments_inline", r"deployment fap-poc-network mode drifted: Complete"),
+    # AB#36 (R-LOW-2): symbols equal after case-folding, which the compiler refuses to emit (so a
+    # compiled mutation cannot show them). The image check follows each of these maps by exact name.
+    "variables-equal-after-case-folding": (
+        lambda t: _syn_probe_job(t, "variables", "IMAGE", "alpine:3"), "case_folded_names",
+        r"'image' and 'IMAGE' are equal after case-folding in the variables of fap-poc-probe-job"),
+    "parameter-declarations-equal-after-case-folding": (
+        lambda t: _syn_probe_job(t, "parameters", "Name", {"type": "string", "defaultValue": "job-x"}), "case_folded_names",
+        r"'name' and 'Name' are equal after case-folding in the parameters of fap-poc-probe-job"),
+    "passed-parameters-equal-after-case-folding": (
+        lambda t: _syn_probe_job(t, "passed", "EnvironmentId", {"value": "x"}), "case_folded_names",
+        r"'environmentId' and 'EnvironmentId' are equal after case-folding in the parameters fap-poc-probe-job is passed"),
+    "outputs-equal-after-case-folding": (
+        lambda t: _syn_probe_job(t, "outputs", "NAME", {"type": "string", "value": "x"}), "case_folded_names",
+        r"'name' and 'NAME' are equal after case-folding in the outputs of fap-poc-probe-job"),
+    # AB#36 (R-LOW-5): rule 1 and the no-expression rule on a value an expression is followed to
+    # (the probe job's `tags`, an allowlisted expression resolving to the tags variable).
+    "followed-value-with-keys-equal-after-case-folding": (
+        lambda t: _syn_probe_job(t, "tags", "Project", "x"), "image_allowlist",
+        r"duplicate key in \[parameters\('name'\)\] at tags:\s'project' and 'Project' are equal after case-folding"),
+    "followed-value-with-a-non-identifier-key": (
+        lambda t: _syn_probe_job(t, "tags", "managed by", "x"), "image_allowlist",
+        r"non-identifier key in \[parameters\('name'\)\] at tags:\s'managed by'"),
+    "expression-inside-a-followed-value": (
+        lambda t: _syn_probe_job(t, "tags", "x", "[variables('image')]"), "image_allowlist",
+        r"expression inside a followed value in \[parameters\('name'\)\] at tags\.x \(fails closed\): \[variables\('image'\)\]"),
+    # AB#36 fix round 2 (S1): a passed parameter name that differs from the declared one only in
+    # case. It passed fix round 1's case_folded_names and image_allowlist (only the probe-job pin
+    # caught it, because that job's image is pinned; a job whose image is a parameter has no such
+    # pin). The structural rule, and the image check's own lookup, which fails closed before it
+    # reaches the structural rule (S6, below).
+    "passed-parameter-spelled-otherwise": (
+        _syn_image_parameter_passed_respelled, "case_folded_names",
+        r"fap-poc-probe-job is passed \['IMG'\], not declared with that exact spelling in its template"),
+    "image-parameter-passed-spelled-otherwise": (
+        _syn_image_parameter_passed_respelled, "image_allowlist",
+        r"parameters\('img'\) of \[parameters\('name'\)\] at properties\.template\.containers\[\*\]\.image is passed as "
+        r"\['IMG'\], spelled otherwise \(fails closed\)"),
+    # AB#36 fix round 2 (S6): the image check (the REQ-28 test's check) runs the case-fold check
+    # itself, so symbols it follows by exact name cannot have a second spelling ARM would bind.
+    "image-check-runs-the-case-fold-check": (
+        lambda t: _syn_probe_job(t, "variables", "IMAGE", "alpine:3"), "image_allowlist",
+        r"'image' and 'IMAGE' are equal after case-folding in the variables of fap-poc-probe-job"),
+    # AB#36 fix round 3 (S10): two NSG names that differ as written only in case, one parameter to
+    # ARM (`NSGNAME` binds to `nsgName`). Fix round 1's raw comparison failed it; fix round 2's
+    # evaluated-only comparison passed it (one name resolves, the other falls back to its text).
+    # Bicep refuses the source (BCP057), so only a compiled-tree edit shows it.
+    "resource-names-equal-as-written-but-not-as-evaluated": (
+        lambda t: t["resources"]["network"]["properties"]["template"]["resources"]["sandboxNsg"].update(
+            name="[parameters('NSGNAME')]"), "case_folded_names",
+        r"\('Microsoft\.Network/networkSecurityGroups', \"\[parameters\('nsgName'\)\]\"\) and "
+        r"\('Microsoft\.Network/networkSecurityGroups', \"\[parameters\('NSGNAME'\)\]\"\) are equal after "
+        r"case-folding in the resources fap-poc-network declares, as written"),
+    # AB#36 fix round 3 (S11): the VM's other routes to a container, each of which passed fix
+    # round 2's image check (only push_host caught them); the image check now runs push_host.
+    "push-host-user-data-runs-a-container": (
+        lambda t: _push_host_vm(t)[0]["properties"].update(userData=_DOCKER_RUN_CLOUD_INIT), "image_allowlist",
+        r"push host VM drifted: .*'userData'"),
+    "push-host-gallery-application": (
+        lambda t: _push_host_vm(t)[0]["properties"].update(applicationProfile={"galleryApplications": [
+            {"packageReferenceId": "/subscriptions/x/resourceGroups/y/providers/Microsoft.Compute/galleries/g/"
+                                   "applications/runner/versions/1.0.0"}]}), "image_allowlist",
+        r"push host VM drifted: .*'applicationProfile'"),
+    "push-host-cloud-init-runs-a-container": (
+        _syn_push_host_cloud_init_runs_a_container, "image_allowlist", r"push host cloud-init bytes drifted"),
+    # AB#36 fix round 3 (S13): a module's parameter values from a link in place of inline values,
+    # and in another case (ARM matches property names case-insensitively). Each passed fix round
+    # 2's deployments_inline (case_folded_names failed on it only through a KeyError).
+    "parametersLink": (_syn_link_parameters, "deployments_inline", r"deployment fap-poc-network uses parametersLink"),
+    "parametersLink-other-case": (
+        lambda t: _syn_link_parameters(t, "ParametersLink"), "deployments_inline",
+        r"deployment fap-poc-network uses ParametersLink"),
 }
 
 
@@ -5032,6 +5700,10 @@ def test_every_contract_check_is_shown_to_bite():
     assert synthetic - compiled == {"deployments_inline"}, f"checks shown only synthetically: {sorted(synthetic - compiled)}"
     assert set(MUTATION_WARNINGS) <= set(MUTATIONS), sorted(set(MUTATION_WARNINGS) - set(MUTATIONS))
     assert set(MATCHER_SLIPS) <= set(MUTATIONS), sorted(set(MATCHER_SLIPS) - set(MUTATIONS))
+    # AB#36: every deliberately wrong expression-path matcher has its slip.
+    wrong = {_aca_expression_path_prefix_match, _aca_expression_path_any_type_match, _aca_expression_path_item_blind_match}
+    assert set(MATCHER_SLIPS.values()) == wrong, f"wrong matchers without a slip: {wrong - set(MATCHER_SLIPS.values())}"
+    assert all(MUTATIONS[m][3] == "image_allowlist" for m in MATCHER_SLIPS), "a matcher slip judged by another check"
 
 
 # --------------------------------------------------------------------------- tree-only guard
